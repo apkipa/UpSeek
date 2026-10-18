@@ -1,6 +1,6 @@
 # UpSeek 系统设计与技术深度调研文档
 
-> **文档状态**：Draft v0.5（v0.2：MMEB-V2/V3 榜单与接口验证；v0.3：字幕检索方案定案；v0.4：主后端切换为 **Golang (`golang/`)**、引入 SeaweedFS 分片断点续传与 Go 生态第三方库深度调研；v0.5：归档优先 UX、双轨物理分库索引与职责边界定案）  
+> **文档状态**：Draft v0.7（v0.2：MMEB-V2/V3 榜单与接口验证；v0.3：字幕检索方案定案；v0.4：Go 技术栈与分片上传；v0.5：归档优先 UX、单索引双轨文档与职责边界；v0.6：统一媒体传输与断点续传、空字幕语义与重跑失效规则；v0.7：限流与并发互斥分层、UPLOADING 停滞出口、TTL 兜底语义与 `expire_at` 定义、DLQ 接管与队列语义约定）
 > **项目定位**：视频内容结构化归档、多模态检索与按需 AI 导读系统（核心业务与编排后端采用 **Golang** 实现，位于 `golang/`；无状态模型推理服务采用 **Python** 实现，位于 `python/`；归档工作台前端采用 **Vue 3** 实现，位于 `frontend/`）  
 > **信息可信度标记说明**：`[官方文档]` 源自官方模型卡/API/库文档；`[源码核实]` 源自第三方库源码直接查证；`[榜单实测]` 源自公开评测集原始分数；`[社区资料]` 源自社区维护的接口文档（如 `bilibili-API-collect` / `yt-dlp`）；`[待本机验证]` 需在目标机器跑 Benchmark 最终确认。
 
@@ -14,7 +14,9 @@
 系统不长期托管原视频文件，而是将各平台创作者的视频（支持 **服务端按链接自动抓取** 与 **用户手动分片上传视频文件并绑定外部链接/创作者** 两种入库方式）转化为结构化的归档资产：
 1. **台词与画面双路归档索引（入库流水线自动构建）**：为每期归档视频构建**带热词增强与说话人分离的字符 n-gram 位置倒排索引（Bleve）**与**关键帧视觉向量索引（Qdrant）**。
 2. **按需触发的 AI 结构化导读（On-Demand Summary）**：在归档视频详情页，用户可**按需触发** LLM 生成全片核心摘要、带时间戳的可跳转章节提纲（Chapters），以及多说话人访谈的角色实名映射（如 `[S01] -> UP主(xxx)`、`[S02] -> 嘉宾(yyy)`），避免批量归档时无意义地消耗大模型 Token。
-3. **跨库/单视频多模态检索**：支持在全库、指定创作者或单期视频内部，通过**文本（搜台词 + 搜画面）**或**图片（含鼠标框选局部子图搜原帧）**精准定位到视频内的具体时间区间 `[start_sec, end_sec]`，并一键跳转回绑定的外部原视频对应秒数。
+3. **跨库/单视频多模态检索**：支持在全库、指定创作者或单期视频内部，通过**文本（搜台词 + 搜画面）**或**图片（含鼠标框选局部子图搜原帧）**定位到视频内的具体时间区间 `[start_sec, end_sec]`；已支持的平台可跳转到外部原视频对应秒数，其他平台回退普通源链接。
+
+**工程范围**：本项目是用于面试展示的工程原型，重点展示业务建模、检索算法、Go/Python 职责划分、异构资源流水线与阶段级重试。默认单个 Go 业务进程持有 Bleve，并连接各中间件；不以多实例高可用、跨存储分布式事务或极端输入的完备处理为一期目标。正常流程和常见失败应可演示，不为低收益边界引入生产级治理体系。
 
 ---
 
@@ -25,18 +27,18 @@
 #### 视图一：归档库主页与视频详情导读视图（Archive Library & Detail UX，默认主视图）
 1. **左侧创作者导航栏**：按创作者账号（含平台标识，如 `bilibili`、`youtube`、`douyin`、`other` 等开放标识）浏览已归档的视频列表与各轨索引状态徽标（`CC 字幕` / `ASR 转写` / `画面索引` / `AI 导读`）。
 2. **视频归档详情、补传关联与按需 AI 导读**：点击任意已归档视频进入详情页：
-   * **归档头部与流关联管理**：展示视频标题、所属创作者、绑定的外部原视频链接 `source_url`；**支持对已有视频条目补充上传并关联本地音视频文件**（例如自动拉流受阻或仅建了元数据的条目，补传后直接触发/重跑 ASR 与画面索引）；若 SeaweedFS 中的临时流仍在 `1 天 TTL` 有效期内，也支持直接复用缓存流重跑任务；
+   * **归档头部与流关联管理**：展示视频标题、所属创作者、绑定的外部原视频链接 `source_url`；**支持对已有视频条目补充上传并关联本地音视频文件**（例如自动拉流受阻或仅建了元数据的条目，补传后直接触发/重跑 ASR 与画面索引）；若 SeaweedFS 中的临时流仍在 `3 天 TTL` 有效期内，也支持直接复用缓存流重跑任务；
    * **AI 结构化导读区（按需触发）**：若尚未生成导读（`summary_status = 'NONE'`），显示 **「生成 AI 章节导读与角色映射」** 按钮；用户点击后将已就绪的 `asr_transcript_json`（含说话人标签）与 `cc_subtitle_json`（若有）一并送入 LLM 互补参考，生成并持久化展示全片摘要（`overall_summary`）、说话人实名映射标签（`speaker_map`）以及**可点击跳转原片对应秒数的章节时间轴（`chapters`）**；
    * **单视频内部检索**：支持直接在当前视频内部检索台词（可选 `全部 / 仅 CC / 仅 ASR`）或画面节点。
 
 #### 视图二：新建归档抽屉——支持“链接自动抓取”与“手动上传新建/补传关联”（Ingest UX）
 1. **方式 A（链接自动抓取新建，适用于已内置抓取器的站点如 `bilibili` / `youtube`）**：
-   * 粘贴单视频链接或创作者主页链接 $\to$ 预览并手动勾选需归档的视频/分 P（限制单次上限 $N$ 个） $\to$ 自动启动双路索引：若存在平台 CC 字幕则拉取存入 `cc_subtitle_json`；**不论有无 CC 字幕，默认一律拉取音频流跑 ASR 精转写**存入 `asr_transcript_json`，并将双轨字幕统一写入 Bleve 倒排索引，同时抽帧构建画面向量索引（`visual_status = 'READY'`）。
+   * 粘贴单视频链接或创作者主页链接 $\to$ 预览并手动勾选需归档的视频/分 P（限制单次上限 $N$ 个） $\to$ 自动启动双路索引：有 CC 则拉取存入 `cc_subtitle_json`；**有音轨时不因存在 CC 而跳过 ASR**，无音轨或无语音则 ASR 为 `[]`；随后统一构建双轨字幕索引，同时抽帧构建画面向量索引。
 2. **方式 B（手动上传本地视频——支持直接新建条目，或关联到已有条目）**：
-   * **上传新建**：选择已有创作者（或新建任意平台的创作者账号），填写视频标题与外部原视频链接 `source_url`，选择本地音视频文件通过 `File.slice()` 按 `4MB` 分片断点续传至 SeaweedFS（`?cm=true&ttl=1d`），自动启动 ASR 转写与画面向量索引；
+   * **上传新建**：选择创作者、填写标题与外部链接后，原子创建归档条目及内容记录，进入 `media_status = 'UPLOADING'`；本地文件通过 `File.slice()` 按 `4MB` 分片断点续传，检查点直接归属该条目。整文件 SHA-256 校验通过后置媒体 `READY`，自动接续 ASR 与画面索引处理；
    * **对已有条目补传关联**：在拉流失败或待补流的已有视频条目上直接上传本地文件绑定 `audio_fid / video_fid`，无缝接续跑完 ASR 与画面索引。
 3. **SSE 渐进式状态反馈**：
-   * 解析期间通过原生 `EventSource` 实时推送 `media_status`、`cc_status`、`asr_status`、`visual_status` 与 `summary_status`；台词轨与画面轨任意一路变为 `READY` 即刻开放对应检索，互不阻塞。
+   * 解析期间通过原生 `EventSource` 实时推送 `media_status`、`cc_status`、`asr_status`、`visual_status` 与 `summary_status`；台词轨以 `TRANSCRIBE_AUDIO` 完成（`asr_status = READY | NONE`，即两轨统一建索引完毕）、画面轨以 `visual_status = READY` 为开放对应检索的门径，互不阻塞。
 
 #### 视图三：多模态混合检索视图（Multimodal Search & Crop UX）
 1. **双模态检索输入**：
@@ -48,9 +50,9 @@
 ---
 
 ### 1.3 系统合规与功能边界（不做什么）
-1. **不长期托管原片、不提供视频在线播放**：音视频流与抽帧在 SeaweedFS 中设置原生 **`?ttl=1d`（1 天有效期）**——在 24 小时 TTL 期内保留以支持免重传/免重拉直接复用重跑，到期后由 SeaweedFS 底层 Volume 自动清理回收；系统长期落盘的仅有文本倒排索引、256 维特征向量与轻量视频封面（`cover_fid`）。
+1. **不长期托管原片、不提供视频在线播放**：音视频流与抽帧在 SeaweedFS 中设置原生 **`?ttl=3d`（3 天有效期）**——在 TTL 期内保留以支持免重传/免重拉直接复用重跑，到期后由 SeaweedFS 清理回收；长期保存元数据、字幕原文与按需导读（MySQL）、文本倒排索引（Bleve）、视觉向量与区间（Qdrant）以及轻量封面和头像，不永久保存原片或关键帧原图。
 2. **不提供完整逐字稿导出**：搜索接口仅返回命中处 $\le 80$ 字的上下文 Snippet，详情页仅展示 AI 提炼后的摘要与章节提纲，不对外暴露 `cc_subtitle_json / asr_transcript_json` 原文下载。
-3. **所有播放流量归还源站**：点击检索结果或章节时间戳 100% 跳转回原视频对应秒数。
+3. **播放流量归还源站**：支持的平台跳转到原视频对应秒数，未知平台仅打开 `source_url`；未绑定源链接的手动归档仍可检索，但不显示播放跳转按钮，不提供本地播放兜底。
 
 ### 1.4 用户鉴权与权限控制（共享归档工作台 + Redis Session）
 系统采用轻量的 **共享归档工作台 + 角色权限控制（RBAC）**，所有用户共享同一套底层归档资产与检索索引（避免同一视频被多人重复解析浪费算力）：
@@ -61,28 +63,42 @@
    * **`VIEWER`（只读用户）**：浏览创作者与归档列表、查看视频详情与已生成的 AI 导读、执行多模态检索；
    * **`MEMBER`（普通成员）**：在 `VIEWER` 基础上，可新建归档（`URL_FETCH`）、手动分片上传关联视频（`FILE_UPLOAD`）、按需点击触发 AI 导读（`GENERATE_SUMMARY`）及在 TTL 内重跑任务；
    * **`ADMIN`（管理员）**：在 `MEMBER` 基础上，可执行归档视频彻底移除与用户管理（系统首次启动若无用户自动按环境变量初始化默认 `ADMIN`）。
+3. **请求限流与并发互斥（入口 / 出口 / 单资源三层）**：
+   * **入口限流（Gin 中间件 + Redis 令牌桶）**：统一在 Gin 中间件按 `upseek:ratelimit:{scope}:{id}` 计数（Key 规范见 7.5），超限返回 `429 Too Many Requests`；各 `scope` 限额为可配置项，演示环境取宽松默认值：
+     * `login`：按来源 IP 计数，防密码爆破；
+     * `search`：按 `user_id`，保护检索路径上的 Query 向量编码算力（文本/图片搜图每次都需调 Embedding 推理）；
+     * `ingest`：按 `user_id`，覆盖 URL 预览（触发平台 `Extractor.Analyze`）、入库提交与上传 `init / complete` 等高消耗写操作；
+     * `summary`：按 `user_id`，约束 LLM Token 消耗；
+     * 分片 `chunks` 接口不走频率限流，由条目 `media_status` 与文件边界（分片编号、总大小、整文件 hash）约束。
+   * **出口限速（进程内 `x/time/rate`）**：每个 `Extractor` 实例持有一个平台级 limiter，元数据请求与 `4MB Range` 拉流共用，主动压低对 B 站/YouTube 的请求频率；LLM 与 Embedding API 客户端各自挂一个 limiter。与 4.5.1 中“收到 `-352`/`429` 后投递 `DeliveryTimestamp` 延迟消息退避”构成 **主动限速 + 被动退避** 两层保护。
+   * **单资源并发互斥**：触发 `GENERATE_SUMMARY` 时对 `summary_status` 做原子 CAS——`UPDATE video_item SET summary_status='PROCESSING' WHERE id=? AND summary_status IN ('NONE','READY','FAILED')`，影响 0 行即返回 `409`（等价于单视频互斥锁，不额外占用 Redis；`READY/FAILED` 态允许重新生成）；同一分 P 的并发建档去重仍由 `upseek:lock:ingest:*` 短期锁（7.5）加 `(creator_id, external_id, part_id)` 唯一键兜底。
 
 ---
 
 ### 1.5 核心业务逻辑与状态流转规则（Core Business Rules）
 
 1. **归档入库、幂等判重与手动补传关联（`URL_FETCH` vs `FILE_UPLOAD`）**：
+   * **同一业务模型、两种媒体来源**：两者都先原子创建 `video_item + video_content`，再为该条目取得媒体，**统一以 `media_status = 'UPLOADING'` 表示媒体传入中（含排队）**。来源仅由 `ingest_mode = URL_FETCH / FILE_UPLOAD` 区分；分片和断点信息均属于该条目的 `checkpoint_json.media`，媒体就绪后接入同一套处理流水线，不按来源拆分生命周期。
+   * **共用断点续传规则**：按 `4MB` 分片，以编号、偏移、大小和 SeaweedFS `fid` 记录已完成分片；**只有分片成功落盘后才更新检查点**。恢复时读取并复用仍有效的分片，只补齐缺失或已失效的分片。用户上传由浏览器 `File.slice()` 提供缺失部分，源站拉取由 Go 发起对应 HTTP Range 请求；重新初始化或重投任务不清空同一文件的有效检查点。
+   * **传输停滞判定与出口**：`updated_at` 随每次分片落盘自动刷新，即最后传输活动时间。`media_status = 'UPLOADING'` 且无活动超过阈值（可配置，演示取 `1h`，须小于分片 `3d` TTL）视为传输中止，读取或操作该条目时惰性置为 `FAILED` 并记 `errors.UPLOAD_ABORT`。`FAILED` 为终态：条目可删除，TTL 内的检查点仍可在重新 `init` / 重投 `FETCH_MEDIA` 时复用续传。浏览器上传路径由此与 `FETCH_MEDIA` 消费失败获得相同的失败出口，不新增字段或后台扫描。
    * **链接抓取新建（`URL_FETCH`）**：
      * 用户输入单视频或创作者主页 URL，先调用预览接口（`Extractor.Analyze` + 拉取列表），手动勾选需归档的分 P（限制单次提交上限 $N$ 个）；
-     * 提交时以唯一键 `(creator_id, external_id, part_id)` 判重：若记录已存在且未处于 `FAILED` 态，直接幂等返回已有条目，不重复建行；
-     * 新建 `video_item` 初始状态为 `media_status = 'FETCHING'`、`cc_status = 'PENDING'`、`asr_status = 'PENDING'`、`visual_status = 'PENDING'`、`summary_status = 'NONE'`，同时插入 1:1 的 `video_content` 空记录，投递 `FETCH_MEDIA` 消息。
+     * 提交时以唯一键 `(creator_id, external_id, part_id)` 判重：已有条目一律不重复建行，失败阶段通过重试入口恢复；
+     * 新建 `video_item` 初始状态为 `media_status = 'UPLOADING'`、`cc_status = 'PENDING'`、`asr_status = 'PENDING'`、`visual_status = 'PENDING'`、`summary_status = 'NONE'`，同时插入 1:1 的 `video_content` 空记录，投递 `FETCH_MEDIA` 消息。Go 从源站读取分片并传入 SeaweedFS，和用户上传使用相同的媒体状态与检查点规则。
    * **手动分片上传新建（`FILE_UPLOAD`）**：
      * 用户选择已有 `creator`（或新建任意 `platform` 的创作者），填写 `title` 与 `source_url`；
-     * 新建 `video_item` 初始状态为 `media_status = 'UPLOADING'`、**`cc_status = 'NONE'`**（本地视频文件无平台原生 CC 轨）、`asr_status = 'PENDING'`、`visual_status = 'PENDING'`、`summary_status = 'NONE'`；
-     * 前端按 `4MB` 分片完成 `init -> chunks -> complete` 上传并合成 SeaweedFS `video_fid` 后，置 `media_status = 'READY'`，直接投递 `EXTRACT_FRAMES` 消息。
+     * 在一个 MySQL 事务中创建 `video_item` 与 1:1 的 `video_content`，返回 `video_item_id`。初始为 `media_status = 'UPLOADING'`、`cc_status = 'NONE'`、`asr_status / visual_status = 'PENDING'`、`summary_status = 'NONE'`；创建成功即进入媒体获取阶段，`UPLOADING` 是合法业务状态；
+     * 使用该条目 ID 完成 `init -> chunks -> complete`，以整文件 SHA-256 校验上传内容，并将文件大小、hash 与分片映射直接存入 `checkpoint_json.media`；
+     * 分片齐备、整文件 hash 校验通过并合成 `video_fid` 后，更新该条目的媒体检查点，置 `media_status = 'READY'`、`visual_status = 'PROCESSING'`，投递 `EXTRACT_FRAMES`。`complete` 不再创建业务条目；原子建档不意味着必须等到文件上传完成后才能有条目。
    * **对拉流失败的已有条目手动补传关联**：
-     * 当 `URL_FETCH` 条目在 `FETCH_MEDIA` 阶段因源站风控拉流失败（`media_status = 'FAILED'`，此时可能已抓取并保存了标题、简介、`cover_fid` 甚至 `cc_subtitle_json`）时，用户可直接在该条目上走 `init -> chunks -> complete` 补传本地视频文件；
-     * 补传 `complete` 后将 `media_status` 置为 `'READY'`，**完整保留该条目已有的 `cover_fid` 与 `cc_subtitle_json` 不被覆盖**（`EXTRACT_FRAMES` 仅在 `cover_fid == ''` 时才截取首张非黑屏关键帧生成封面），直接投递 `EXTRACT_FRAMES` 接续跑完 ASR 与画面索引。
+     * 当已有条目拉流失败或待补流时，直接在该条目上初始化上传，将 `media_status` 置为 `UPLOADING`、当前媒体来源 `ingest_mode` 更新为 `FILE_UPLOAD`，仍使用该条目的 ID，不重复建档；不同来源的文件不混用分片，本次上传使用对应文件 hash 的检查点；
+     * 上传及完成校验过程中保留已有外部标识、元数据、`cover_fid` 与 `cc_subtitle_json`。`complete` 成功后置 `media_status = 'READY'`、`visual_status = 'PROCESSING'`，投递 `EXTRACT_FRAMES`。仅在没有封面时生成封面。
 
 2. **双轨字幕（CC + ASR）统一处理、热词构造与建索引规则**：
-   * **`FETCH_MEDIA` 仅拉取落库、不建倒排**：在 `FETCH_MEDIA` 阶段，若原视频存在平台 CC 字幕，仅将其原始 JSON 存入 `video_content.cc_subtitle_json`（无 CC 则置 `cc_status = 'NONE'`），**不在此阶段单独操作 Bleve**；
+   * **`FETCH_MEDIA` 仅拉取落库、不建倒排**：在 `FETCH_MEDIA` 阶段，若原视频存在平台 CC 字幕，仅将其原始 JSON 存入 `video_content.cc_subtitle_json`（源站返回空字幕列表——含登录态失效的静默空值——或本无 CC 则置 `cc_status = 'NONE'`；CC 接口调用失败置 `cc_status = 'FAILED'`，不阻塞媒体传输与下游分支，随 `FETCH_MEDIA` 重投恢复），**不在此阶段单独操作 Bleve**；
    * **ASR 热词（Hotwords）构造规则**：仅提取结构化短词——取 **`creator.name`（创作者昵称）+ `video_item.tags_json`（标签数组，过滤长度 $>15$ 的长句）** 传入 Python ASR 接口（严禁将整段自然语言简介 `description` 或长标题塞入 `hotwords`，以免干扰声学解码器先验）；
-   * **`TRANSCRIBE_AUDIO` 统一构建双轨 Bleve 索引**：当 Python ASR 返回带声纹代号（`"S01"`, `"S02"`）的转写结果并存入 `video_content.asr_transcript_json` 后，Go 将该视频的 `cc_subtitle_json`（若非空）与 `asr_transcript_json` **一起执行归一化，通过 `bleve.Batch` 一次性写入 `"{id}:cc"` 与 `"{id}:asr"` 两个独立文档**，随后原子更新 `asr_status = 'READY'`（若有 CC 则同步置 `cc_status = 'READY'`）及 `norm_version = CurrentNormVersion`。
+   * **没有 ASR 就按空结果处理**：无音轨时跳过模型调用，无语音时接受模型返回的空 `segments`，均将 `asr_transcript_json` 存为 `[]`，最终 `asr_status = 'NONE'`。缺失的 CC 同样作为空输入参与处理，不因此阻塞画面索引；网络错误或推理异常仍按失败重试，不伪装成无语音；
+   * **`TRANSCRIBE_AUDIO` 统一构建双轨 Bleve 索引**：ASR 结果（含合法空结果）落库后，Go 将 CC 与 ASR **一起归一化，在同一个 `bleve.Batch` 中更新两轨**：非空轨写入 `"{id}:cc"` / `"{id}:asr"`，空轨删除对应旧文档。成功后在 MySQL 事务中更新每轨 `READY / NONE` 与单个 `norm_version = CurrentNormVersion`；两轨都为空也正常完成，不创建空文本索引文档。
 
 3. **按需 AI 导读（`GENERATE_SUMMARY`）与 `speaker_map_json` 业务规则**：
    * **默认态**：视频入库及 ASR 跑完后，`summary_status` 保持为 `'NONE'`，`video_content` 表中的 `overall_summary`、`chapters_json`、`speaker_map_json` **默认全为 `NULL`**（ASR 声纹模型仅能按音色区分出匿名编号 `"S01"`、`"S02"`，无法得知真实人名）。
@@ -90,15 +106,18 @@
    * **LLM 输入组装与角色推断**：
      * Go 从 MySQL 读取 **`creator.name` + `video_item.title / part_title` + `video_content.description`（视频简介）+ `asr_transcript_json`（带 `[S01]/[S02]` 的对话文本）+ `cc_subtitle_json`（若有，提供准确专有名词写法参照）** 一并送入 LLM；
      * 通过 `ResponseFormatJSONSchema` 一次性生成并落库 `overall_summary`、`chapters_json` 与 `speaker_map_json`：若 LLM 能从简介、片头自我介绍或互相称呼中推断出具体身份，则输出如 `{"S01": "UP主(xxx)", "S02": "嘉宾(yyy)"}`；若上下文无姓名线索，则兜底输出角色描述（如 `{"S01": "主讲人"}`）；若仅有无声纹的 CC 字幕而无 ASR，则输出 `{}`。
-   * **展示层降级与原始数据不可变性**：`asr_transcript_json` 原文内永远保持稳定的 `"S01"` / `"S02"` 不被改写；当 `speaker_map_json` 为 `NULL` 时，检索结果与详情页直接展示 `[ASR · S01]`；当 `speaker_map_json` 非空时，前端在展示层将 `S01` 映射渲染为可读角色名。
+   * **展示层降级与原始数据不可变性**：`asr_transcript_json` 内的 `"S01"` / `"S02"` 不被姓名改写；映射仅对当前转写稿有效，不假定重新 ASR 后编号仍对应同一人。没有对应映射时展示原始编号，存在映射时仅在展示层替换。
+   * **重跑后的失效规则**：重新 ASR 或替换媒体导致字幕内容更新时，必须 invalidate 两轨的 `SubtitleDoc` L1 缓存及相关查询结果缓存，并将 `overall_summary / chapters_json / speaker_map_json` 清为 `NULL`、`summary_status` 置为 `NONE`，等待用户按需重新生成。仅从同一份字幕重建 Bleve 不清除导读；索引内容变化时失效缓存的片段 IDF，避免沿用旧统计。
 
-4. **单阶段失败重跑（Retry）与 `1d TTL` 过期回退规则**：
-   * 当某个阶段处于 `FAILED` 时，用户点击重试，Go 检查 `checkpoint_json` 中该阶段所需的上游 SeaweedFS 临时产物（`audio_fid / manifest_fid / video_fid`）是否存在且未过期（`now < expire_at`）：
-     * **未过期（在 1 天 TTL 有效期内）**：直接复用 SeaweedFS 中已有的临时产物，仅重投失败阶段对应的消息（如仅重投 `TRANSCRIBE_AUDIO` 或 `EMBED_VISUAL`）；
-     * **已过期（超过 1 天 TTL）**：若 `ingest_mode == 'URL_FETCH'`，则自动回退重投 `FETCH_MEDIA` 重新拉流；若 `ingest_mode == 'FILE_UPLOAD'`，则置 `media_status = 'UPLOADING'` 并提示用户临时流已过期、需重新上传视频文件。
+4. **单阶段失败重跑（Retry）与 `3d TTL` 过期回退规则**：
+   * **媒体尚未传完时恢复**：在原条目上恢复为 `UPLOADING`，读取 `checkpoint_json.media.audio_chunks / video_chunks`，按前述共用规则补齐分片；不要求先有完整的 `audio_fid / video_fid` 才能续传，也不因重试从零开始。来源决定是重投 `FETCH_MEDIA` 由 Go 继续拉取，还是由浏览器继续上传。
+   * **后续处理阶段失败时恢复**：用户点击重试，Go 检查 `checkpoint_json` 中该阶段所需的上游 SeaweedFS 临时产物（`audio_fid / manifest_fid / video_fid`）是否存在且未过期（`now < expire_at`）：
+     * **未过期（在 3 天 TTL 有效期内）**：直接复用 SeaweedFS 中已有的临时产物，仅重投失败阶段对应的消息（如仅重投 `TRANSCRIBE_AUDIO` 或 `EMBED_VISUAL`）；
+     * **已过期（超过 3 天 TTL）**：`URL_FETCH` 可回退重投 `FETCH_MEDIA`；手动上传的媒体需提示重新上传，在原条目上进入 `UPLOADING` 并重新记录分片，不创建新条目。
+   * **画面分支状态**：`visual_status = 'PROCESSING'` 覆盖已排队的抽帧与后续视觉编码；抽帧失败也置 `visual_status = 'FAILED'`，`checkpoint_json.errors.{stage}` 按阶段名记录原因（双分支并发失败互不覆盖）。若 `manifest_fid` 尚未生成，重试 `EXTRACT_FRAMES`，否则重试 `EMBED_VISUAL`。`asr_status / summary_status` 的 `PROCESSING` 同样包含排队等待。
 
 5. **归档视频下架删除规则**：
-   * **删除前置校验**：若目标 `video_item` 有任何阶段处于执行中（`media_status IN ('FETCHING', 'UPLOADING')` 或 `asr_status / visual_status / summary_status == 'PROCESSING'`），拒绝删除并返回 `409 Conflict`；
+   * **删除前置校验**：若条目正在传入媒体（`media_status = 'UPLOADING'`）或有已排队/执行中的处理任务（`asr_status / visual_status / summary_status = 'PROCESSING'`），拒绝删除并返回 `409 Conflict`。
    * **同步幂等清理顺序**：对处于终态的视频，Go 在请求内按 **“先删内嵌 Bleve 文档（`"{id}:asr"` 与 `"{id}:cc"`）$\to$ 再删 Qdrant 向量（按 `visual_model` 对应 Collection 的 `video_item_id` Filter）$\to$ 再删 SeaweedFS 封面 `cover_fid` 与残留临时 `fid` $\to$ 全部成功后再物理删除 MySQL `video_content` 与 `video_item` 行”** 的顺序同步执行。因前序删除均幂等，若中途报错 MySQL 记录仍在，再次调用即可删净。
 
 ---
@@ -114,7 +133,7 @@
 2. **拉取（Fetch）**：
    * 拉取创作者资料与分页投稿列表；
    * 拉取单视频元数据、分 P 列表、封面图字节流（转存为 SeaweedFS 永久 `cover_fid`）及平台原生 CC 字幕；
-   * 解析分离后的纯音频流与 360p 纯画面流直链及所需请求头，交由 Go 统一的 `4MB Range` 分片下载器写入 SeaweedFS（`?cm=true&ttl=1d`）。
+   * 解析分离后的纯音频流与 360p 纯画面流直链及所需请求头，交由 Go 的 `4MB Range` 分片下载器读取缺失分片；其落盘、检查点记录与清单合成逻辑与用户上传共用，统一写入 SeaweedFS（`?cm=true&ttl=3d`）。
 3. **渲染（Render）**：
    * 根据 `video_item`（含 `external_id`、`part_id`、`page_no`、`extractor_meta_json`）与目标秒数 `sec`，统一渲染**精确到秒的原视频跳转链接**（如 B 站 `?p=2&t=134`、YouTube `&t=134s`、`other` 回退 `source_url`）、**创作者主页链接**以及可选的**平台官方 `iframe` 嵌入播放器参数**。
 
@@ -136,7 +155,7 @@
    * YouTube 的音视频流 URL 带有动态 JS 混淆签名（`signatureCipher` 与 `n` 限速参数）。`YouTubeExtractor` 内部调用 `yt-dlp --dump-single-json --no-playlist --skip-download`（`-J` 模式，**只解析 JSON、不直接下载媒体文件**），提取视频元数据、封面（下载转存至 SeaweedFS `cover_fid`，解决国内网络无法直连 `i.ytimg.com` 的问题）、字幕直链以及解密后的 `formats[]` 音视频流直链。
 2. **音视频流在 Go 端的统一 `4MB` 分片拉取**：
    * 从 `formats[]` 中选出纯音频流（`vcodec == "none"`）和 360p 纯画面流（`acodec == "none" && height <= 360`），拿到解密后的 `googlevideo.com/videoplayback?...` 直链、`filesize` 及 `http_headers`；
-   * 交由 Go 统一的分片下载器按 `4MB` 窗口通过 HTTP `Range: bytes=start-end` 分片拉取写入 SeaweedFS Chunk `fid` 并更新 `checkpoint_json`。
+   * Go 先读取 `checkpoint_json.media`，仅对缺失分片按 `4MB` 窗口发起 HTTP `Range: bytes=start-end`；成功写入 SeaweedFS 后记录 Chunk `fid`，中断恢复时跳过已有有效分片。
 3. **原生字幕提取**：
    * 从 `subtitles`（人工 CC 字幕）中提取 `vtt` / `srv3` 直链由 Go 下载解析存入 `cc_subtitle_json`。
 
@@ -144,7 +163,7 @@
 
 ## 3. 多模态与语音模型深度调研及选型对比
 
-> **完整评测榜单与 190 个数据集细粒度指标拆解**请参见配套文档：<ref_file file="/home/apkipa/github-repos/UpSeek-java/docs/plans/LEADERBOARD_BENCHMARKS.md" />
+> **完整评测榜单与 190 个数据集细粒度指标拆解**请参见配套文档：[LEADERBOARD_BENCHMARKS.md](./LEADERBOARD_BENCHMARKS.md)
 
 ### 3.1 视觉/跨模态 Embedding 模型对比与设计取舍 `[榜单实测]` `[官方文档]`
 
@@ -192,11 +211,11 @@
      2. **单次 Batch 图片上限为 `10` 张**：`input.contents` 元素总数 $\le 20$ 且**单次图片数量最多 `10` 张**（若传 32 张会直接报 `400 InvalidParameter`）；
      3. **`enable_fusion` 独立/融合模式切换**：入库批量编码关键帧时必须传 `"enable_fusion": false`（每张图返回独立向量）；而在查询端做“裁剪子图 + Task Prompt”联合检索时，必须传 **`"enable_fusion": true`** 将指令与裁剪图融合编码为 1 个查询向量。
 3. **为什么否决“运行时动态切换模型”，改用“启动配置静态绑定 + `visual_model` 失效标记机制”？**
-   * **运行时切模型的致命缺陷**：字幕底稿（`cc_subtitle_json / asr_transcript_json`）永久保存在 MySQL 中，因此升级 `norm_version` 时可随时从文本全自动重建 Bleve 索引；但视觉路的原视频流与关键帧在 SeaweedFS 中仅有 **`1 天 TTL`**，过期即物理销毁。若在运行期动态切换 Embedding 模型，所有超过 1 天 TTL 的历史视频视觉向量将瞬间失效（在新模型下无法检索），且**无法在不重新爬流/重传文件的情况下自动重建**。
+   * **运行时切模型的致命缺陷**：字幕底稿（`cc_subtitle_json / asr_transcript_json`）永久保存在 MySQL 中，因此升级 `norm_version` 时可随时从文本全自动重建 Bleve 索引；但视觉路的原视频流与关键帧在 SeaweedFS 中仅有 **`3 天 TTL`**，过期即物理销毁。若在运行期动态切换 Embedding 模型，所有超过 3 天 TTL 的历史视频视觉向量将瞬间失效（在新模型下无法检索），且**无法在不重新爬流/重传文件的情况下自动重建**。
    * **Go 端 `EmbeddingProvider` 接口与 `visual_model` 失效标记设计**：
      1. **配置期静态选型**：通过 `config.yaml` 在启动时绑定唯一激活的 `EmbeddingProvider`（封装 `ModelSpaceID() string`、`Dimensions() int`、**`MaxBatchSize() int`**［本地 GPU 返回 `32`，百炼 API 返回 `10`］及内部 Prompt 组装逻辑），对应 Qdrant Collection `visual_frames_{modelSpaceId}`。
      2. **Invalidation 判定与恢复逻辑（读时动态判定 vs 启动自愈）**：
-     * **字幕失效（启动自动自愈）**：Go 启动时扫描到 `norm_version != CurrentNormVersion` 的记录，直接从 `video_content` 里的 JSON 文本自动重建 Bleve 索引并更新 `norm_version`；
+     * **字幕失效（启动自动自愈）**：仅对两轨输入已确定的条目重建：CC 已获取或确定缺失，`asr_transcript_json` 已有结果（可以是 `[]`）。此时若 `norm_version != CurrentNormVersion`，从 MySQL 统一重建两轨并更新版本；尚未完成 ASR 的新条目继续原流水线，不在启动时抢先发布 CC。索引目录缺失时，从上述已完成条目全量重建，不依赖版本差异筛选；
      * **视觉失效（读时计算 `OUTDATED`，零全表更新）**：数据库 `visual_status` 物理列仍保持 `'READY'`，同时记录构建该向量时的 `visual_model`；在 API 序列化返回或检索过滤时，若检测到 `visual_status == 'READY' && visual_model != CurrentModelSpaceID`，对外计算的生效状态即为 **`OUTDATED（模型已变更/待重建）`**（好处：无需全表 `UPDATE`，且若将配置切回原模型，原 Collection 中的向量即刻恢复 `READY` 可用）。
 
 #### 3.1.4 为什么不需要额外部署独立 OCR 模型（如 PaddleOCR）？
@@ -228,7 +247,7 @@
 
 为了兼顾本地开发调试效率与职责解耦，系统采用 **“Go 独占业务编排与中间件访问 + Python 仅作 100% 纯粹的无状态模型推理服务（Stateless Inference Server）”** 的架构：
 1. **状态、存储与消息队列中间件（`MySQL 8.0` + `Redis` + `Qdrant` + `SeaweedFS` + `RocketMQ 5.x`）**：统一编写在根目录 `docker-compose.yml` 中，**仅由 Go 核心后端连接与读写**。其中：
-   * **SeaweedFS**（Apache-2.0，基于 Facebook Haystack 论文的海量小文件合并存储架构）负责持久化视频封面（`cover_fid`，不设 TTL）以及各解析阶段的中间产物（`.m4s` 音视频流、30~80 张去重关键帧 `.webp`、Batch 向量分片，均带 `?ttl=1d` 在有效期内保留复用，到期自动清理）；
+   * **SeaweedFS**（Apache-2.0，基于 Facebook Haystack 论文的海量小文件合并存储架构）负责持久化视频封面（`cover_fid`，不设 TTL）以及各解析阶段的中间产物（`.m4s` 音视频流、30~80 张去重关键帧 `.webp`、Batch 向量分片，均带 `?ttl=3d` 在有效期内保留复用，到期自动清理）；
    * **RocketMQ 5.x**（采用 `namesrv` + `mqbroker --enable-proxy` Local 同进程模式部署）由 **Go 端独占生产与消费**：负责异步入库与总结任务削峰、`SimpleConsumer` 算力背压与按 Batch 动态续期、以及原生定时延迟重试。
 2. **Python 纯模型推理服务（FastAPI，零业务与中间件耦合）**：
    * **职责纯粹性**：Python 进程**不连接 RocketMQ、不连接 MySQL、不连接 Redis 或 Qdrant**，仅对外提供无状态的 **多模态 Embedding 接口** 与 **ASR 语音转写接口**（使 Go 调用本地 Python 推理服务与调用云端在线 API 完全同构）。
@@ -244,12 +263,12 @@
 | 模块职责 | 最终选定库 / 方案 | 被淘汰的同领域的备选库 | 选型依据与源码级避坑要点 |
 | :--- | :--- | :--- | :--- |
 | **1. 内嵌字幕全文检索**<br>*(对应 4.3 节 1/2/3-gram 位置索引)* | **`github.com/blevesearch/bleve/v2`**<br>*(最新 `v2.6.1`，Apache-2.0，默认 `scorch` 引擎 + `zapx` 段格式)* | • `blugelabs/bluge`（原作者分支项目，近两年提交停滞）<br>• `go-sqlite3` FTS5 `trigram`（不支持 1~2 字符检索，且无法暴露底层位置流算极大公共片段） | 1. **活跃度**：Bleve v2 由 Couchbase 团队及社区持续维护（LFX 健康度 84/100）`[官方文档]`。<br>2. **⚠️ 源码级避坑（极重要）**：查证 `bleve/v2/analysis/token/ngram/ngram.go` 源码发现，其内置 `NgramFilter` 切出的所有子 n-gram 均复用了父 Token 的同一个 `Position = 1` `[源码核实]`，会导致 `PhraseQuery` 位置连续判定失效！**必须自定义一个 20 行的 `RuneNGramTokenizer`（实现 `analysis.Tokenizer` 接口），按 `[]rune` 下标输出 `Position = i + 1`**。<br>3. **底层位置流读取**：通过 `index.Advanced()` 获取 `index.IndexReader` $\rightarrow$ 调用 `TermFieldReader(ctx, term, field, false, false, true)`，即可直接读取 `reader.Count()`（文档频率 DF）并通过 `Next(preAlloced)` 遍历 `TermFieldDoc.Vectors` 中的 `Pos / Start / End` `[源码核实]`，功能与 Java Lucene `PostingsEnum` 完全等价。 |
-| **2. 字符归一化与繁转简**<br>*(对应 4.3.2 节)* | **`golang.org/x/text/unicode/norm`**<br>+ `//go:embed` 内嵌 OpenCC **`TSCharacters.txt` 单字表（取首候选，`map[rune]rune`）** | • `liuzl/gocc` / `longbridge/opencc` 默认 `t2s`（含 `TSPhrases.txt` 词组表）<br>• 单字等价类并查集坍缩 | **⚠️ 源码与词表实测核查（三难取舍）**：<br>1. **纯单字首候选（`TSCharacters.txt[0]`）已覆盖 99% 一简对多繁**：实测 `發/髮→发`、`後→后`、`乾/幹→干`、`復/複→复`、`裏/裡→里`、`臺/檯/颱→台`、`係/繫→系`、`鐘/鍾→钟`、`匯/彙→汇`、`麵→面` 的首候选已全部收敛到同一简体字 `[源码核实]`，且严格保持逐字上下文无关（100% 满足 4.3.7“任意原文子串必进第一档”属性测试）与简体 0 Misfire。<br>2. **为何否决“单字等价类坍缩”**：`TSCharacters.txt` 中有 71 个多候选字（含 `畫→画 划`、`像→像 象`、`鍊→炼 链`、`哩→哩 里`）`[源码核实]`，坍缩会导致简体高频字 `画=划`、`像=象`、`链=炼`、`哩=里` 合并而产生严重 Misfire。<br>3. **为何否决 `TSPhrases.txt` 词组表**：词组匹配依赖上下文边界，截断词组边界的子串（如从 `今天反覆測試` 截取 `覆測`，或从 `康乾盛世` 截取 `乾盛`）会使入库与查询转换不一致，直接打破 4.3.7 的属性测试。<br>4. **边界处理**：极少数“两个字在简体均独立存在、仅港台特定词用字不同”的情况（如港台写 `反覆/計畫/沈沒` vs 大陆写 `反复/计划/沉没`），跨写法检索时自然落入第二档（部分命中，如 `反复测试` 命中 `反`+`测试` 3/4 覆盖率），不在归一化层引入词典破坏子串不变性。 |
+| **2. 字符归一化与繁转简**<br>*(对应 4.3.2 节)* | **`golang.org/x/text/unicode/norm`**<br>+ `//go:embed` 内嵌 OpenCC **`TSCharacters.txt` 单字表（取首候选，`map[rune]rune`）** | • `liuzl/gocc` / `longbridge/opencc` 默认 `t2s`（含 `TSPhrases.txt` 词组表）<br>• 单字等价类并查集坍缩 | **⚠️ 源码与词表实测核查（三难取舍）**：<br>1. **纯单字首候选**：实测 `發/髮→发`、`後→后`、`乾/幹→干`、`復/複→复`、`裏/裡→里`、`臺/檯/颱→台`、`係/繫→系`、`鐘/鍾→钟`、`匯/彙→汇`、`麵→面` 的首候选已收敛到同一简体字 `[源码核实]`，该转换本身保持逐字上下文无关。完整归一化还包含 NFKC 与排版规则，召回保证以 4.3 的归一化序列为准，不承诺任意原始码点切片都保留子串关系。<br>2. **为何否决“单字等价类坍缩”**：`TSCharacters.txt` 中有 71 个多候选字（含 `畫→画 划`、`像→像 象`、`鍊→炼 链`、`哩→哩 里`）`[源码核实]`，坍缩会导致简体高频字 `画=划`、`像=象`、`链=炼`、`哩=里` 合并而产生误命中。<br>3. **为何否决 `TSPhrases.txt` 词组表**：词组匹配依赖上下文边界，截断词组（如从 `今天反覆測試` 截取 `覆測`，或从 `康乾盛世` 截取 `乾盛`）会使入库与查询转换不一致，影响常见截断查询。<br>4. **边界处理**：`反覆/反复`、`計畫/计划`、`沈沒/沉没` 等用词差异自然落入第二档（如 `反复测试` 命中 `反`+`测试`，覆盖 3/4），不增加词组规则。 |
 | **3. 向量数据库与 Go 客户端**<br>*(Qdrant `v1.19.2`)* | **`Qdrant`** (`Rust` 单二进制容器)<br>+ 官方 Go SDK **`github.com/qdrant/go-client`** (`v1.19.4`，Apache-2.0) | • **`Milvus` (`v2.6.14`)**：标准 Compose 需 `standalone + etcd + minio` 3 容器，必须 `LoadCollection` 驻留内存，且旧 `milvus-sdk-go/v2` 已废弃迁入主仓库 `milvus/client/v2`<br>• **`Weaviate` (`v1.37+`)**：Go SDK `v5.7.3` 仍以 GraphQL 为主（gRPC 搜索仅标为 Experimental）<br>• **`pgvector` (`0.8`)**：需额外部署 PostgreSQL，与现有 MySQL 8.0 双栈割裂<br>• **`Chroma`**：不支持嵌套数组 Metadata 且缺官方 gRPC Go SDK | 1. **轻量零依赖**：Rust 单容器空载内存仅 `~80MB`、空载 CPU `0%`，支持 `mmap` 按需读盘与 `v1.18/v1.19` 的 Scalar/Binary/TurboQuant 4-bit 量化 `[官方文档]`。<br>2. **Filterable HNSW**：将 Payload 倒排索引直接织入 HNSW 图遍历过程，按 `creator_id / platform / pub_ts` 过滤时不掉召回率。<br>3. **原生嵌套 JSON Payload**：直接存储多时间段数组 `intervals: [{start_sec, end_sec}]`，由 Go 端通过官方 Protobuf gRPC SDK 独占读写。 |
-| **4. 对象存储客户端**<br>*(SeaweedFS)* | 标准库 **`net/http`** 轻量封装（80 行）<br>*(支持小文件批量预分配与大文件 `?cm=true` 分片清单)* | • `aws-sdk-go-v2` 走 S3 网关（增加额外协议转换层且无法直接用 Volume 级批量 `fid` 分配与原生 `ChunkManifest`） | 1. **小文件批量分配**：Master `GET /dir/assign?count=N&ttl=1d` 一次为去重后的关键帧预分配 $N$ 个连续 `fid`。<br>2. **大流分片断点续传（`?cm=true`）**：查证 SeaweedFS `weed/operation/chunked_file.go` 源码，Volume Server 原生支持 **`ChunkManifest`（`PUT /{fid}?cm=true&ttl=1d`）**`[源码核实]`：Go 按 `4MB` `Range` 分片拉取音视频流并各自上传为独立 Chunk `fid`（支持按分片断点续传），最后提交 `ChunkManifest` JSON 合成单一入口 `audio_fid / video_fid`；下游读取或 `DELETE` 该入口 `fid` 时，SeaweedFS 自动流式拼接或级联删除全部分片。<br>3. **⚠️ 双端 TTL**：`ttl=1d` 必须在 `/dir/assign` 和 `PUT` 上传时**同时传递两次** `[官方文档]`。 |
+| **4. 对象存储客户端**<br>*(SeaweedFS)* | 标准库 **`net/http`** 轻量封装（80 行）<br>*(支持小文件批量预分配与大文件 `?cm=true` 分片清单)* | • `aws-sdk-go-v2` 走 S3 网关（增加额外协议转换层且无法直接用 Volume 级批量 `fid` 分配与原生 `ChunkManifest`） | 1. **小文件批量分配**：Master `GET /dir/assign?count=N&ttl=3d` 一次为去重后的关键帧预分配 $N$ 个连续 `fid`。<br>2. **大流分片断点续传（`?cm=true`）**：查证 SeaweedFS `weed/operation/chunked_file.go` 源码，Volume Server 原生支持 **`ChunkManifest`（`PUT /{fid}?cm=true&ttl=3d`）**`[源码核实]`：Go 按 `4MB` `Range` 分片拉取音视频流并各自上传为独立 Chunk `fid`（支持按分片断点续传），最后提交 `ChunkManifest` JSON 合成单一入口 `audio_fid / video_fid`；下游读取或 `DELETE` 该入口 `fid` 时，SeaweedFS 自动流式拼接或级联删除全部分片。<br>3. **⚠️ 双端 TTL**：`ttl=3d` 必须在 `/dir/assign` 和 `PUT` 上传时**同时传递两次** `[官方文档]`。 |
 | **5. 关系型数据库访问**<br>*(MySQL 8.0)* | **`gorm.io/gorm`** (`v1.31.2`，可选配 `gorm.io/gen` `v0.3.29`) | • `entgo.io/ent`（图模型代码生成过重）<br>• `sqlc`（处理动态可选搜索过滤条件较繁琐） | 全库共 4 张表（`sys_user`、`creator`、`video_item`、`video_content`，主表与大文本字段 1:1 冷热分离，彻底砍掉每视频上千行的 `subtitle_segment` 碎片表）。`GORM` 支持 `AutoMigrate` 与动态条件拼接。 |
 | **6. 消息队列与任务编排**<br>*(Go 独占生产与消费)* | **`RocketMQ 5.x`** (`Apache-2.0`)<br>• Go: `github.com/apache/rocketmq-clients/golang/v5` (`v5.1.4`)<br>*(Python 仅作纯 HTTP/gRPC 推理服务，无需接入 MQ)* | • `apache/rocketmq-client-go/v2`（旧 4.x Remoting 协议）<br>• `Kafka`（分区模型不适合作分钟级单条任务流控与任意精度定时延迟重试） | **✅ 已定案（Go 单端闭环编排）**：<br>1. **Go 独占消费与编排**：由 Go 统一拉取 RocketMQ 异步解析任务、按 Batch 调无状态推理接口并直接操作 MySQL/Bleve/Qdrant，省去跨语言 MQ 回执队列。<br>2. **原生任意精度定时/延迟消息**：遇源站 `-352` 或模型 API `429` 限流时一行代码设 `DeliveryTimestamp` 指数退避重试。<br>3. **`SimpleConsumer` 背压与按 Batch 续期**：Go 的视觉/ASR 消费者使用 `Receive(1, invisibleDuration)` 控制对推理端的并发度，每算完一个 Batch 调 `ChangeInvisibleDuration` 动态续期。<br>4. **版本与容器轻量化**：Go 锁定修复了 `Sign` 空指针的 `v5.1.4`；Docker 启用 `sh mqbroker --enable-proxy`（Local 同进程模式）`[官方文档]`。 |
-| **7. 进程内 L1 缓存与并发原语** | • L1 缓存：**`github.com/maypok86/otter`**（或 `hashicorp/golang-lru/v2/expirable`）<br>• 并发：**`golang.org/x/sync/errgroup`** + **`singleflight`** + **`x/time/rate`** | **`github.com/dgraph-io/ristretto/v2`** | 实测基准表明 `ristretto` 在混合读写争用下因缓冲通道丢弃写入（drop writes），在小容量缓存（$< 10,000$ 条）上命中率显著退化；`otter`（无锁/低争用 `W-TinyLFU`）或带 TTL 的 `golang-lru/v2/expirable` 在吞吐与命中率上更稳定。并发编排与请求合并直接使用 Go 官方 `x/sync` 原语。 |
+| **7. 进程内 L1 缓存与并发原语** | • L1 缓存：**`github.com/maypok86/otter`**（或 `hashicorp/golang-lru/v2/expirable`）<br>• 并发：**`golang.org/x/sync/errgroup`** + **`singleflight`** + **`x/time/rate`** | **`github.com/dgraph-io/ristretto/v2`** | 实测基准表明 `ristretto` 在混合读写争用下因缓冲通道丢弃写入（drop writes），在小容量缓存（$< 10,000$ 条）上命中率显著退化；`otter`（无锁/低争用 `W-TinyLFU`）或带 TTL 的 `golang-lru/v2/expirable` 在吞吐与命中率上更稳定。并发编排与请求合并直接使用 Go 官方 `x/sync` 原语；`x/time/rate` 用于 `Extractor` 平台级与 LLM/Embedding API 客户端的出口限速（见 1.4）。 |
 | **8. Web 框架与 LLM 总结 SDK** | • Web + SSE：**`github.com/gin-gonic/gin`**<br>• LLM SDK：**`github.com/openai/openai-go/v3`** (`v3.79.0`) | `gofiber/fiber`（底层基于 `fasthttp`，不兼容标准库 `net/http` 接口与上下文） | `Gin` 兼容标准 `net/http`，写 SSE 实时进度流极简；`openai-go/v3` 原生兼容 Go 1.27，支持自定义 `BaseURL`（无缝切换通义千问 / DeepSeek API）与 `ResponseFormatJSONSchema` 结构化输出。 |
 | **9. 轻量前端技术栈**<br>*(`frontend/` 目录)* | **`Vue 3 + TypeScript + Vite + Tailwind CSS`**<br>*(零重型外设库：手写原生 `<canvas>` 矩形框选裁剪 + 原生 `EventSource` SSE)* | • `Next.js / Nuxt`（SSR 对独立 Go 后端纯属冗余）<br>• `vue-cropper`（已停更 2 年） / `react-easy-crop`（仅限固定视口头像裁剪）<br>• `@microsoft/fetch-event-source`（已冻结停更） | 前端仅承担归档浏览、上传与检索交互，不引入容易过时且增加包体积的第三方裁剪/SSE 封装库，直接用几十行原生 `<canvas>` 鼠标框选切 `Blob` 与浏览器原生 `EventSource` 实现。 |
 | **10. 视频流解码与像素预筛**<br>*(Go `EXTRACT_FRAMES`)* | **轻量 Cgo 绑定 `libavformat + libavcodec + libavutil`**<br>+ **`unsafe.Slice` 零拷贝原位访问 `AVFrame->data[0]`** | • `os/exec` 调 `ffmpeg` 子进程（每次 `fork/exec` + 全帧强制 `YUV->RGB` 转换 + 内核管道二次拷贝）<br>• `asticode/go-astiav`（`v0.43.0` 强绑死 FFmpeg `n8.0`，且其 `FrameData.ToImage()` 内部调用 `av_image_copy_to_buffer` 强制深拷贝 `[源码核实]`） | H.264/H.265/AV1 解码出的原生 `AVFrame` 为 `YUV420P` 平面格式，其中 `frame->data[0]` **本身就是现成的全分辨率 8-bit 灰度亮度平面（Luma $Y$）**。Go 用 `unsafe.Slice` 直接原位映射 `data[0]` 计算黑屏方差、64-bit `dHash`（`math/bits.OnesCount64`）与 `32×32` 缩略图 `SSIM`：**对 70%~85% 被过滤的静止废帧实现 0 字节拷贝、0 次 `YUV->RGB` 转换与 0 Go 堆内存分配**；仅对留下的 15%~30% 有效帧在 `av_frame_unref` 前原位包装为 `image.YCbCr` 编码上传。 |
@@ -263,14 +282,14 @@
 1. **第一级（Go 进程内 `libavcodec` 零拷贝解码、手动上传音轨剥离与 $Y$ 平面像素级预去重）**：
    * **进程内解码与手动上传音轨免重编码剥离（Stream Copy）**：
      * 平台自动抓取（`URL_FETCH`）拿到的天然是分离好的 `audio_fid` 与 360p `video_fid`（`EXTRACT_FRAMES` 与 `TRANSCRIBE_AUDIO` 可立即并行启动）；
-     * 若为用户手动分片上传的音画合成文件（`FILE_UPLOAD` 的 `.mp4 / .mkv`，初始仅有 `video_fid` 而 `audio_fid` 为空），则先执行 `EXTRACT_FRAMES`：Go 在 `libavformat` 解复用循环（`av_read_frame`）中，顺手将音频流包（`AVMEDIA_TYPE_AUDIO`）免重编码（Stream Copy）剥离写入独立的轻量 `audio_fid`（仅数 MB）存入 SeaweedFS（`?ttl=1d`），剥离完成后立即投递 `TRANSCRIBE_AUDIO` 与 `EMBED_VISUAL` 并行执行，避免 Python ASR 服务拉取数百 MB 的完整视频文件。
+     * 若为用户手动分片上传的音画合成文件（`.mp4 / .mkv`，初始仅有 `video_fid`），则先执行 `EXTRACT_FRAMES`：Go 在解复用循环中将音频包免重编码剥离为独立 `audio_fid`，与关键帧清单一同保存后，投递 `TRANSCRIBE_AUDIO` 与 `EMBED_VISUAL` 并行执行。无音轨也进入统一字幕处理，只将 ASR 输入视为空，不要求生成音频文件。
      * 对视频流（`AVMEDIA_TYPE_VIDEO`）配置 `codecCtx->skip_frame = AVDISCARD_NONREF` 跳过非参考 B 帧，解码出原生 `YUV420P` 的 `C.AVFrame`。
    * **原位 $Y$ 平面像素级预筛（砍掉 70%~85% 静止冗余帧，0 字节拷贝、0 次 `YUV->RGB` 转换）**：
      * 在每次调用 `av_frame_unref(frame)` 之前，使用 `unsafe.Slice((*byte)(unsafe.Pointer(frame.data[0])), yStride*h)` 直接原位映射 `YUV420P` 的 **Luma $Y$（灰度亮度）平面**，依次执行三道微秒级 CPU 过滤：
        1. **废帧剔除**：计算 $Y$ 平面采样点亮度标准差，直接丢弃片头片尾纯黑屏、纯白转场帧；
        2. **连续静帧折叠（`64-bit dHash` + `32×32` 亮度块 `SSIM/L1` 差分）**：用 `math/bits.OnesCount64(prevHash ^ currHash)` 计算相邻帧汉明距离；若画面未发生实质变化（如同一页静止 PPT 停留 40 秒），直接将上一张保留帧的结束时间 `end_sec` 向后顺延，当前 `AVFrame` 直接 `unref` 释放（**全程 0 次 Go 堆分配、不转 RGB、不编码图片、不上传 SeaweedFS**）；
        3. **跨镜头完全重复画面预折**：若当前帧与本视频已保留帧的 `dHash` 完全一致且 `32×32` 亮度块误差低于阈值，直接合并时间段。
-     * **有效关键帧零转换编码**：仅对通过预筛的 15%~30% 有效关键帧（一部 30 分钟视频通常仅剩 **30 ~ 80 张**），将 `frame->data[0..2]` 原位包装为 Go 标准库 `image.YCbCr` 结构体直接编码为 `.jpg / .webp`（总共仅 `~1MB`），通过 `/dir/assign?count=N&ttl=1d` 批量写入 SeaweedFS（与 `video_fid` 均在 `1 天 TTL` 期内保留供重跑复用，到期自动清理）。
+     * **有效关键帧零转换编码**：仅对通过预筛的 15%~30% 有效关键帧（一部 30 分钟视频通常仅剩 **30 ~ 80 张**），将 `frame->data[0..2]` 原位包装为 Go 标准库 `image.YCbCr` 结构体直接编码为 `.jpg / .webp`（总共仅 `~1MB`），通过 `/dir/assign?count=N&ttl=3d` 批量写入 SeaweedFS（与 `video_fid` 均在 `3 天 TTL` 期内保留供重跑复用，到期自动清理）。
    * **单帧时间跨度（避免单帧簇退化为 0 秒单点）**：第 $i$ 张候选帧代表的时间区间定义为 **$[t_i, \min(t_{i+1}, t_i + \Delta_{\max}))$**（其中 $\Delta_{\max}$ 为最大保底抽帧间隔，如 $5\text{s}$），连续静帧折叠时直接将该区间并入前序保留帧，确保哪怕某个簇仅含 1 张关键帧，也具备非零的有效持续时间段。
 2. **第二级（Go 调 `EmbeddingProvider` 批量编码 + Go 内存高阈值 Medoid 代表帧聚簇）**：
    * 对第一级预筛留下的 $n$ 张有效关键帧（常规视频 $n \in [30, 80]$），由 Go 按 `EmbeddingProvider.MaxBatchSize()`（本地 GPU 为 `32` 张/批，百炼 API 为 `10` 张/批）调用 `EmbeddingProvider` 计算视觉向量 $\{v_0, v_1, \dots, v_{n-1}\}$（统一按选定 MRL 维度截断并做 L2 归一化，使 $\|v_i\|_2 = 1$）。
@@ -280,7 +299,7 @@
      由于 $v_{i^*}$ 本身就是单张清晰真实画面的单位归一化向量（$\|v_{i^*}\|_2 = 1$），**既 100% 保留了单帧细粒度局部特征（对局部截图框选检索 `I-VG` 至关重要），又天然处于单位球面上无需二次归一化，还能自动避开镜头切换边缘带动态模糊的过渡帧**。
    * **多时间区间合并**：将该簇内所有帧的时间跨度 $[t_{i, \text{start}}, t_{i, \text{end}})$ 按相邻或间隔 $\le 1\text{s}$ 合并为连续时间段数组（允许一个代表帧挂载多个不连续的时间区间，自然压缩反复出现的机位或 PPT）：
      $$\text{intervals}_k = \big[[t_{\text{start}, 1}, t_{\text{end}, 1}], [t_{\text{start}, 2}, t_{\text{end}, 2}], \dots\big]$$
-   * **写入向量库与 TTL 自动回收**：将 $(\text{video\_item\_id}, \mu_k, \text{intervals}_k)$ 写入 Qdrant 并将 `visual_status` 置为 `READY`；SeaweedFS 中的暂存文件在 `?ttl=1d` 有效期内保留供重跑复用，到期自动回收（详见 4.5）。
+   * **写入向量库与 TTL 自动回收**：将 $(\text{video\_item\_id}, \mu_k, \text{intervals}_k)$ 写入 Qdrant 并将 `visual_status` 置为 `READY`；SeaweedFS 中的暂存文件在 `?ttl=3d` 有效期内保留供重跑复用，到期自动回收（详见 4.5）。
 
 ---
 
@@ -289,15 +308,15 @@
 1. **为什么不论有无 CC 字幕，默认都跑自建 ASR 并独立存储？**
    * **平台 CC 字幕（`cc_subtitle_json`）与自建 ASR（`asr_transcript_json`）性质不同、高度互补**：
      * **平台 CC 字幕**：若视频存在原生 CC 字幕，在 `FETCH_MEDIA` 阶段即可拉取落库 `cc_subtitle_json`（人工校对的词汇准确，但**完全没有说话人声纹标签 `[S01] / [S02]`**，且部分视频的 CC 轨实为 BGM 歌词轨、后期吐槽注释或外语翻译轨）；
-     * **自建 ASR（`FunASR / MOSS`）**：**无论该视频是否有 CC 字幕，入库时均默认执行 ASR 转写**（提取结构化的 `creator.name` 与 `video_item.tags_json` 作为 **Hotwords 热词**，产出带 `[S01]/[S02]` 说话人代号与毫秒时间戳的完整人声转写），独立存入 `asr_transcript_json`，随后在 `TRANSCRIBE_AUDIO` 阶段将 `cc_subtitle_json`（若有）与 `asr_transcript_json` 一起写入 Bleve 索引并更新 `norm_version`，两份数据并存、绝不互相覆盖。
+     * **自建 ASR（`FunASR / MOSS`）**：**有音频时不因存在 CC 而跳过 ASR**，使用 `creator.name + tags_json` 热词，产出匿名说话人代号与毫秒时间戳，独立存入 `asr_transcript_json`；无音轨或无语音时结果为 `[]`。随后在 `TRANSCRIBE_AUDIO` 中将两轨统一更新到 Bleve 并更新 `norm_version`，两份数据不互相覆盖。
 2. **单 Bleve 索引内按 `track` 字段标记双轨独立文档（共享全库 IDF 基数，绝不跨轨缝合）**：
    * **单索引双轨独立文档**：`asr_transcript_json` 与 `cc_subtitle_json` 写入同一个内嵌 Bleve 索引实例 `./data/bleve/subtitles_v{norm_version}.bleve`，Document ID 分别为 `"{video_item_id}:asr"` 与 `"{video_item_id}:cc"`，并通过 `track` 字段（`"asr"` 或 `"cc"`）标记轨来源。
    * **为什么同库按 `track` 标记比拆成两个独立目录更合理？**
-     1. **共享全库语料基数，防止 `cc` 稀疏导致 IDF 坍缩与跨库分数不可比**：全库 100% 的视频都有 ASR，但大量视频（无原生字幕视频、手动上传视频）没有 CC 字幕。若拆成两个索引，当仅少数视频有 CC 时，`subtitles_cc` 的总文档数 $N_{\text{cc}}$ 极小，会导致第二档 IDF 失真且与 ASR 索引的分数不在同一量纲；合在同一索引内，分子 $N$ 与分母 $\text{DF}$ 按相同比例缩放（$\log\frac{(1+p)V}{(1+p)\text{DF}} = \log\frac{V}{\text{DF}}$），既不扭曲词项相对稀缺度，又让 `cc` 与 `asr` 共享统一的 IDF 标尺，默认搜 `track = all` 只需跑 1 次查询；
+     1. **统一查询与统计口径**：一份索引即可检索全部字幕或按 `track` 过滤，无需查两份索引后再合并。IDF 统一按**非空字幕轨文档**统计：$N$ 是索引中的字幕文档总数，$\text{DF}$ 是含该片段的文档数，同一视频两轨都命中时计两个文档。增加 CC 不会让每个词的 DF 等比例增长，也不承诺权重与按视频统计完全相同；这是选定的文档级统计口径，不是拆分索引的理由；
      2. **杜绝跨轨张冠李戴**：`:cc` 与 `:asr` 依然是两个完全独立的 Bleve 文档；检索时支持按 `track = all`（不加 `track` 过滤）或 `track = asr | cc`（加 `track` 字段 `TermQuery` 过滤）查询，每条命中原样展示其真实轨来源（`[ASR · S01]` 或 `[CC]`），**绝不按时间戳重叠强行合并两轨或将 ASR 的说话人标签嫁接给 CC 文本**。
-   * **按需 AI 总结时双轨互补**：当用户点击「生成 AI 导读」时，将 `asr_transcript_json`（提供 `[S01]/[S02]` 说话人归属与完整口播）与 `cc_subtitle_json`（若存在，提供准确专有名词写法）作为两份明确标注来源的上下文一并送入 LLM 互补生成摘要、章节与角色映射。
+   * **空轨与按需 AI 总结**：无 ASR 时按 `[]` 处理，无 CC 时按空输入处理；统一 Batch 仅为非空轨建文档、删除空轨的旧文档。生成导读时，两份字幕明确标注来源，有什么内容就提供什么内容；只有 CC 时 `speaker_map_json = {}`，两轨都为空时不调用 LLM。
 3. **SeaweedFS 音频流 TTL 期内保留复用**：
-   * 拉取或用户上传剥离出的 `audio_fid` 写入 SeaweedFS 时携带 `?ttl=1d`，在 24 小时有效期内保留而不立即删除，方便在有效期内遇到异常时直接复用重跑 ASR 而无需重拉/重传音频流；到期后由 SeaweedFS 自动清理。
+   * 拉取或用户上传剥离出的 `audio_fid` 写入 SeaweedFS 时携带 `?ttl=3d`，在 72 小时有效期内保留而不立即删除，方便在有效期内遇到异常时直接复用重跑 ASR 而无需重拉/重传音频流；到期后由 SeaweedFS 自动清理。
 4. **按分 P 整体建倒排索引 + 内存 L1 缓存时间锚点二分（MySQL 为唯一事实源）**：
    * 每个索引内，单条字幕轨按时间顺序拼成一条归一化码点序列 `norm_seq` 作为 1 个 Bleve 文档（仅对 `g1 / g2 / g3` 建倒排，不在 Bleve 中重复存储原文或二进制锚点）；
    * Go 进程以 MySQL `video_content` 中的 JSON 为唯一事实源，按需构建并缓存在 `otter` L1 内存中的 `SubtitleDoc{NormSeq, CaseMask, Anchors(含 Spk/StartMs/EndMs), RawSegments}`（单视频仅 `~15KB`）；检索命中码点区间 `[pos_start, pos_end)` 后，直接在 Go 内存中对 `Anchors` 二分查找即可还原毫秒时间戳、说话人标签 `[S01]` 与原文 Snippet。检索方案详见 4.3。
@@ -307,7 +326,7 @@
 ### 4.3 字幕检索：不分词的字符 n-gram 位置索引（TBD-02 定案）
 
 #### 4.3.1 设计目标
-1. **字面命中必召回**：归一化后的 query 只要作为连续子串出现在所查字幕轨（`asr` 或 `cc`）的某个分 P 中，就必须返回，并排在所有非字面命中之前。
+1. **字面命中必召回**：归一化后的 query 只要作为连续子串出现在所查字幕轨的归一化序列中，就必须返回，并在**字幕检索结果**中排在所有非字面命中之前；最终混合榜由 4.4 的 RRF 排序，不额外承诺所有字面命中全局置顶。
 2. **整串未出现时仍可排序**：query 只有部分出现（片段换序、中间插字、多字少字）时，按片段稀缺度、覆盖率与距离排序。
 3. **零语言资源维护**：不使用分词词典、词干规则、同义词表；新词新梗无需任何更新即可检索。
 4. **中英文同一套规则**：汉字、字母、数字、符号、空格都按字符平等处理。与文字类型有关的只有两处：排版字符处理（4.3.2）与第一档的词边界特征（4.3.4）。原因是只有英文等文字在原文中用空格写出了词边界。
@@ -323,7 +342,7 @@
      * 空白：两侧最近的内容字符都不是汉字/假名时，压缩为一个空格；否则删除；
      * 其余符号一律是普通字符，原样保留：`C++`、`C#`、`Node.js`、`3.14` 不受影响；
      * 理由：字幕中的停顿标点和空格是字幕作者或 ASR 加上的排版，不是说出来的内容；若不统一，同一句话会因字幕排版不同而落入不同档位。
-  3. query 额外去掉首尾的空白与停顿标点，保证"query 是原文子串 ⇒ 归一化后仍是归一化原文的子串"。
+  3. query 额外去掉首尾的空白与停顿标点；召回保证以归一化后的序列为准，不承诺任意原始 Unicode 码点切片在 NFKC 后仍保留子串关系，不为这一边界另建复杂归一化机制。
 * **位置与时间锚点映射（Go 内存 `otter` L1 缓存二分，Bleve 仅作纯倒排索引）**：位置单位为归一化序列 `norm_seq` 的码点下标。拼接各时间段字幕时，**仅对归一化后非空（`seq_end > seq_start`，即过滤掉纯标点或纯空白行）的语段生成时间锚点** `{seq_start, seq_end, seg_idx, start_ms, end_ms, spk}`，从而保证 `anchors` 数组在 `[0, len(norm_seq))` 上严格单调递增且互不重叠。Bleve 仅索引 `g1/g2/g3`，而 `norm_seq`、`case_mask` 与 `anchors` 由 Go 从唯一事实源 MySQL `video_content` 解析后驻留于 `otter` L1 内存缓存（单分 P 仅 `~15KB`），命中位置 `[pos_start, pos_end)` 在 Go 内存中对 `anchors` 做一次二分查找即得精确毫秒区间、说话人 `spk` 与原文 Snippet（$\le 80$ 字）。
 
 #### 4.3.3 索引结构
@@ -342,9 +361,9 @@
 4. 已知局限：1~2 个汉字的 query（如 `神`）会命中大量 `精神`、`原神` 等位置。原文不含汉字词边界，档内无法靠文本区分，这是 query 本身信息量的限制。
 
 **第二档：部分命中**（整串未出现；query 长度 $\le 2$ 时不启用）
-1. **粗召回**：对 query 的 2/3-gram 做 OR 查询，取前 $C$ 个分 P。
-2. **找片段**：在每个候选分 P 内，用 `g1` 位置找出 query 与原文之间所有极大公共片段（无法再向两侧延长的连续匹配）。
-3. **片段权重**：取该片段字符串本身的 IDF（多少个分 P 含有这个子串），由索引现算，不依赖词典。片段越长，含它的文档越少，权重自然越高。IDF 低于阈值的片段不计分（压制零散单字母等噪声）。
+1. **粗召回**：对 query 的 2/3-gram 做 OR 查询，取前 $C$ 个字幕轨文档。
+2. **找片段**：在每个候选字幕文档内，用 `g1` 位置找出 query 与原文之间所有极大公共片段（无法再向两侧延长的连续匹配）。
+3. **片段权重**：取该片段字符串本身的 IDF（多少个字幕轨文档含有这个子串），与 4.2 的文档级统计口径一致，由索引现算，不依赖词典。片段越长，含它的文档越少，权重自然越高。IDF 低于阈值的片段不计分（压制零散单字母等噪声）。
 4. **聚成"一处命中"**：原文中相互靠近的片段聚为一处，范围由距离决定而非预先切好。一处命中内每个 query 位置最多计一次（选一组在 query 上互不重叠、权重和最大的片段），防止重复文本（如"哈哈哈哈"）刷分。
 5. **打分**：初始形式为"片段权重之和 × 覆盖率 × 距离衰减"；片段顺序与 query 一致时加分，逆序不淘汰（顺序约束只适用于单个连续片段内部）。
 6. 与第一档命中重叠的位置不再重复输出。
@@ -363,14 +382,14 @@
 * **query 限长**：精确计算时待查子串数随 query 长度平方增长，且布尔析取子句数受限，需截断过长 query（如上限 64 个码点）。
 * **删除与更新**：按 `video_item_id` 删除或整篇替换文档（`bleveIndex.Delete(docID)` / `bleveIndex.Index(docID, doc)`，复用第 8 节的下架接口）。
 * **规则版本**：索引元数据记录归一化与 n-gram 规则的版本号，版本变化时从 MySQL（`video_content` 中的 `asr_transcript_json` / `cc_subtitle_json`）流式读取全量重建。规则随代码发布变更、频率低，不同于词典需要随新词持续更新。
-* **部署与进程内写入约束**：Bleve（`scorch`）底层 `boltdb` 文件锁为单进程独占写入；因此 Bleve 索引的写入与删除均由持有该索引句柄的 **Go 后端进程本身直接执行**（无需通过外部 MQ 绕一圈发给自己；若写入中途崩溃，进程重启时扫描 `cc_status / asr_status` 或 `norm_version` 落后的记录即可从 `video_content` 幂等自愈）。
+* **部署与进程内写入约束**：一期由单个 Go 业务进程持有 Bleve 句柄，写入与删除直接在该进程执行。重建遵循 3.1.3 的输入就绪条件，不能仅因 `norm_version = 0` 就给尚未完成字幕处理的新条目建索引；内容更新与删除时失效相关 `SubtitleDoc` 和片段 IDF 缓存。
 
 #### 4.3.6 待实测参数 `[待本机验证]`
 | 参数 | 说明 |
 | :--- | :--- |
 | n 的上限 | 3 为起点；影响索引体积与长 query 的速度 |
 | 粗召回候选数 $C$ | 过小会漏掉第二档的好结果 |
-| 片段权重的统计口径 | 默认按分 P 统计 DF；整段字幕较长，常见子串的 DF 容易饱和，备选按全库出现次数计算（不依赖文档划分） |
+| 片段权重的统计口径 | 统一按非空字幕轨文档统计 DF；实测其对重复双轨与常见片段权重的影响，不混用按视频统计的计数 |
 | 片段 IDF 计算方式 | 精确计数 vs 最稀有 n-gram 近似 |
 | IDF 阈值、距离衰减函数、覆盖率权重 | 决定第二档的打分形状 |
 | 第一档档内排序特征 | 边界对齐、大小写切换、出现次数的取舍与顺序 |
@@ -378,7 +397,7 @@
 | 索引体积与查询延迟 | 每个码点约产生 3 个 token |
 
 #### 4.3.7 验证方法
-1. **字面召回属性测试**：从已索引字幕中随机截取任意子串（包括跨字幕段、含符号的子串）作为 query，必须 100% 出现在第一档。
+1. **字面召回属性测试**：以归一化序列中的连续子串作为检索基准；query 归一化后仍是该序列子串的，必须进入第一档。另用常见中英文、跨字幕段与含符号的原文片段验证预期效果，不将任意原始码点切片作为无条件保证。
 2. **归一化单元测试**：`原神，启动`、`原神 启动`、`“原神”启动` 归一化结果一致；`C++`、`C#`、`Node.js`、`don't` 保持不变；`用 Redis 做` 归一化为 `用redis做`。
 3. **排序评测**：人工标注一组 query（新梗、半截词、带口水词的自然句、中英混合、英文词形变化），计算 MRR / nDCG@10，并检查跳转时间是否落在正确字幕段。
 
@@ -406,7 +425,7 @@
    * **Step 1（单路基础分与字幕档位加权）**：
      * 视觉代表帧基础分：$S_{\text{vis}}(r_{\text{vis}}) = \frac{1}{k_0 + r_{\text{vis}}} \quad (k_0 = 60)$
      * 字幕命中基础分（防止第二档低覆盖率弱匹配靠虚高名次压过优质视觉结果）：
-       $$S_{\text{sub}}(r_{\text{sub}}) = \frac{\alpha_{\text{sub}}}{k_0 + r_{\text{sub}}}, \quad \alpha_{\text{sub}} = \begin{cases} 1.2 & \text{（第一档：字面完整命中，优先置顶）} \\ 0.8 \times \text{cov} & \text{（第二档：部分命中，按覆盖率折减）} \end{cases}$$
+       $$S_{\text{sub}}(r_{\text{sub}}) = \frac{\alpha_{\text{sub}}}{k_0 + r_{\text{sub}}}, \quad \alpha_{\text{sub}} = \begin{cases} 1.2 & \text{（第一档：字面完整命中，加权优先）} \\ 0.8 \times \text{cov} & \text{（第二档：部分命中，按覆盖率折减）} \end{cases}$$
    * **Step 2（同一视频分 P 内的时序碰撞合并）**：对于同一 `video_item_id` 下的视觉代表帧 $C_k$（挂载时间段集合 $\{W_{v,1}, W_{v,2}, \dots\}$）与字幕命中区间 $W_s = [s_s, s_e]$：
      * 若 $C_k$ 中存在某个子时间段 $W_{v,j} = [v_s, v_e]$ 与 $W_s$ 存在时间交集或边界距离 $\le \Delta t$（如 $3\text{s}$），则抽出该子时间段与 $W_s$ 合并为音画共振窗口 $W_{\text{merged}}$（跳转起点优先取字幕精确命中秒数 $s_s$），分数叠加并标记为 `BOTH_MATCH（音画双命中）`：
        $$S_{\text{total}} = S_{\text{vis}}(r_{\text{vis}}) + S_{\text{sub}}(r_{\text{sub}})$$
@@ -420,35 +439,40 @@
 
 长视频解析链路横跨外部平台拉流、FFmpeg 解码抽帧、GPU 批量编码、ASR 转写、Bleve/Qdrant 建索引与 LLM 总结。为防止中途异常（GPU OOM、网络抖动、进程重启）导致任务从头重跑并触发 B 站/YouTube `-352` 风控，系统采用 **“并行分支状态机 + RocketMQ 5.x + SeaweedFS 带 TTL 暂存 + SSE 实时进度推送”** 架构：
 
+这里的 **Broker 就是 RocketMQ 服务端的消息存储与投递组件**，不是新增业务服务。MQ 的核心用途是按网络、CPU、GPU/API 资源拆分并发阀门、缓冲阶段间速率差，并提供独立重试边界；不要求每个数据库或索引操作都拆成消息。一期通过阶段幂等、发送失败报错重试及用户手动重试完成演示闭环，不额外引入事务消息或独立 Outbox 系统。
+
+入库或阶段衔接时消息发送失败，将对应待执行阶段标记为 `FAILED` 并记入 `errors.{待执行阶段}`，允许用户重试已有条目，不重复建档。这里不承诺跨存储 Exactly-Once，任务按可重复执行设计。
+
 #### 4.5.1 RocketMQ 5.x、Go 总控编排与 Python 纯无状态推理服务的职责边界
 1. **Go 独占任务消费与存储编排，Python 仅作 100% 纯粹的无状态推理服务（Inference Server）**：
    * **Python 推理端 (`python/`)**：**不连接 RocketMQ、不连接 MySQL / Redis / Bleve / Qdrant**，不包含任何业务状态机逻辑。仅对外暴露无状态的 **Embedding 推理接口**与 **ASR 转写接口**（与云端在线模型 API 完全同构）。
    * **Go 核心后端 (`golang/`)**：作为**唯一的 RocketMQ 生产者与消费者**，独占全部业务编排与持久化存储访问：
-     * 消费 `FETCH_MEDIA`：调 `Extractor` 拉取封面（存入 SeaweedFS 永久 `cover_fid`）、拉取原生 CC 字幕（若有则存入 MySQL `cc_subtitle_json`，无则置 `cc_status = 'NONE'`）、按 `4MB Range` 分片拉流写入 SeaweedFS（`?cm=true&ttl=1d`）；
-     * 消费 `EXTRACT_FRAMES`：Cgo `libavcodec` 零拷贝映射 $Y$ 亮度平面预筛，将留下的 30~80 张关键帧写入 SeaweedFS（若为手动上传的音画合成文件：当 `cover_fid == ''` 时自动取首张非黑屏关键帧写入永久 `cover_fid`，并将 `AVMEDIA_TYPE_AUDIO` 音轨包 Stream Copy 剥离为独立的轻量 `audio_fid`）；
-     * 消费 `TRANSCRIBE_AUDIO`：提取 `creator.name + tags_json` 作为热词调用 Python 无状态 ASR 接口拿到转写结果，在 Go 进程内落库 MySQL `asr_transcript_json`，并将 `cc_subtitle_json`（若有）与 `asr_transcript_json` 通过 `bleve.Batch` 一起写入内嵌 Bleve `"{id}:cc"` 与 `"{id}:asr"` 文档，更新 `norm_version = CurrentNormVersion`；
+     * 消费 `FETCH_MEDIA`：调 `Extractor` 拉取封面（存入 SeaweedFS 永久 `cover_fid`；创作者 `avatar_fid` 为空时一并拉取转存头像）、拉取原生 CC 字幕（若有则存入 MySQL `cc_subtitle_json`，无则置 `cc_status = 'NONE'`）、按 `4MB Range` 分片拉流写入 SeaweedFS（`?cm=true&ttl=3d`）；
+     * 消费 `EXTRACT_FRAMES`：Cgo `libavcodec` 零拷贝映射 $Y$ 亮度平面预筛，将留下的 30~80 张关键帧写入 SeaweedFS（`cover_fid == ''` 时统一取首张非黑屏关键帧生成永久封面——含源站封面缺失的兜底；若为手动上传的音画合成文件，另将 `AVMEDIA_TYPE_AUDIO` 音轨包 Stream Copy 剥离为独立的轻量 `audio_fid`）；
+     * 消费 `TRANSCRIBE_AUDIO`：有音频时提取热词调用 Python ASR，无音轨时使用 `[]`；结果落库后在一个 `bleve.Batch` 中更新两轨的非空文档、删除空轨旧文档，更新 `READY / NONE` 与 `norm_version`。字幕内容更新时同步失效缓存与已有导读，见 1.5；
      * 消费 `EMBED_VISUAL`：Go 按 `EmbeddingProvider.MaxBatchSize()`（本地 GPU 为 32 张/批，百炼 API 为 10 张/批）调用 `EmbeddingProvider` 拿到向量，在 Go 进程内保存 Batch 分片、调 `ChangeInvisibleDuration` 续期、推 SSE 进度，全部 Batch 完成后**直接在 Go 内存中执行高阈值 Medoid 代表帧折叠与 `intervals` 合并（几十个向量算余弦点积耗时 `< 0.1ms`）**并批量 `Upsert` 到 Qdrant；
      * 消费 `GENERATE_SUMMARY`（用户按需触发）：读取 `creator.name + title + description + asr_transcript_json + cc_subtitle_json` 调 LLM API 一次性生成全文摘要、章节时间轴与 `speaker_map_json` 落库。
    * **同步幂等下架删除（无需绕行 MQ）**：删除归档视频（仅允许删除非 `PROCESSING` 的终态视频，否则返回 `409 Conflict`）由 Go 在 HTTP 接口内直接同步幂等执行：**先依次删除内嵌 Bleve 索引文档（`"{id}:asr"` 与 `"{id}:cc"`）、Qdrant 向量（按 `video_item.visual_model` 对应 Collection 的 `video_item_id` Filter 删除）及 SeaweedFS 封面与残留临时 `fid`，全部成功后再物理删除 MySQL `video_content` 与 `video_item` 记录**（因前序删除均幂等，若中途报错 MySQL 记录仍在，再次请求即可完整清理）。
-2. **`SimpleConsumer` 算力背压与按 Batch 续期**：Go 的 `EMBED_VISUAL` 和 `TRANSCRIBE_AUDIO` 消费者使用 `SimpleConsumer` 控制并发度（匹配 Python 推理端算力），每完成 1 个视觉编码 Batch 后由 Go 调用 `ChangeInvisibleDuration` 延长消息不可见时间并上报进度。
-3. **原生定时消息指数退避与死信兜底（DLQ）**：遇到源站 `-352` 或模型 API `429` 限流时，投递带 `DeliveryTimestamp` 的定时重试消息；超过最大重试次数自动进入死信队列标记为 `FAILED`（用户可在界面直接手动补传关联本地音视频文件继续完成索引）。
-4. **SeaweedFS 封面永久存储、临时流分片续传（`?cm=true`）与 `1 天 TTL` 保留复用（`?ttl=1d`）**：
+2. **`SimpleConsumer` 算力背压与续期**：Go 的 `EMBED_VISUAL` 和 `TRANSCRIBE_AUDIO` 消费者使用 `SimpleConsumer` 控制并发度；处理期间定期调用 `ChangeInvisibleDuration`，不要求等待一次长 ASR 或视觉 Batch 完成后才续期。阶段结果落库、后继消息发送成功后 ACK；重投时复用已完成产物，不重复计算，但仍需完成后继消息投递。
+3. **定时退避与重试上限**：遇到源站 `-352` 或模型 API `429` 时，可投递带 `DeliveryTimestamp` 的延迟消息。应用按 `attempt` 控制重试上限，超过上限主动置对应阶段 `FAILED` 并记 `errors.{stage}`，由用户手动重试或补传；应用新发消息的次数不等于 Broker 原生重投次数，不声称自动进入 DLQ 就会自动修改 MySQL 状态。
+4. **DLQ 兜底接管**：Go 为各消费组订阅 `%DLQ%` 死信 Topic；对 Broker 重投超限（如消费者反复死在同一条消息处理中途，`attempt` 来不及自增）的死信，按 `video_item_id + stage` 将对应阶段置 `FAILED` 并记 `checkpoint_json.errors[stage] = 'dead_letter'`，之后走正常手动重试——避免 MySQL 状态永久停在 `PROCESSING` 且条目无法删除。
+5. **SeaweedFS 封面永久存储、临时流分片续传（`?cm=true`）与 `3 天 TTL` 保留复用（`?ttl=3d`）**：
    * **视频封面永久保存**：每个归档视频的封面压缩为 `~20KB` `.webp` 存入 SeaweedFS（**不带 TTL**，记入 `video_item.cover_fid`）。
-   * **临时产物在 `1 天 TTL` 有效期内保留复用，到期自动清理**：所有音视频流（`audio_fid / video_fid`）、去重关键帧与 Batch 分片均携带 `?ttl=1d` `[官方文档]`。当次任务完成后在 1 天 TTL 期内保留，方便用户在有效期内无需重传/重拉即可直接复用重跑，到期后由底层 Volume 自动回收。
+   * **临时产物在 `3 天 TTL` 有效期内保留复用，到期自动清理**：所有音视频流（`audio_fid / video_fid`）、去重关键帧与 Batch 分片均携带 `?ttl=3d` `[官方文档]`。当次任务完成后在 3 天 TTL 期内保留，方便用户在有效期内无需重传/重拉即可直接复用重跑，到期后由底层 Volume 自动回收。TTL 定位为泄漏兜底而非业务时限，取值与 `expire_at` 语义见 7.1 `checkpoint_json` 规范。
 
 #### 4.5.2 归档入库四步流水线与“按需触发 AI 总结”分离设计
 
 > **关键业务规则**：
-> 1. **入库自动构建双路索引（不论有无 CC 默认均跑 ASR 并存）**：导入或上传视频时，系统自动拉取 CC 字幕（若有）并同时跑 ASR 转写与画面向量索引；
+> 1. **入库自动构建双路索引**：有音轨默认跑 ASR，不因已有 CC 而跳过；无 ASR 内容按空轨处理。字幕两轨统一建索引，与画面分支并行；
 > 2. **AI 结构化总结（`GENERATE_SUMMARY`）由用户按需触发（On-Demand）**：入库时不自动调用 LLM（`summary_status` 初始为 `NONE`），仅当用户在视频详情页点击「生成 AI 导读」时才按需投递 `GENERATE_SUMMARY` 任务。
 
 | 任务阶段 Tag | 触发方式与执行主体 | 执行动作 | 落盘与暂存位置 | 异常中断与重跑恢复行为 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`FETCH_MEDIA`** | **`URL_FETCH` 入库自动触发**<br>Go 消费 | 调 `Extractor` 拉取元数据、封面（转存为永久 `cover_fid`）与原生 CC 字幕（若有则写 MySQL `cc_subtitle_json`，无则置 `cc_status = 'NONE'`）；按 `4MB Range` 分片拉取纯音频流与低清纯画面流，合成 `?cm=true&ttl=1d` 清单，置 `media_status = 'READY'` 并并行投递 `EXTRACT_FRAMES` 与 `TRANSCRIBE_AUDIO` | 封面入 **SeaweedFS (永久)**；CC 原文入 **MySQL**；音视频流写入 **SeaweedFS (`?ttl=1d`)** | **分片续传 + 支持手动补传关联**：网络中断从断点 Chunk 续传；若源站风控无法拉流（`media_status = 'FAILED'`），用户可在界面对该条目手动分片上传本地文件（保留已抓封面与 CC）继续后续流程 |
-| **`EXTRACT_FRAMES`** | **`FETCH_MEDIA` 完成后**<br>*(或前端手动分片上传 `complete` 后)*<br>Go 消费 | 从 SeaweedFS 流式读取 `video_fid`，Cgo `libavcodec` 零拷贝映射 $Y$ 亮度平面执行 `黑屏剔除 + dHash/SSIM` 过滤 70%+ 静帧，仅编码保留的 30~80 张关键帧及 `manifest.json`（若为手动上传单文件：当 `cover_fid == ''` 时取首张有效帧存为永久 `cover_fid`，并免重编码剥离音轨生成 `audio_fid` 后并行投递 `TRANSCRIBE_AUDIO` 与 `EMBED_VISUAL`） | 去重后的 30~80 张关键帧（共 `~1MB`）、清单（及剥离出的 `audio_fid`）写入 **SeaweedFS (`?ttl=1d`)** | 后续模型推理挂掉或 TTL 期内重跑时，直接复用已落盘的 `manifest_fid`、`audio_fid` 或 `video_fid` |
-| **`TRANSCRIBE_AUDIO`**<br>*(分支 1：字幕路)* | **音频流就绪后自动触发**<br>Go 消费 $\to$ 调 Python ASR 接口 | **不论是否有 CC 字幕均执行**：Go 传 `audio_fid` 与 `creator.name + tags_json` 热词调 Python ASR 接口 $\rightarrow$ 落库 `video_content.asr_transcript_json` $\rightarrow$ **将 `cc_subtitle_json`（若有）与 `asr_transcript_json` 通过 `bleve.Batch` 一次性写入内嵌 Bleve `"{id}:cc"` 与 `"{id}:asr"` 文档**，成功后更新 `asr_status = 'READY'`（若有 CC 则置 `cc_status = 'READY'`）与 `norm_version = CurrentNormVersion` | 双轨字幕原文存 **MySQL**；在单 **Bleve** 索引中以 `:cc` / `:asr` 及 `track` 字段统一建档；`audio_fid` 在 `1d TTL` 内保留复用 | 若 TTL 期内需重跑 ASR，直接复用 SeaweedFS 中的 `audio_fid`；若归一化规则升级，直接从 `video_content` 的两份 JSON 一起幂等重建 |
-| **`EMBED_VISUAL`**<br>*(分支 2：画面路)* | **`EXTRACT_FRAMES` 完成后自动触发**<br>Go 消费 $\to$ 按 Batch 调 `EmbeddingProvider` | Go 按 `MaxBatchSize()`（本地 32 张/批，百炼 10 张/批）调 `EmbeddingProvider` 算向量 $\rightarrow$ Go 内存执行高阈值 Medoid 代表帧折叠 $\rightarrow$ 先按 `Filter(video_item_id)` 清理旧点再批量 `Upsert` 到 Qdrant | 每算完 1 批将向量分片写回 **SeaweedFS (`?ttl=1d`)** 并用 `JSON_SET` 更新 `done_batch_fids`；入 **Qdrant** 后置 `visual_status = 'READY'` 与 `visual_model` | 若长视频算到第 `5/8` 批时限流或超时，重试时检测到前 4 批分片已存在，**直接从第 5 批继续算** |
-| **`GENERATE_SUMMARY`** | **用户按需触发 (On-Demand)**<br>Go 消费 | 用户在详情页点击「生成 AI 导读」（需 `asr_status` 或 `cc_status` 已 `READY`）：Go 读取 `creator.name + title + description + asr_transcript_json + cc_subtitle_json` 互补参考，调 LLM 一次性生成全文摘要 `overall_summary`、章节时间轴 `chapters_json` 与角色实名映射 `speaker_map_json` | 写入 **MySQL `video_content`**（未触发前此三列均为 `NULL`），`summary_status` 由 `NONE -> PROCESSING -> READY` | 按需单独触发或重新生成，完全不影响归档入库流水线；`speaker_map_json` 为 `NULL` 时前端展示原始 `[ASR · S01]` |
+| **`FETCH_MEDIA`** | **`URL_FETCH` 入库自动触发**<br>Go 消费 | 媒体状态统一为 `UPLOADING`；拉取元数据、永久封面与 CC（只存 MySQL，不建索引），按 `4MB Range` 补齐缺失媒体分片并合成清单。完成后置 `media_status = 'READY'`、下游 `asr_status / visual_status = 'PROCESSING'`，并行投递 `EXTRACT_FRAMES` 与 `TRANSCRIBE_AUDIO` | 封面入 **SeaweedFS (永久)**；CC 入 **MySQL**；媒体入 **SeaweedFS (`?ttl=3d`)** | 读取原条目的 `audio_chunks / video_chunks` 续传，不因消息重投清空检查点；失败置媒体 `FAILED` 并记 `errors.FETCH_MEDIA`，可续拉或手动补传，保留已有元数据、封面和 CC |
+| **`EXTRACT_FRAMES`** | **`FETCH_MEDIA` 完成后**<br>或已有 `UPLOADING` 条目完成上传校验后<br>Go 消费 | 从 `video_fid` 解码并以 `dHash/SSIM` 预筛，保存关键帧与 `manifest_fid`。手动上传文件同时剥离音轨；`cover_fid` 为空时（含源站封面缺失）统一取首帧生成封面。完成后投递 `EMBED_VISUAL`，手动上传还投递 `TRANSCRIBE_AUDIO`（无音轨也进入空结果处理），并将其状态置为 `PROCESSING` | 关键帧、清单及可选音频入 **SeaweedFS (`?ttl=3d`)** | 抽帧失败置 `visual_status = 'FAILED'` 并记 `errors.EXTRACT_FRAMES`；清单未生成时重试抽帧，已生成则复用下游产物 |
+| **`TRANSCRIBE_AUDIO`**<br>*(分支 1：字幕路)* | **媒体音轨情况确定后自动触发**<br>Go 消费 | 有音频则调用 Python ASR，无音轨或无语音则结果为 `[]`；落库后 **一个 `bleve.Batch` 同时更新 CC/ASR：非空轨建档、空轨删除旧文档**。成功后更新两轨 `READY / NONE` 与单个 `norm_version` | 字幕入 **MySQL**；单 **Bleve** 索引以 `:cc / :asr` 与 `track` 标识；有音频时保留临时 `audio_fid` | 失败置 `asr_status = 'FAILED'` 并记 `errors.TRANSCRIBE_AUDIO`，重试重跑本阶段；内容替换后失效缓存与导读；仅升级归一化规则时复用两份 JSON 统一重建，不重跑模型 |
+| **`EMBED_VISUAL`**<br>*(分支 2：画面路)* | **`EXTRACT_FRAMES` 完成后自动触发**<br>Go 消费 $\to$ 按 Batch 调 `EmbeddingProvider` | Go 按 `MaxBatchSize()`（本地 32 张/批，百炼 10 张/批）调 `EmbeddingProvider` 算向量 $\rightarrow$ Go 内存执行高阈值 Medoid 代表帧折叠 $\rightarrow$ 先按 `Filter(video_item_id)` 清理旧点再批量 `Upsert` 到 Qdrant | 每算完 1 批将向量分片写回 **SeaweedFS (`?ttl=3d`)** 并用 `JSON_SET` 更新 `done_batch_fids`；入 **Qdrant** 后置 `visual_status = 'READY'` 与 `visual_model` | 失败置 `FAILED` 并记 `errors.EMBED_VISUAL`；若长视频算到第 `5/8` 批时限流或超时，重试时检测到前 4 批分片已存在，**直接从第 5 批继续算** |
+| **`GENERATE_SUMMARY`** | **用户按需触发 (On-Demand)**<br>Go 消费 | 用户在详情页点击「生成 AI 导读」（需 `asr_status` 或 `cc_status` 已 `READY`）：Go 读取 `creator.name + title + description + asr_transcript_json + cc_subtitle_json` 互补参考，调 LLM 一次性生成全文摘要 `overall_summary`、章节时间轴 `chapters_json` 与角色实名映射 `speaker_map_json` | 写入 **MySQL `video_content`**（未触发前此三列均为 `NULL`），`summary_status` 由 `NONE -> PROCESSING -> READY` | 失败置 `FAILED` 并记 `errors.GENERATE_SUMMARY`，可重新触发；按需单独触发或重新生成，完全不影响归档入库流水线；`speaker_map_json` 为 `NULL` 时前端展示原始 `[ASR · S01]` |
 
 ---
 
@@ -458,11 +482,12 @@
 | :--- | :--- | :--- | :--- |
 | **TBD-01** | **多模态与语音模型选型** | **视觉 Embedding**：通过 `EmbeddingProvider` 接口静态配置绑定（本地 GPU 部署 **`tencent/WeMM-Embedding-2B`**，无本地 GPU 环境可配硅基流动 **`Qwen/Qwen3-VL-Embedding-8B`** 或百炼 **`qwen3-vl-embedding`** API，由 `video_item.visual_model` 做版本失效标记）；**不引入独立 OCR 模型**。<br>**语音 ASR/分离**：不论有无 CC 字幕默认均跑 **`FunASR`（`SenseVoice/Paraformer + CAM++` 或 `MOSS-Transcribe-Diarize 0.9B`）** 并与平台 CC 字幕双轨独立存储、按 `track` 独立建档。 | **✅ 已拍板（Decided）** |
 | **TBD-02** | **字幕检索（倒排索引）方案** | Go 内嵌 **`blevesearch/bleve/v2`**，自定义 20 行 `RuneNGramTokenizer` 构建字符 1/2/3-gram 位置索引（不分词、不用词典）；单索引 `subtitles_v{norm_version}.bleve` 内以 `docID = "{video_item_id}:{track}"` 及 `track` 字段（`cc \| asr`）标记双轨独立文档，共享全库 IDF 基数且绝不跨轨时间重叠缝合。详见 4.3 及第 6.5 节。 | **✅ 已拍板（Decided）**；参数待实测（见 4.3.6） |
-| **TBD-03** | **存储与消息队列中间件选型** | **关系库**：`MySQL 8.0` (`GORM v1.31.2`)；**向量库**：`Qdrant` (`qdrant/go-client v1.19.4`)；**对象存储**：`SeaweedFS`（永久保存封面 `cover_fid`，音视频流与抽帧带 `?ttl=1d` 在有效期内保留复用、到期自动清理）；**消息队列**：`RocketMQ 5.x`（由 Go 端独占生产与消费，Python 仅作无状态推理服务）。 | **✅ 已拍板（Decided）** |
+| **TBD-03** | **存储与消息队列中间件选型** | **关系库**：`MySQL 8.0` (`GORM v1.31.2`)；**向量库**：`Qdrant` (`qdrant/go-client v1.19.4`)；**对象存储**：`SeaweedFS`（永久保存封面 `cover_fid`，音视频流与抽帧带 `?ttl=3d` 在有效期内保留复用、到期自动清理）；**消息队列**：`RocketMQ 5.x`（由 Go 端独占生产与消费，Python 仅作无状态推理服务）。 | **✅ 已拍板（Decided）** |
 | **TBD-04** | **视频归档入库方式与配额** | 支持 **① 外部链接自动抓取**（通过平台 `Extractor` 分析/拉取/渲染，手动勾选上限 N 期）与 **② 用户手动分片上传视频并绑定外部链接/创作者（含新建条目与对已有条目补传关联）** 双模式。 | **✅ 已拍板（Decided）** |
 | **TBD-05** | **AI 总结与说话人角色实名推断（按需触发）** | 从自动入库流水线剥离，改为**用户在详情页按需触发（On-Demand）**：Go 端同时读取 `asr_transcript_json` 与 `cc_subtitle_json` 互补参考，采用 `openai-go/v3` 调 OpenAI 兼容接口一次性生成全文摘要、章节提纲及 `speaker_map`。 | **✅ 已拍板（Decided）** |
 | **TBD-06** | **关键帧抽样与聚类超参数** | 1. Cgo `libavcodec` $Y$ 平面 `dHash` 汉明距离与 `SSIM` 静帧折叠阈值；<br>2. Medoid 代表帧聚簇的余弦相似度合并阈值 $\tau$（初步拟定 `0.90 ~ 0.94`）。 | 属于经验参数，`[待本机验证]`，需拿 3~5 个典型视频实测调优。 |
 | **TBD-07** | **前端技术栈与核心交互实现** | **`Vue 3 + TypeScript + Vite + Tailwind CSS`**，以“创作者与视频归档库”为主体视图，手写原生 `<canvas>` 鼠标矩形框选裁剪、`File.slice()` `4MB` 分片断点续传及原生 `EventSource` SSE 进度监听（砍掉鸡肋的 `videoshot` 雪碧图预览）。 | **✅ 已拍板（Decided）** |
+| **TBD-08** | **是否支持纯音频（无视频流）文件上传** | 若开放：`EXTRACT_FRAMES` 产出 0 帧，`visual_status` 按空结果完成；无帧可取封面，`cover_fid` 留空由前端占位图兜底；仅字幕轨参与索引与检索。 | **⏳ 待讨论**：当前需求仅承诺视频上传；若开放需同步定义空视觉轨语义与封面兜底 |
 
 ---
 
@@ -491,7 +516,7 @@
 | 多向量迟交互模型（`ColPali-v1.3`） | 每张视频帧输出数百至上千个 Patch 向量（MaxSim 检索），向量库内存与存储膨胀数十倍；且严重偏科文档截图，在通用图像（MMEB-V2 `Image` `34.89`）与视频（`Video` `28.23`）上得分极低 `[榜单实测]` | 采用单向量稠密表征 + MRL 截断（每簇仅存 1 条 `256/512` 维 Medoid 代表帧向量） |
 | 上一代 2B 指令微调表征模型（`VLM2Vec-V2.0-Qwen2VL-2B` / `gme-Qwen2-VL-2B`） | 动态视频检索能力薄弱（MMEB-V2 `Video` 分榜仅 `33.59 ~ 34.67` 分，`YouCook2` 仅 `7.90 ~ 10.63` 分）`[榜单实测]` | 采用新一代 `WeMM-Embedding-2B`（`Video` `70.82`，`YouCook2` `46.43`） |
 | 额外部署独立 OCR 管线（如 `PaddleOCR` 对抽帧全量识别并入倒排索引） | 1. `WeMM-Embedding-2B` 已内建极强图文读取能力（`VisDoc` `80.75`，`SlideVQA` `96.41`）；<br>2. 视频帧含大量平台水印、弹幕贴纸、游戏 HUD 数字与底部重复硬字幕，全量 OCR 入库会严重污染台词倒排索引的信噪比；<br>3. 对数百张帧跑检测+识别增加额外推理耗时与维护负担 | 不引入独立 OCR 模型；PPT/课件文字直接通过视觉向量跨模态检索 |
-| 不同 Embedding 模型（如 `Qwen3-VL-8B` vs `2B` vs `WeMM-2B`）向量混存，或支持“运行时动态切换（Runtime Switching）嵌入模型” | 1. 即使同系列 `8B` 与 `2B` 均用 MRL 截断至 256 维，因独立训练存在正交旋转不确定性，向量空间完全不兼容；<br>2. 视觉路的视频流与抽帧在 SeaweedFS 仅保留 `1 天 TTL`，若在运行期动态切换模型，历史归档视频的视觉向量将全部失效且无法像字幕那样从 MySQL 文本自动重建 | 采用 **启动配置静态绑定 `EmbeddingProvider` + `video_item.visual_model` 失效标记机制**（若更改配置模型，历史不一致条目自动标记为 `OUTDATED`） |
+| 不同 Embedding 模型（如 `Qwen3-VL-8B` vs `2B` vs `WeMM-2B`）向量混存，或支持“运行时动态切换（Runtime Switching）嵌入模型” | 1. 即使同系列 `8B` 与 `2B` 均用 MRL 截断至 256 维，因独立训练存在正交旋转不确定性，向量空间完全不兼容；<br>2. 视觉路的视频流与抽帧在 SeaweedFS 仅保留 `3 天 TTL`，若在运行期动态切换模型，历史归档视频的视觉向量将全部失效且无法像字幕那样从 MySQL 文本自动重建 | 采用 **启动配置静态绑定 `EmbeddingProvider` + `video_item.visual_model` 失效标记机制**（若更改配置模型，历史不一致条目自动标记为 `OUTDATED`） |
 | 盲目假设 `WeMM-Embedding-2B` 有公有云 Serverless API，或用 OpenAI `/v1/embeddings` 格式直接调阿里云百炼多模态向量 | 1. 经查证，`WeMM-Embedding-2B` 目前无公有云按量付费 API，仅支持本地 GPU（`vLLM --runner pooling` / `Xinference`）部署（在线 Serverless 可选硅基流动 `Qwen/Qwen3-VL-Embedding-8B` 或百炼 `qwen3-vl-embedding`）；<br>2. 百炼多模态向量不支持 OpenAI 兼容接口，且单次请求硬限制最多 **10 张图片**（超 10 张直接报 `400`）`[官方文档]` | 在 Go `EmbeddingProvider` 接口中显式定义 `MaxBatchSize()`（本地 `vLLM` 返回 `32`，百炼返回 `10`），并在各自 Provider 内封装原生请求格式与 `Task Prompt` 注入逻辑 |
 | 采用 `CC-BY-NC-4.0` 等限制性协议的模型（如 `jina-embeddings-v5-omni`） | 带有非商业限制条款，存在开源合规瑕疵 | 全链路模型统一限定为 **Apache-2.0** 协议 |
 
@@ -533,8 +558,8 @@
 | Qdrant 内置全文索引 | 定位于向量检索时的 Payload 过滤，缺乏暴露底层字符位置流与自定义片段打分的接口 | Qdrant 仅存视觉代表帧向量，不承担字幕倒排检索 |
 | 从零手写磁盘倒排索引 | 需要重复造轮子实现跳表压缩、段合并（Segment Merge）、文档删除与崩溃恢复，工程收益低 | 复用 **Bleve v2 (`scorch/zapx`)** 底层存储与位置读取接口，仅自研上层归一化、20 行 `RuneNGramTokenizer` 与两档打分器 |
 | 直接使用 Bleve 内置 `single` Tokenizer + `analysis/token/ngram` Filter | 查证 Bleve 源码发现内置 `NgramFilter` 切出的所有 n-gram 均共用父 Token 的 `Position = 1` `[源码核实]`，导致短语查询无法判断相邻位置关系 | 自定义实现 `analysis.Tokenizer` 接口的 `RuneNGramTokenizer`，按 `[]rune` 下标赋予 `Position = i + 1` |
-| 将 CC 与 ASR 拆成两个独立的 Bleve 索引目录，或在检索时按时间戳重叠强行把 CC 与 ASR 命中去重缝合（如把 ASR 的 `[S01]` 贴到 CC 文本上） | 1. **拆成两个独立目录会导致 `cc` 小样本 IDF 失真与跨库分数不可比**：全库 100% 视频有 ASR，但大量视频无 CC；若独立建 `subtitles_cc` 目录，当仅少数视频有 CC 时总文档数 $N_{\text{cc}}$ 极小，会导致第二档 IDF 坍缩且与 ASR 分数量纲不一致，搜 `all` 还要查两次索引；<br>2. **跨轨内容异构不可缝合**：平台 CC 轨可能是 BGM 歌词、后期吐槽注释或翻译轨，断句与时间轴也与人声 ASR 不同，强行按时间重叠合并或嫁接说话人标签会导致张冠李戴 | 单一 Bleve 索引目录 `subtitles_v{norm_version}.bleve` 内以 `docID = "{video_item_id}:{track}"` + `track` 字段（`cc \| asr`）存储独立文档（共享全库 IDF 基数）；检索结果各自标明真实轨来源（`[ASR · S01]` vs `[CC]`），绝不跨轨缝合 |
-| 繁转简启用 `TSPhrases.txt` 词组表（如 `liuzl/gocc` 默认 `t2s`）或做“单字等价类坍缩” | 1. 启用 `TSPhrases.txt` 词组表会使字符转换依赖上下文词边界，一旦 query 截断词组（如从 `今天反覆測試` 截取 `覆測` 或从 `康乾盛世` 截取 `乾盛`）就会导致入库与查询转换结果不一致，直接打破 4.3.7“任意原文子串必进第一档”的属性测试；<br>2. 实测 `TSCharacters.txt` 有 71 个一繁对多简字（含 `畫 → 画 划`、`像 → 像 象`、`鍊 → 炼 链`、`哩 → 哩 里`）`[源码核实]`，若做单字等价类坍缩会导致简体高频字 `画=划`、`像=象`、`链=炼`、`哩=里` 合并而产生严重误命中（Misfire） | 仅使用 `TSCharacters.txt` 单字表第 1 候选（`map[rune]rune`），100% 保证子串不变性与简体零 Misfire；`反覆/反复`、`計畫/计划` 等异体用词差异交由第二档部分命中承接 |
+| 将 CC 与 ASR 拆成两个独立的 Bleve 索引目录，或按时间戳重叠强行缝合两轨 | 两个目录需要重复维护、查询及跨库结果合并；两轨不同的断句、歌词或翻译内容也不应嫁接说话人标签 | 一个目录、两个独立文档，以 `track` 过滤并统一按字幕文档统计 IDF；不声称加入 CC 后所有词项 DF 等比例变化，不跨轨缝合 |
+| 繁转简启用词组表，或做单字等价类坍缩 | 词组转换依赖上下文，截断 query 后可能与全文映射不一致；合并多候选等价类会将 `画/划`、`像/象`、`链/炼` 等不同简体字误合并 | 仅用 `TSCharacters.txt` 首候选做上下文无关的单字转换；完整召回保证以归一化序列为准，用词差异由第二档处理 |
 
 ### 6.6 多模态融合、存储选型与工程交付层
 
@@ -544,10 +569,11 @@
 | 引入重型多模态 Cross-Encoder Reranker 二次重排 | 对召回的数十个视频片段实时抽帧送入多模态大模型做 Cross-Attention 重排，单次查询延迟高达数秒，无法满足实时检索体验 | 采用轻量的“时间轴展开 RRF（Unrolled Temporal RRF）”在毫秒级完成音画双路融合 |
 | 传统文档级（视频级）RRF 融合 | 传统 RRF 仅按 `doc_id`（整期视频）合并名次，会丢失视频内部的时间轴信息，无法区分“画面在 01:20 命中、台词在 45:00 命中”与“01:20 音画同时命中” | 先将视觉代表帧（Medoid）挂载的不连续时间段展开为候选窗口，再与同一 `video_item_id` 下的字幕命中区间按时间重叠（$\le \Delta t$）碰撞合并并叠加 RRF 分数 |
 | 向量数据库选用 Milvus Standalone、Weaviate、Chroma 或 PostgreSQL `pgvector` | 1. `Milvus (v2.6)` 标准部署依赖 `etcd + MinIO` 共 3 个容器、要求显式 `LoadCollection` 常驻内存且空载有常驻 CPU 轮询开销，旧版 `milvus-sdk-go/v2` 也已废弃；<br>2. `Weaviate` 的 Go SDK (`v5.7`) 仍以 GraphQL 为主，gRPC 搜索仅处于 Experimental 阶段；<br>3. `Chroma` 不支持嵌套数组型 Metadata（无法存 `intervals`）且无官方 gRPC Go SDK；<br>4. 关系库已选定 MySQL 8.0，若为 `pgvector` 再引入 PostgreSQL 会造成关系库双栈割裂 | 选用 Rust 单二进制容器、支持 `mmap` 按需读盘、Filterable HNSW 与原生嵌套 JSON Payload 的 **`Qdrant` (`v1.19.2` + `qdrant/go-client v1.19.4`)** |
-| 本地永久保存原视频、抽帧原图或提供完整逐字稿下载 | 触碰版权与平台服务条款（ToS）红线，且本地磁盘迅速膨胀 | 音视频流与抽帧仅在 **SeaweedFS** 中带 `?ttl=1d` 保留 24 小时供断点续跑与重跑复用，到期由底层 Volume 自动清理；永久保存的仅有轻量封面 `cover_fid`；字幕接口仅返回 $\le 80$ 字 Snippet，点击直接跳转原视频归还流量 |
-| 用裸本地临时目录 `/tmp` 无检查点跑完全链路，或选用 MinIO 作为对象存储 | 裸 `/tmp` 在中途报错或跨机部署时无法断点续传，重跑会反复请求 B 站/YouTube 触发 `-352` 风控，且失败孤儿文件需手写定时任务清理；MinIO 已改为强传染性的 **AGPLv3** 协议且社区版阉割了管理功能 | 选用 **Apache-2.0** 协议的 **SeaweedFS**（Haystack 小文件合并存储 + 原生 `?ttl=1d` 自动过期）配合四步入库流水线与 Batch 级断点续算 |
+| 本地永久保存原视频、抽帧原图或提供完整逐字稿下载 | 触碰版权与平台服务条款（ToS）红线，且本地磁盘迅速膨胀 | 音视频流与抽帧仅在 **SeaweedFS** 中带 `?ttl=3d` 保留 72 小时供断点续跑与重跑复用，到期由底层 Volume 自动清理；永久保存的仅有轻量封面 `cover_fid`；字幕接口仅返回 $\le 80$ 字 Snippet，点击直接跳转原视频归还流量 |
+| 用裸本地临时目录 `/tmp` 无检查点跑完全链路，或选用 MinIO 作为对象存储 | 裸 `/tmp` 在中途报错或跨机部署时无法断点续传，重跑会反复请求 B 站/YouTube 触发 `-352` 风控，且失败孤儿文件需手写定时任务清理；MinIO 已改为强传染性的 **AGPLv3** 协议且社区版阉割了管理功能 | 选用 **Apache-2.0** 协议的 **SeaweedFS**（Haystack 小文件合并存储 + 原生 `?ttl=3d` 自动过期）配合四步入库流水线与 Batch 级断点续算 |
 | 本地开发期将 Python AI 推理服务强行封装在 Docker 容器内运行 | 本地调试需频繁处理宿主机 GPU/CUDA 驱动直通、`FFmpeg`/`yt-dlp` 调用及数 GB 的 HuggingFace/ModelScope 权重缓存挂载，容器内热重载与排障效率低 | 状态与对象存储中间件（MySQL/Redis/Qdrant/SeaweedFS）用 `Docker Compose`；Python 推理在开发期用宿主机 **`uv`** 直接运行，交付期再通过多阶段 `Dockerfile` 打包 |
 | 让 Python 推理进程直接消费 RocketMQ 任务并同时引入 `UPSEEK_AI_CALLBACK` 回执队列 | 若让 Python 消费 MQ 却又不让其直连数据库，会导致每个 Batch 都需要在两个 MQ Topic 与临时结果文件之间来回倒手；而若让 Python 直连数据库又会导致表结构与业务状态机在 Go/Python 两端撕裂 | **由 Go 独占 RocketMQ 生产与消费编排**，Python 退化为 100% 纯粹的无状态 HTTP/gRPC 模型推理服务（仅暴露 `Embed` 与 `Transcribe` 算子接口） |
+| 断点续跑检查点独立建表（分片表 / 阶段产物表）、存 Redis、摊平为 `video_item` 列、或存入 SeaweedFS | 1. 三种检查点形状（分片映射、抽帧清单、向量分片）异构，拆表要么 EAV 要么多张表，破坏"4 张表冷热分离"极简，且单视频产生上百行碎片；<br>2. Redis 违反自身"不双写 MySQL 业务状态"分层，不能充当重启后断点续传的权威进度；<br>3. 摊平列装不下变量形状的分片/批号映射；<br>4. 存入 SeaweedFS 使"关于产物的元数据"依赖产物存储本身形成循环依赖，且每次分片落盘多一次远端读写；<br>5. 所有访问均为"按 item 整块读写"，不存在跨条目块级查询，关系表索引能力用不上 | `video_item.checkpoint_json` 单列 JSON，按 `media / frames / visual` 分块并以 `JSON_SET` 原子局部更新（每个分块单一写者）；若未来出现跨条目块级查询或并行写入争用，再考虑将 `media` 块拆表 |
 
 ---
 
@@ -559,7 +585,7 @@
 
 ### 7.1 MySQL 8.0 完整建表 DDL 与索引设计（4 张表，主表与大文本冷热分离）
 
-统一使用 `InnoDB` 引擎、`utf8mb4` 字符集与 `utf8mb4_0900_ai_ci` 排序规则。全库共 **4 张表**：`sys_user`（系统用户与角色表）、`creator`（创作者账号表）、`video_item`（分 P 轻量元数据与状态机主表，单行 $<1\text{KB}$，保障列表与聚合高频查询极速）、`video_content`（1:1 大文本内容表，存放整篇字幕 JSON 与 AI 结构化总结，彻底砍掉每视频上千行的 `subtitle_segment` 碎片表）：
+统一使用 `InnoDB` 引擎与 `utf8mb4` 字符集，普通文本默认 `utf8mb4_0900_ai_ci`；**`platform_uid / external_id / part_id` 使用 `utf8mb4_0900_bin` 精确比较**，不能把大小写不同的 YouTube ID 判为同一标识。全库共 **4 张表**：`sys_user`（用户与角色）、`creator`（创作者账号）、`video_item`（分 P 元数据与状态机）、`video_content`（1:1 字幕 JSON 与 AI 导读，冷热分离，不拆成每视频上千行的字幕段表）：
 
 ```sql
 -- 0. 系统用户表（配合 Redis Session 实现轻量 RBAC 鉴权）
@@ -579,7 +605,7 @@ CREATE TABLE sys_user (
 CREATE TABLE creator (
     id           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '内部主键',
     platform     VARCHAR(32)     NOT NULL DEFAULT 'other' COMMENT '开放平台标识(非死枚举): bilibili / youtube / douyin / other 等',
-    platform_uid VARCHAR(128)    NOT NULL COMMENT '平台侧账号标识: B站mid / YouTube channel_id / 自定义标识',
+    platform_uid VARCHAR(128) COLLATE utf8mb4_0900_bin NOT NULL COMMENT '平台侧账号标识(区分大小写): B站mid / YouTube channel_id / 自定义标识',
     name         VARCHAR(128)    NOT NULL COMMENT '创作者昵称',
     avatar_fid   VARCHAR(64)     NOT NULL DEFAULT '' COMMENT 'SeaweedFS永久保存的头像fid(无TTL，解决B站防盗链与YouTube外网不可达)',
     space_url    VARCHAR(512)    NOT NULL DEFAULT '' COMMENT '主页链接',
@@ -594,10 +620,10 @@ CREATE TABLE creator (
 CREATE TABLE video_item (
     id              BIGINT UNSIGNED  NOT NULL AUTO_INCREMENT COMMENT '分P内部唯一主键(全局 video_item_id)',
     creator_id      BIGINT UNSIGNED  NOT NULL COMMENT '关联 creator.id (所属平台由 creator.platform 唯一决定)',
-    external_id     VARCHAR(128)     NOT NULL COMMENT '外部视频标识(如 BV号 / YouTube ID / 手动上传生成的唯一标识)',
-    part_id         VARCHAR(64)      NOT NULL DEFAULT '1' COMMENT '分P标识(如 B站 cid，单P视频默认 "1")',
+    external_id     VARCHAR(128) COLLATE utf8mb4_0900_bin NOT NULL COMMENT '外部视频标识(区分大小写): BV号 / YouTube ID / 上传生成标识',
+    part_id         VARCHAR(64) COLLATE utf8mb4_0900_bin NOT NULL DEFAULT '1' COMMENT '分P标识(区分大小写): B站cid，单P默认 "1"',
     page_no         INT UNSIGNED     NOT NULL DEFAULT 1 COMMENT '分P序号(从1开始)',
-    ingest_mode     VARCHAR(16)      NOT NULL DEFAULT 'URL_FETCH' COMMENT '入库方式: URL_FETCH (自动抓取) | FILE_UPLOAD (手动上传绑定)',
+    ingest_mode     VARCHAR(16)      NOT NULL DEFAULT 'URL_FETCH' COMMENT '当前媒体来源: URL_FETCH(源站拉取) | FILE_UPLOAD(用户上传)，补传时更新',
     created_by      BIGINT UNSIGNED  NOT NULL DEFAULT 0 COMMENT '发起归档的用户 ID (关联 sys_user.id)',
     title           VARCHAR(256)     NOT NULL COMMENT '视频主标题',
     part_title      VARCHAR(256)     NOT NULL DEFAULT '' COMMENT '当前分P子标题',
@@ -609,19 +635,17 @@ CREATE TABLE video_item (
     extractor_meta_json JSON             NULL     COMMENT '特定平台Extractor私有元数据(供Extractor渲染跳转链接/内嵌播放器)',
     norm_version        INT UNSIGNED     NOT NULL DEFAULT 0 COMMENT '当前已建字幕索引的归一化与n-gram规则版本号(未建索引为0，用于字幕索引失效与自愈判定)',
     visual_model        VARCHAR(64)      NOT NULL DEFAULT '' COMMENT '当前已建视觉向量的模型空间标识(如 wemm_2b_256d，用于视觉索引失效判定)',
-    media_status        VARCHAR(16)      NOT NULL DEFAULT 'PENDING' COMMENT '媒体流状态: PENDING | UPLOADING(待分片上传) | FETCHING(拉流中) | READY | FAILED',
+    media_status        VARCHAR(16)      NOT NULL DEFAULT 'UPLOADING' COMMENT '媒体流状态: UPLOADING(统一媒体传入，含排队) | READY | FAILED；来源由ingest_mode区分，建档即UPLOADING，无PENDING',
     cc_status           VARCHAR(16)      NOT NULL DEFAULT 'PENDING' COMMENT 'CC字幕状态: PENDING | NONE(无CC) | READY | FAILED',
-    asr_status          VARCHAR(16)      NOT NULL DEFAULT 'PENDING' COMMENT 'ASR转写状态: PENDING | PROCESSING | READY | FAILED',
-    visual_status       VARCHAR(16)      NOT NULL DEFAULT 'PENDING' COMMENT '画面路状态: PENDING | PROCESSING | READY | FAILED',
-    summary_status      VARCHAR(16)      NOT NULL DEFAULT 'NONE' COMMENT '按需AI总结状态: NONE(未触发) | PROCESSING | READY | FAILED',
-    checkpoint_json JSON             NULL     COMMENT '断点续跑元数据(SeaweedFS fid 与已完成分片/Batch 映射)',
-    last_error      VARCHAR(1024)    NOT NULL DEFAULT '' COMMENT '最近一次异常原因摘要',
+    asr_status          VARCHAR(16)      NOT NULL DEFAULT 'PENDING' COMMENT 'ASR状态: PENDING | PROCESSING(含排队) | NONE(无音轨或无语音) | READY | FAILED',
+    visual_status       VARCHAR(16)      NOT NULL DEFAULT 'PENDING' COMMENT '画面路状态: PENDING | PROCESSING(含排队/抽帧/编码) | READY | FAILED',
+    summary_status      VARCHAR(16)      NOT NULL DEFAULT 'NONE' COMMENT '按需AI总结状态: NONE | PROCESSING(含排队) | READY | FAILED',
+    checkpoint_json JSON             NULL     COMMENT '断点续跑与阶段状态元数据(产物fid/分片/Batch映射，errors按阶段名记录最近一次错误，避免并行分支互踩)',
     created_at      DATETIME(3)      NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at      DATETIME(3)      NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     PRIMARY KEY (id),
     UNIQUE KEY uk_creator_ext_part (creator_id, external_id, part_id),
-    KEY idx_creator_pub (creator_id, pub_time DESC),
-    KEY idx_status_updated (asr_status, visual_status, updated_at)
+    KEY idx_creator_pub (creator_id, pub_time DESC)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='视频分P归档轻量主表与并行分支状态机';
 
 -- 3. 视频分 P 大文本内容表（与 video_item 严格 1:1 冷热分离，CC 字幕与 ASR 转写独立存储）
@@ -629,7 +653,7 @@ CREATE TABLE video_content (
     video_item_id       BIGINT UNSIGNED NOT NULL COMMENT '关联 video_item.id (1:1 主键)',
     description         TEXT            NULL     COMMENT '视频简介原文(详情页展示，并在GENERATE_SUMMARY时提供给LLM作摘要背景与说话人身份推断依据)',
     cc_subtitle_json    MEDIUMTEXT      NULL     COMMENT '平台原生/人工CC字幕JSON(无CC时为NULL，无说话人标签): [{"start_ms":1240,"end_ms":3560,"text":"..."}]',
-    asr_transcript_json MEDIUMTEXT      NULL     COMMENT '自建ASR+声纹分离转写JSON(spk固定为匿名声学代号S01/S02): [{"start_ms":1240,"end_ms":3560,"spk":"S01","text":"..."}]',
+    asr_transcript_json MEDIUMTEXT      NULL     COMMENT 'ASR转写JSON(NULL为未取得结果，[]为无ASR内容，spk为匿名代号): [{"start_ms":1240,"end_ms":3560,"spk":"S01","text":"..."}]',
     overall_summary     TEXT            NULL     COMMENT '按需生成的AI全片核心摘要(未触发GENERATE_SUMMARY前默认为NULL)',
     chapters_json       JSON            NULL     COMMENT '按需生成的AI章节提纲(默认NULL): [{"start_sec":0,"end_sec":120,"title":"...","summary":"..."}]',
     speaker_map_json    JSON            NULL     COMMENT '按需由LLM结合简介与对话生成的说话人角色映射(默认NULL，为NULL时前端直接显示S01): {"S01":"UP主(xxx)","S02":"嘉宾(yyy)"}',
@@ -639,10 +663,17 @@ CREATE TABLE video_content (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='视频分P双轨字幕与按需AI总结内容表(1:1冷热分离)';
 ```
 
-* **`checkpoint_json` 具体结构规范（归属于 `video_item` 的异步入库流水线，按 `FETCH_MEDIA` / `EXTRACT_FRAMES` / `EMBED_VISUAL` 三个阶段分块记录阶段内断点与 `1d TTL` 临时产物 `fid`，使用 MySQL `JSON_SET` 原子局部更新）**：
+* **`checkpoint_json` 具体结构规范（归属于 `video_item`，以 `media / frames / visual` 分块记录媒体传输、抽帧与视觉编码检查点，使用 MySQL `JSON_SET` 原子局部更新）**：
+  * **媒体传输共用结构**：两种来源都记录 `chunk_size = 4194304`、各流总大小，以及 `audio_chunks / video_chunks` 中的编号、偏移、大小和 `fid`。源站通常是分离音视频流，用户上传最初只有视频文件；这些输入差异不改变分片检查点规则，无需独立 Redis 上传会话。
+  * **断点写入与恢复**：每片成功落盘才记录映射；恢复时校验已有分片仍可用，仅传输缺失部分。全部分片齐备、大小核对通过后提交媒体清单，记录 `audio_fid / video_fid` 并置媒体 `READY`；未传完时保留分片映射，不提前进入后续处理。
+  * **TTL 与 `expire_at` 语义**：`?ttl=3d` 按**每个分片自身落盘时刻独立起算**（SeaweedFS 无 TTL 续期 API，到期只能按缺失重传）；清单 `?cm=true` 最后写入、最后过期，可能出现"清单仍在、早期分片已失效"的悬空窗口。因此 `media.expire_at` 必须取 **最早分片落盘时间 + `3d`**（而非清单提交或 `complete` 时间），重试复用判断以此为准，避免复用到读一半即缺片的清单入口；`frames.expire_at` 同理取最早关键帧落盘时间 + `3d`。
+  * **TTL 定位为泄漏兜底，不参与业务时限**：系统**不定义端到端处理 deadline**——排队与推理时长本身是弹性的（长视频 CPU 推理可数小时），定死会误杀正常任务；现有时限均为**异常检测**而非业务截止：`1h` 传输停滞判定、MQ `attempt` 重试上限与 `invisibleDuration` 租约。TTL 按"传输 + 排队 + 推理 + 用户重试间隔"典型上界加余量取值（演示默认 `3d`，可配置），仅是经验参照而非硬约束。各阶段消费上游产物前按 `fid` 做存在性校验，缺失一律按过期处理回退上游重跑；`expire_at` 只是免探测的快速估算。传输中途个别分片自然到期等同于该分片缺失，按共用续传规则重传，无特殊处理。
+  * **整文件 hash**：用户上传初始化时另记录 `media.file_sha256`，续传须匹配同一文件的 hash 与大小，`complete` 时由 Go 校验实际整文件内容；更换文件才重置相应上传检查点，不能混用旧分片。
+  * **`errors` 阶段错误映射**：`errors` 以阶段名（`FETCH_MEDIA` / `EXTRACT_FRAMES` / `TRANSCRIBE_AUDIO` / `EMBED_VISUAL` / `GENERATE_SUMMARY` / `UPLOAD_ABORT`）为键记录最近一次失败原因与死信标记，**双分支并发失败互不覆盖**（原 `last_error` 单列已废弃）；**阶段成功时清除其 `errors` 键**，避免 `READY` 状态仍携带旧错误文案；列表页只读各状态徽章，错误文本供详情页展示。
   ```json
   {
     "media": {
+      "chunk_size": 4194304,
       "audio_total_size": 3145728,
       "audio_chunks": {
         "0": {"fid": "3,01637037d0", "offset": 0, "size": 3145728}
@@ -667,6 +698,9 @@ CREATE TABLE video_content (
         "0": "6,0912a1"
       },
       "expire_at": 1730086400
+    },
+    "errors": {
+      "EMBED_VISUAL": "embedding batch 5/8 timeout (HTTP 429)"
     }
   }
   ```
@@ -723,25 +757,25 @@ CREATE TABLE video_content (
 
 ---
 
-### 7.4 SeaweedFS 对象结构规范（永久封面 `cover_fid` vs 带 `?ttl=1d` 的临时解析产物）
+### 7.4 SeaweedFS 对象结构规范（永久封面 `cover_fid` vs 带 `?ttl=3d` 的临时解析产物）
 
 | 对象类型 | 生命周期策略 | 存储格式与内容规范 |
 | :--- | :--- | :--- |
-| **归档视频封面 (`cover_fid`)** | **永久保存（不带 `ttl` 参数）** $\to$ 仅在彻底移除视频时主动 `DELETE` | 经 `Extractor` 拉取转存（或手动上传视频由 `EXTRACT_FRAMES` 取首张非黑屏关键帧生成）的 `.webp/.jpg` 缩略图（单张 `~20KB`） |
-| **原始音视频流分片与清单 (`audio_fid` / `video_fid`)** | `FETCH_MEDIA`（或用户手动分片上传关联）按 `4MB` 分片写入并提交 `?cm=true&ttl=1d` 清单 $\to$ **在 `1d TTL` 有效期内保留供重跑/补跑复用，到期由 Volume 自动清理**（仅在彻底移除视频时主动级联 `DELETE`） | 每个 `4MB` 分片为独立 Chunk Needle，全部上传后提交 SeaweedFS 原生 `ChunkManifest` JSON (`PUT /{fid}?cm=true&ttl=1d`)：`{"name":"video.m4s","size":18450200,"chunks":[{"fid":"3,01d1","offset":0,"size":4194304},...]}` |
-| **像素预筛后的有效关键帧 (`frame_fids`)** | `EXTRACT_FRAMES` (Go) 批量写入（`?ttl=1d`） $\to$ 在 `1d TTL` 有效期内保留，到期自动清理 | 经 `libavcodec` $Y$ 平面 `dHash+SSIM` 过滤掉 70%+ 静帧后留下的 30~80 张 `360p` `.webp/.jpg` 图片（共 `~1MB`），由 `/dir/assign?count=N&ttl=1d` 一次预分配连续 `fid` |
-| **抽帧清单 (`manifest_fid`)** | `EXTRACT_FRAMES` (Go) 写入（`?ttl=1d`） $\to$ 在 `1d TTL` 有效期内保留，到期自动清理 | JSON 文件：`{"video_item_id": 101, "frames": [{"seq": 0, "start_sec": 0.0, "end_sec": 18.4, "fid": "4,01a8b1"}, ...]}` |
-| **视觉编码分片 (`done_batch_fids`)** | `EMBED_VISUAL` (Go 调 `EmbeddingProvider` 后写入，`?ttl=1d`) $\to$ 在 `1d TTL` 有效期内保留，到期自动清理 | 标准二进制 Float32 矩阵文件，记录该 Batch 内各帧的 L2 归一化向量 |
+| **归档视频封面 (`cover_fid`)** | **永久保存（不带 `ttl` 参数）** $\to$ 仅在彻底移除视频时主动 `DELETE` | 经 `Extractor` 拉取转存的 `.webp/.jpg` 缩略图（单张 `~20KB`）；凡 `cover_fid` 为空（手动上传无平台封面、或源站封面缺失）由 `EXTRACT_FRAMES` 取首张非黑屏关键帧兜底生成 |
+| **原始音视频流分片与清单 (`audio_fid` / `video_fid`)** | `FETCH_MEDIA`（或用户手动分片上传关联）按 `4MB` 分片写入并提交 `?cm=true&ttl=3d` 清单 $\to$ **在 `3d TTL` 有效期内保留供重跑/补跑复用，到期由 Volume 自动清理**（仅在彻底移除视频时主动级联 `DELETE`） | 每个 `4MB` 分片为独立 Chunk Needle，全部上传后提交 SeaweedFS 原生 `ChunkManifest` JSON (`PUT /{fid}?cm=true&ttl=3d`)：`{"name":"video.m4s","size":18450200,"chunks":[{"fid":"3,01d1","offset":0,"size":4194304},...]}` |
+| **像素预筛后的有效关键帧 (`frame_fids`)** | `EXTRACT_FRAMES` (Go) 批量写入（`?ttl=3d`） $\to$ 在 `3d TTL` 有效期内保留，到期自动清理 | 经 `libavcodec` $Y$ 平面 `dHash+SSIM` 过滤掉 70%+ 静帧后留下的 30~80 张 `360p` `.webp/.jpg` 图片（共 `~1MB`），由 `/dir/assign?count=N&ttl=3d` 一次预分配连续 `fid` |
+| **抽帧清单 (`manifest_fid`)** | `EXTRACT_FRAMES` (Go) 写入（`?ttl=3d`） $\to$ 在 `3d TTL` 有效期内保留，到期自动清理 | JSON 文件：`{"video_item_id": 101, "frames": [{"seq": 0, "start_sec": 0.0, "end_sec": 18.4, "fid": "4,01a8b1"}, ...]}` |
+| **视觉编码分片 (`done_batch_fids`)** | `EMBED_VISUAL` (Go 调 `EmbeddingProvider` 后写入，`?ttl=3d`) $\to$ 在 `3d TTL` 有效期内保留，到期自动清理 | 标准二进制 Float32 矩阵文件，记录该 Batch 内各帧的 L2 归一化向量 |
 
 ---
 
 ### 7.5 Redis Key 规范与 RocketMQ 5.x Topic / 消息契约
 
-#### 1. Redis Key 清单（仅存放平台无关的公共会话、缓存与分布式互斥锁，不双写 MySQL 业务状态）
+#### 1. Redis Key 清单（登录会话、缓存与短期互斥锁，不双写 MySQL 业务状态）
 | Key 模式 | 类型 | TTL | 存储内容与用途 |
 | :--- | :--- | :---: | :--- |
 | `upseek:sess:{session_id}` | `HASH` / `JSON` | `7d` | 用户登录会话信息（`user_id`, `username`, `role`, `issued_at`），配合浏览器 `HttpOnly; SameSite=Lax` Cookie 实现原生 `EventSource` (SSE) 与接口统一鉴权及主动注销 |
-| `upseek:ratelimit:{scope}:{id}` | `STRING` | `60s` | 登录防爆破与高消耗写接口（入库提交、LLM 总结触发）令牌桶/滑动窗口限流计数 |
+| `upseek:ratelimit:{scope}:{id}` | `STRING` | `60s` | Gin 中间件入口令牌桶计数（分层规则见 1.4）：`scope ∈ {login(按IP), search, ingest, summary(按user_id)}`，超限返回 `429` |
 | `upseek:emb:q:{modelSpaceId}:{taskMode}:{sha256}` | `STRING` (Bytes) | `24h` | 文本（`TEXT_TO_FRAME`）或图片（`IMAGE_TO_FRAME`）Query 编码后的 Little-Endian `float32[]` 向量缓存 |
 | `upseek:lock:ingest:{creator_id}:{external_id}:{part_id}` | `STRING` | `30s` | 防止同一分 P 被并发重复提交解析的短期互斥锁 |
 
@@ -749,10 +783,11 @@ CREATE TABLE video_content (
 
 #### 2. RocketMQ 5.x Topic 与消息体契约（Go 端独占生产与消费）
 * **Topic 1：`UPSEEK_INGEST_TASK`（解析与总结任务队列，全部由 Go 进程消费编排）**
+  * **队列数与顺序语义**：Topic 队列数取 Broker 默认（单 Broker 部署下约 4 个）；**不依赖队列顺序与 FIFO**——阶段先后由状态机与 `checkpoint_json` 产物依赖保证；`SimpleConsumer`（POP 模型）无队列绑定，消费者实例数与队列数解耦。
   * **Tag 与消费组划分**：
     * `FETCH_MEDIA`（`CG_GO_MEDIA`）：调 `Extractor` 拉取封面、CC 字幕及 `4MB Range` 音视频流；
     * `EXTRACT_FRAMES`（`CG_GO_MEDIA`）：Cgo `libavcodec` 零拷贝抽帧与 $Y$ 平面预筛；
-    * `TRANSCRIBE_AUDIO`（`CG_GO_ASR`，`SimpleConsumer` 控流）：Go 调用 Python 无状态 ASR 接口，落库 `asr_transcript_json`，并将 `cc_subtitle_json`（若有）与 `asr_transcript_json` 一起写入内嵌 Bleve `"{id}:cc"` 与 `"{id}:asr"` 文档；
+    * `TRANSCRIBE_AUDIO`（`CG_GO_ASR`，`SimpleConsumer` 控流）：有音频时调用 Python ASR，无音轨时使用 `[]`；统一 Batch 更新两轨的非空文档、删除空轨旧文档，更新 `READY / NONE` 与 `norm_version`；
     * `EMBED_VISUAL`（`CG_GO_VISUAL`，`SimpleConsumer` `maxMessageNum=1` + 按 Batch 调 `ChangeInvisibleDuration`）：Go 按 Batch 调用 `EmbeddingProvider` 接口，执行 Medoid 折叠并写入 Qdrant；
     * `GENERATE_SUMMARY`（`CG_GO_SUMMARY`，用户按需触发）：Go 读取双轨字幕调 LLM 生成摘要、章节与角色映射。
   * **Message Key**：`fmt.Sprintf("%d:%s", videoItemID, stageTag)`。
@@ -769,23 +804,25 @@ CREATE TABLE video_content (
     }
     ```
 * **下架删除同步幂等执行（不走 MQ 消息）**
-  * **删除前置边界**：若目标 `video_item` 有任何任务阶段处于 `PROCESSING / FETCHING / UPLOADING`，直接拒绝删除请求并返回 `409 Conflict`。
+  * **删除前置边界**：若目标 `video_item` 正在传入媒体（`media_status = 'UPLOADING'`）或有排队/执行中的处理任务（对应状态为 `PROCESSING`），直接拒绝删除请求并返回 `409 Conflict`。
   * 对处于终态的视频发起 `DELETE /api/v1/videos/{id}` 时，由持有内嵌 Bleve 句柄的 Go 进程直接在请求内同步幂等清理：**先删内嵌 Bleve 索引文档 (`"{id}:asr"` / `"{id}:cc"`) + Qdrant 向量（按 `video_item.visual_model` 对应 Collection 的 `video_item_id` Filter）+ SeaweedFS 封面与残留临时 `fid`，全部成功后再物理删除 MySQL `video_content` 与 `video_item` 记录**。
 
 ---
 
 ### 7.6 核心内部与外部接口边界规范（Upload / SSE / Python Inference）
 
-1. **手动上传 `4MB` 分片断点续传的 Go 代理接口（禁止浏览器直连内网 SeaweedFS）**：
-   * `POST /api/v1/videos/{id}/upload/init`：校验 `MEMBER/ADMIN` 权限，返回 `checkpoint_json` 中已上传成功的 `chunk_indices[]`；
-   * `PUT /api/v1/videos/{id}/upload/chunks/{idx}`：Go 接收 $\le 4\text{MB}$ 分片写入 SeaweedFS 拿到 `chunk_fid`，并用 MySQL `JSON_SET` 原子记录 `checkpoint_json.media.video_chunks.{idx}`；
-   * `POST /api/v1/videos/{id}/upload/complete`：Go 校验全部分片就绪后向 SeaweedFS 提交 `ChunkManifest`（`PUT /{fid}?cm=true&ttl=1d`）生成 `video_fid`，并投递 `EXTRACT_FRAMES` 任务。
-   * **手动上传 `external_id` 生成规则**：若用户填写的 `source_url` 可被注册的 `Extractor.Analyze()` 识别（如 B 站/YouTube 链接），直接提取真实的视频标识与分 P 标识；若为未知平台非空 URL，取 `"url_" + sha256(source_url)[:16]`；若未填外部 URL，生成 `"up_" + uuid_v4()`。
+1. **媒体分片传入与断点续传（两种来源共用检查点，用户上传经 Go 代理）**：
+   * **共用处理**：Go 源站下载器与用户上传接口均先读取 `checkpoint_json.media`，再通过相同的分片落盘、检查点更新与清单合成逻辑写入 SeaweedFS。差别只是前者用 HTTP Range 取得缺失字节，后者由浏览器按返回的缺失范围发送文件分片；浏览器不直连内网 SeaweedFS。
+   * **先建档，后传文件**：上传新建由建档接口在一个 MySQL 事务中创建 `video_item + video_content`，返回条目 ID，媒体状态为 `UPLOADING`；给已有条目补传直接复用其 ID。以下上传接口由两种场景共用。
+   * `POST /api/v1/videos/{id}/upload/init`：校验 `MEMBER/ADMIN` 权限；前置要求任一下游阶段非 `PROCESSING`（否则返回 `409`，避免新旧媒体产物混写），`READY / FAILED / UPLOADING` 条目均可调入——`UPLOADING` 为同文件续传或换文件，`READY / FAILED` 为换源或补传。接收整文件 `file_sha256` 与大小，将媒体状态置为 `UPLOADING`、当前来源置为 `FILE_UPLOAD`，记录文件信息并返回仍有效的 `chunk_indices[]`。同一文件续传保留检查点；切换来源或更换文件时重置对应媒体检查点，保留归档元数据、封面与 CC。
+   * `PUT /api/v1/videos/{id}/upload/chunks/{idx}`：浏览器用 `File.slice()` 只发送未完成分片；Go 接收 $\le 4\text{MB}$ 分片，成功写入 SeaweedFS 后，使用 MySQL `JSON_SET` 记录 `checkpoint_json.media.video_chunks.{idx}` 的偏移、大小与 `fid`。
+   * `POST /api/v1/videos/{id}/upload/complete`：确认分片齐备，按顺序流式计算整文件 SHA-256 并核对大小，不匹配则拒绝完成。通过后合成 `video_fid`、更新媒体检查点及 `media_status = 'READY'`、`visual_status = 'PROCESSING'`，投递 `EXTRACT_FRAMES`；不新建条目，同一上传的重复完成按幂等方式处理。
+   * **手动上传 `external_id` 生成规则**：新建条目时，已知平台从 `Extractor.Analyze()` 提取真实标识，并校验所属平台与选定创作者一致；未知平台非空 URL 使用 `"url_" + sha256(source_url)[:16]`；无 URL 时使用 `"up_" + uuid_v4()`。标识在建档时入库，给已有条目补传不改变其外部标识。
 2. **SSE 进度流（MySQL 权威初始态 + Go 进程内 `ProgressHub` 实时广播）**：
-   * `GET /api/v1/videos/{id}/events`：新连接建立时直接从唯一事实源 MySQL `video_item` 读取当前权威状态作为首包发送；随后订阅 Go 进程内 `ProgressHub` 的内存 Channel 接收后续实时状态变更（不双写 Redis 状态）。
+   * `GET /api/v1/videos/{id}/events`：先订阅 Go 进程内 `ProgressHub` 的 Channel，再读取 MySQL `video_item` 发送当前状态；后续通知到来时读取最新状态发送，断线重连重新发送快照。不引入持久事件日志，不双写 Redis 状态。
 3. **Go $\leftrightarrow$ Python 无状态推理服务 HTTP 契约**：
    * **视觉 Embedding**：遵循标准 `POST /v1/embeddings`（见 3.1.3 节）；
-   * **语音转写与分离（ASR）**：`POST /v1/audio/transcriptions`，请求体为 `{"audio_url": "http://seaweedfs:8080/{audio_fid}", "hotwords": ["..."]}`，返回结构化分句 `{"segments": [{"start_ms": 1240, "end_ms": 3560, "spk": "S01", "text": "..."}]}`。
+   * **语音转写与分离（ASR）**：`POST /v1/audio/transcriptions`，请求体为 `{"audio_url": "http://seaweedfs:8080/{audio_fid}", "hotwords": ["..."]}`，返回结构化分句 `{"segments": [{"start_ms": 1240, "end_ms": 3560, "spk": "S01", "text": "..."}]}`；无语音返回 `{"segments":[]}`。无音轨由 Go 直接使用空结果，不向 Python 发送无效 URL。
 
 ---
 
@@ -795,6 +832,8 @@ CREATE TABLE video_content (
 2. **MRL 截断、像素预筛与 Medoid 聚簇阈值验证**：在 1 期含 PPT/代码的教程视频上对比 Cgo $Y$ 平面 `dHash+SSIM` 的静帧过滤比例（目标过滤 70%+ 静帧），以及 `256` 维与 `512` 维下“局部裁剪图搜原图（带 Task Prompt）”的 Top-3 召回率。
 3. **B 站 / YouTube `Extractor` 连通性验证**：验证 WBI 签名、带 `SESSDATA` 的 CC 字幕获取及 `4MB Range` 分片下载与 SeaweedFS `?cm=true` 清单拼接读取。
 4. **字幕检索验证**：字面召回属性测试、归一化单元测试与排序评测，见 4.3.7。
+5. **核心业务演示验证**：覆盖链接入库、原子建档后以 `UPLOADING` 状态上传并校验整文件 hash、拉流失败后在原条目补传、仅 CC/空 ASR 与双空字幕、ASR 重跑后的缓存和导读失效、阶段失败重试；以这些可复现流程作为一期验收，不扩展为生产级混沌测试。
+6. **断点续传演示验证**：分别在源站拉取和浏览器上传完成部分分片后中断，再恢复同一条目；确认已完成分片的 `fid` 被复用，仅缺失分片重新传输，最终文件大小正确，用户上传的整文件 hash 校验通过。两种来源传输期间均显示 `UPLOADING`，媒体就绪后才显示 `READY` 并接续处理。
 
 ---
 
@@ -802,7 +841,7 @@ CREATE TABLE video_content (
 
 1. **知识产权与平台服务条款（ToS）边界**：
    * 本项目定位为**个人技术研究与校招演示原型（Toy / Demo Project）**，非商业运营产品。
-   * 即使采用“原视频流 1 天 TTL 自动销毁 + 仅长期存特征向量与封面 + 仅展示短字幕 Snippet + 跳转回原视频”的最小化设计，抓取外部平台音视频流本身仍可能触及平台服务条款（ToS）限制。因此系统仅支持对用户主动提交的少量示例视频进行按需索引，严禁全站自动化爬虫或公开提供原片/完整字幕下载；且预留按 `video_item_id` 一键清理全部索引与向量的下架接口。
+   * 即使采用“原视频流 3 天 TTL 自动销毁 + 仅长期存特征向量与封面 + 仅展示短字幕 Snippet + 跳转回原视频”的最小化设计，抓取外部平台音视频流本身仍可能触及平台服务条款（ToS）限制。因此系统仅支持对用户主动提交的少量示例视频进行按需索引，严禁全站自动化爬虫或公开提供原片/完整字幕下载；且预留按 `video_item_id` 一键清理全部索引与向量的下架接口。
 2. **敏感凭据安全（`SESSDATA` 与 API Key）**：
    * Bilibili 的 `SESSDATA` 属于高敏感登录态凭据，严禁硬编码或提交至 Git 仓库，必须仅通过本地环境变量（如 `BILI_SESSDATA`、`DASHSCOPE_API_KEY`）注入，且在日志拦截器中对 Cookie 与 Authorization 头做脱敏掩码处理。
    * 严格遵守请求限流（Rate Limiting），防止测试账号因高频请求触发平台封禁。
