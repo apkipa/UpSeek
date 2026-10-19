@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Local machine paths (desensitized; each dev keeps their own)
+python/testdata/local_paths.json
+
+# Downloaded/generated test media — never commit
+python/testdata/*.mp4
+python/testdata/*.mkv
+python/testdata/*.flv
+python/testdata/*.jpg
+python/testdata/*.png
+python/testdata/*.webp
