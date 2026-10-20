@@ -7,7 +7,7 @@
 - **硬件与基础环境**：WSL2，RTX 5080（15.9GB），24C / 46GB RAM，Python 3.12.3，`torch 2.11.0+cu128`，**`transformers 5.9.0`**（从 `5.2.0` 升级至 `5.9.0`，原生兼容 Qwen3 分词器无需任何补丁），`av 19.0.1`（PyAV 音频解码与 16kHz 重采样）
 - **被测模型**：`OpenMOSS-Team/MOSS-Transcribe-Diarize`（Apache-2.0）
   - **架构实测核查**：`Whisper-Medium` 音频编码器（24 层，$d=1024$）+ `4× Time Merge` + `VQAdaptor (4096→1024)` + `Qwen3-0.6B` 自回归解码器（28 层，$d=1024$，词表 151,936）
-  - **参数量与静态显存（实测）**：总参数量 **`908.5M`（0.91B，全 `bfloat16`）**，模型权重显存 **`1,732 MiB`**（原位融合 `QKV` 与 `Gate+Up` 并释放原权重 `untyped_storage().resize_(0)` 后零额外权重显存；预分配 `MAX_SEQ=8192` 静态 KV Cache 占 `896 MiB`，常驻总 `torch.cuda.memory_allocated = 2,650 MiB`）
+  - **参数量与静态显存（实测）**：总参数量 **`908.5M`（0.91B，全 `bfloat16`）**，模型权重显存 **`1,732 MiB`**（原位融合 `QKV` 与 `Gate+Up` 并释放原权重 `untyped_storage().resize_(0)` 后零额外权重显存；预分配静态 KV Cache（`MAX_SEQ` 为容量上限、实际序列长动态；当前契约配置 `MAX_SEQ=32768` 占 `3,584 MiB`，8192 档时为 `896 MiB`），8192 档常驻总 `torch.cuda.memory_allocated = 2,650 MiB`）
   - **本地热缓存加载 + CUDA Graph 捕获耗时**：**`5.4s`**（含模型加载 `~2.3s` + Triton 算子热身与单步解码 `CUDAGraph` 捕获 `~3.1s`）
 - **测试脚本**：`python/testdata/test_asr_moss.py`
 
@@ -40,6 +40,7 @@
    - 将每层 `q_proj (2048×1024)`、`k_proj (1024×1024)`、`v_proj (1024×1024)` 拼接为单个 `qkv_w (4096×1024)`，`gate_proj` 与 `up_proj` 拼接为 `gu_w (6144×1024)`，随后调用 `.untyped_storage().resize_(0)` 立即释放原权重存储，每层 GEMV 调用从 7 次减至 **4 次**且**不增加 1 字节模型权重显存**。
 5. **整步 `torch.cuda.CUDAGraph` 捕获 + 32 步批式重放 + GPU STFT**：
    - 将完整 28 层解码 + `lm_head` + `argmax` + GPU 端自增写回（`out_tokens[step_idx] = nxt; cur_token = nxt; cur_pos += 1; step_idx += 1`）捕获为单张 `CUDAGraph`，Python 主循环每次连续异步重放 **32 步**才检查一次 EOS（消除逐 Token CPU-GPU 同步）；
+   - **步批大小实测消融**（`AsrEngine.REPLAY_BATCH`，talk_show 110.2s，输出逐字一致）：`8→365.3 / 16→380.7 / 32→389.7 / 64→389.7 / 128→324.0 dec_tok/s`——32 恰处拐点：再小同步开销未摊薄，再大 EOS 过冲反噬（128 档 EOS 后多跑 ~74 步白算 ~0.36s）；
    - 同时为 `processor` 传入 `audio_kwargs={"device": "cuda"}`，使 `WhisperFeatureExtractor` 的 STFT 梅尔频谱提取在 GPU 上执行，180s 音频特征提取耗时从 `116ms` 降至 **`13–25ms`**。
 
 #### 单步 Decode GPU 硬件耗时拆解（`pos=1600`，CUDA Event 实测总计 `2.72 ms/tok`）
@@ -80,12 +81,13 @@
 2. **解码器吞吐提升 8 倍后，高密度口播视频也达到 `23× 实时`**：
    - 纯解码循环稳定在 **`322 ~ 365 tokens/s`**，GPU 利用率从原先的 `~30%` 拉升至 **`84% ~ 97%`**；
    - 台词稀疏的 `anime_pv`（71.4s）全流程仅需 **`0.83s`（85.8× 实时）**；常规对话 `talk_show`（110.2s）仅需 **`2.23s`（49.4× 实时）**；即便每秒产出 14.4 个 Token 的高密度旁白 `vlog_doc`（180.0s，生成 2,594 tokens），耗时也从 `63.30s` 压到了 **`7.78s`（23.1× 实时）**，远超视觉流处理速度。
-3. **长视频 `max_new_tokens` 与静态 KV Cache 边界**：
-   - 模型 `generation_config.json` 默认 `max_new_tokens = 5120`；按 `vlog_doc` 实测的 **14.4 tokens/秒音频** + **13.5 prompt tokens/秒音频**（合计约 `28 tokens/秒音频`）计算，`MAX_SEQ = 8192` 的静态 KV Cache 可单次覆盖约 **290 秒（~4.8 分钟）** 的高密度口播音频；
-   - 对超过 5 分钟的长视频，可在静音段（或按 3~4 分钟窗口）切分批次复用同一 `8192` 静态 KV Cache 与 `CUDAGraph`，既避免 `max_new_tokens` 截断，又让显存峰值恒定封顶在 **`2,869 MiB`（`torch_peak`）**。
+3. **服务时长契约与静态 KV Cache 边界**：
+   - **服务契约上限定为 10 分钟**（`MAX_AUDIO_S=600`，引擎在拿锁前直接 `ValueError` → HTTP 413，超长音视频的切分与合并属于 Go 编排侧职责，见 `DESIGN_AND_RESEARCH.md` TBD-10）。窗口账目：600 秒 × `28 token/秒音频`（13.5 prompt + 14.4 高密度生成，prompt 与生成共享同一窗口）≈ `16,800` → **`MAX_SEQ = 32,768`**（KV Cache `3,584 MiB`，对实测密度留近一倍余量）。**取值受内核约束**：flash-decode 归约 kernel 里 `tl.arange(0, NUM_SPLITS)` 要求 `NUM_SPLITS = MAX_SEQ/256` 为 2 的幂，合法档位只有 `8192/16384/32768/…`——16384 装不下 16,800 最坏情况，故取 32768。`MAX_SEQ` 是 graph 捕获时固定的**容量**上限，实际序列长由 `cur_pos` 动态表示，并非按固定长度推理；
+   - 更长的上游理论墙见 §5.4：模型权重在 ~16,384 输出 token 处习得性早停（≈40 分钟稀疏语音）——10 分钟契约远离此墙，不触发；
+   - 模型 `generation_config.json` 默认 `max_new_tokens = 5120`；API 层默认放宽为 `32768`（上限由 `min(max_new_tokens, MAX_SEQ - prompt_len - 1)` 取）。8192 档的显存峰值 `2,869 MiB`（`torch_peak`）；32768 档实测常驻 `torch.cuda.memory_allocated = 5,351 MiB`、驱动侧 `nvidia-smi` `6,106 MiB`。
 4. **双模型同卡常驻显存核算**：
-   - `WeMM-Embedding-2B`（去 `lm_head` 后静态 `4,221 MiB` / 编码峰值 `6,735 MiB`）+ `MOSS-Transcribe-Diarize`（含 `8192` 静态 KV Cache 常驻 `2,650 MiB` / 峰值 `2,869 MiB`）；
-   - 两模型同时常驻 RTX 5080（16GB）合计仅 **`6,871 MiB`（~6.7 GiB）**，峰值合计 **`< 9.7 GiB`**，单卡仍富余 **6 GiB+**。
+   - `WeMM-Embedding-2B`（去 `lm_head` 后静态 `4,221 MiB` / 编码峰值 `6,735 MiB`）+ `MOSS-Transcribe-Diarize`（`MAX_SEQ=32768` 时静态 KV `3,584 MiB` + 权重 `1,732 MiB`，常驻约 `5.3 GiB`）；
+   - 两模型同时常驻 RTX 5080（16GB）合计约 **`9.5 GiB`**，峰值合计 **< 12.5 GiB**，单卡仍富余 **3.5 GiB+**。
 
 ---
 
@@ -175,3 +177,94 @@ You are a helpful assistant.<|im_end|>
 ### 3.4 纯 BGM / 音效段抗幻觉表现
 
 - `anime_pv` 的 `0.00 ~ 12.24s`（片头电子乐）与 `45.72 ~ 71.40s`（片尾音乐+爆炸音效），以及 `talk_show` 的 `95.22 ~ 110.16s`（片尾曲），模型均**零幻觉、零复读**，直接跳过纯音乐段，输出时间戳严格单调递增（5 次测试 `monotonic` 全部为 `True`）。
+
+---
+
+## 四、REST API 无状态服务封装与实测（`upseek_inference.api_asr`）
+
+按架构文档 §7.6.3 契约将上述加速引擎封装为独立 FastAPI 服务（代码：`python/upseek_inference/`），引擎本体与测试脚本同源移植为 `AsrEngine` 类（Triton 内核 + CUDAGraph 逻辑不变，全部 GPU 状态经 `threading.Lock` 串行化）。
+
+- **启动**：`uv run python -m upseek_inference.serve asr --port 8101`；模型在 lifespan 中加载（含权重融合 + 静态 KV + Graph 捕获实测 `9.0s`），`GET /readyz` 在未就绪前返回 `503`。
+- **契约接口**：`POST /v1/asr/transcriptions`（内部契约，非 Whisper 兼容——`spk` 分离/`audio_url` 自取/`hotwords` 在 OpenAI 规范中无对应），请求体 `{"audio_url": "...", "hotwords": [...], "max_new_tokens": 32768}`；`audio_url` 支持 `http(s)://`（SeaweedFS fid）、`file://` 与裸本地路径（开发便利）。**时长契约：≤ 600 秒（10 分钟），超出返回 413**；更长音频由 Go 侧分段多次调用并合并（TBD-10）。返回 `{"segments": [{"start_ms","end_ms","spk","text"}], "stats": {...}}`，无音轨/无语音返回 `{"segments": [], "stats": {"duration_s", "audio_decode_ms"}}`。
+- **并发与取消**：HTTP 层（uvicorn + 线程池）接受并发；拉流/PyAV 解码在锁外并行，GPU 推理经 `Lock` 串行（CUDAGraph/静态 KV 为单实例状态，串行是正确性前提）。**客户端断连协作式取消已实装**：每请求携带 `threading.Event`，`disconnect_watcher` 探测 `http.disconnect` 后置位——等锁中的 `acquire_with_cancel` 立即放弃、decode/推理阶段边界与解码循环批边界亦查标志（置位时刻已入队的当前批 ≤32 步照常执行完——无法从 stream 撤回，粒度即 `REPLAY_BATCH`），统一抛 `InferenceCancelled` → `499` + 日志。**网络拉流为真异步中断**：`audio_url` 的 http(s) 拉取走 lifespan 级共享 `httpx.AsyncClient` + `with_cancel`，断连时 `task.cancel()` 级联掐断在飞的 socket 读（服务端观测到上游 BrokenPipe 即中止发送），而非等 fetch 自然返回；本地 `file://`/裸路径经 `to_thread` 执行（毫秒级，阶段边界检查足够）。
+- **实测**（`python/testdata/test_api_smoke.py`，两服务同卡共存 `vram_used=8.2 GiB`）：
+  - `talk_show`（110.2s 无热词）：HTTP 端到端返回 **`32` 段、说话人 `S01~S08`、时间戳严格单调**，`wall=2.26s`、`e2e=306.7 tok/s`、`RTF=0.021`（`47.7×` 实时），与脚本直跑结果逐段一致；
+  - `anime_pv` + 热词 `["碧蓝航线","绊爱","Kizuna AI"]`：`10` 段且转写文本中含 `Kizuna AIです。`（热词注入经 HTTP 层生效）；
+  - 返回字段与 `asr_transcript_json` 存储契约 `[{"start_ms","end_ms","spk","text"}]` 逐字段对齐；
+  - 取消回归（`testdata/test_api_cancel.py`）：等锁中被断连的请求不消耗推理周期（后续请求 `wall≈baseline` 而非 `baseline+一拍`）；解码中被断连在下一检查点释放锁（后续请求 `wall 2.2s vs 基线 2.4s`，被中止者为 `max_sec=400` 长音频）；**拉流中被断连为真 socket 中断**——限速媒体服务器在客户端断开后仅发出 `29%` 载荷即撞上 BrokenPipe（证明 httpx 读被 task-cancel 掐断，而非线程跑完自然返回），服务端日志出现 `transcribe cancelled: client disconnected`。计时用例走长连接以排除 WSL2 localhost 偶发 connect stall（观测 ~1.3s）。
+
+---
+
+## 五、上游生态对超长音频的支持能力调查——"10 小时视频怎么转写"的完整答案
+
+本节记录一次针对官方仓库、模型快照、部署适配器和第三方实现的全面调查。动机：本地语料中最长的 `vrchat_live` 为 1746 秒（约 29 分钟），已超出本服务的单次上限（调查时 `MAX_SEQ=8192`；现契约已定为 **10 分钟硬上限**，见 §四）；更进一步的问题是——**10 小时级别的视频，上游（OpenMOSS 官方及其生态）究竟怎么处理？** 以下所有结论均附可核查出处（代码文件、issue 编号、提交哈希），"实测"与"推断"分开标注。
+
+### 5.1 先区分三种"切分"，避免概念混淆
+
+| 名称 | 发生位置 | 是否破坏说话人一致性 |
+|---|---|---|
+| 编码器内部 30 秒分块 | `Processor` 内部：音频按 `n_samples=480000`（30 秒）切块，各块独立过 Whisper 编码器，按真实长度截断后**拼回成一条特征序列** | 不破坏——拼回后进入同一个大上下文 |
+| 单次推理的上下文窗口 | 全部音频特征 + 文本提示 + 生成内容共享一个注意力上下文（官方 `max_length=131072`） | 不破坏——说话人一致性正是靠"所有内容在同一个上下文里"成立的 |
+| **请求级切分**（本节主题） | 把长音频切成多段，每段独立调用一次模型，再把各段结果拼起来 | **破坏**——各段是独立推理，`S01` 只在自己那段里有意义，跨段同号未必同人 |
+
+上游"音频切分"机制解决的是第 1 种；官方明确反对的是第 3 种；而"10 小时怎么转写"问的恰恰是第 3 种在生态里有没有人做、怎么做。
+
+### 5.2 调查范围（实际查阅过的来源）
+
+- **官方 GitHub 仓库** `OpenMOSS/MOSS-Transcribe-Diarize`：main 分支全部提交历史（最新 Oct 10 为文档提交，最后一次代码改动 Aug 26）、**全部 21 个 open issue 正文**、全部 24 个 PR（11 open + 13 closed）标题与摘要；
+- **Hugging Face 模型页修订历史**：确认权重更新时间线；
+- **部署适配器**：vLLM 集成（含 PR #49403 对编码器缓存按 90 分钟预分配的实现）、SGLang Omni 的 chunked-prefill 语义、FunASR adapter 源码（`modelscope/FunASR` 仓库 `funasr/models/moss_transcribe_diarize/` 目录与文档）、`transformers 5.x` 原生集成（`transformers.MossTranscribeDiarizeFeatureExtractor` 已进官方文档，第三方镜像 `itazap/MOSS-Transcribe-Diarize-HF`）；
+- **第三方实现 CrispASR**（`CrispStrobe/CrispASR`，C++/ggml 多后端语音识别工具，已收录 `moss-diarize` 后端并发布 `MOSS-Transcribe-Diarize-GGUF` 转换版）：**整仓浅克隆后阅读源码**——后端实现 `src/moss_transcribe_diarize.cpp`、命令行分片 `examples/cli/crispasr_vad_cli.cpp` / `crispasr_run.cpp`、长音频回退门 `crispasr_long_audio_fallback.h`、接缝合并与说话人全局重打标逻辑，以及其 issue 区与文档。
+
+### 5.3 官方层面的结论：没有任何超长音频方案，且修复未发布
+
+- **权重冻结**：HF 修订历史显示最后一次权重上传是 Jul 8 的 "iter 399" 检查点，我们本地快照 `704aa4a`（Sep 2）就是 main 最新版。维护者在 issue #26/#57 中答复"下一版解决"的早停问题至今**没有落地**。
+- **官方路线图是换代而非缝合**：维护者 Petriorlz 在 issue #60（Oct 8）明确回复：「依靠外部说话人嵌入模型不是最终答案，我们将发布新的流式识别模型」。
+- **硬上限实测**：10 小时 = 36,000 秒 × 约 12.5 音频 token/秒 ≈ **45 万音频 token**，是 131,072 上下文上限的约 3.4 倍；`processor` 内 `_expand_audio_token` 直接抛 `ValueError("Prompt/audio sequence exceeds max_length=131072")`——**拒绝服务，无任何降级**。
+
+### 5.4 模型的真实能力边界（issue 区多方实测，与文档宣称存在差距）
+
+官方文档宣称"128K 上下文支持最长 90 分钟"，但 issue 区的实测数据表明**真实可靠上限显著更低**，且失败模式大多是静默的：
+
+| 失效模式 | 出处与实测数据 | 对本服务的影响 |
+|---|---|---|
+| **约 16,384 个输出 token 的习得性早停** | issue #26：30/45/60/82 分钟四档输入全部停在生成第 16,336~16,339 个 token（彼此相差 3 个以内），上下文只用 49.8%，句子截断但输出"看起来正常"；探针测得第 16,383 步时 `<|im_end|>` 结束符概率 0.59 且为 argmax——**是权重自己决定停止**，HF/vLLM/SGLang 三条路径都复现。禁用结束符能继续输出到约 90% 覆盖，但在真实静音尾部会编造内容 | 单次推理可靠上限约 **40 分钟**而非 90 分钟；**静默失败，HTTP 200 正常返回**——必须靠"输出时间戳是否覆盖到音频结尾"主动检测 |
+| 静默截断实例 | issue #34：1748 秒音频在 vLLM 上只产出约 493 秒内容（28% 覆盖）并伴随重复退化 | 与本地 `vrchat_live`（1746s）同量级，别人已踩过 |
+| 显存随音频长度增长 | issue #55 维护者实测：30 分钟约 5GB；issue #53：60 分钟约 12GB | 16GB 卡上单次约 60~75 分钟即临界，双服务共存下余量更小 |
+| **尾部静音使整篇坍缩** | issue #61：确定性复现——语音文件尾部追加 ≥0.25 秒数字静音或低电平噪声，整篇输出坍缩成 1 个无标记段（正文完整但 `[start][Sxx]` 标记全部消失）；中部插入 4.3 秒静音也会坍缩 | **切分策略的反向约束**：若做请求级切分，每个片段不能以静音收尾；直接送"尾部带静音的原片"同样中招 |
+| 前置非语音导致时间戳偏移 | issue #51：开头约 5 分半音乐无人声，其后段落的起始时间戳整体偏早约 10 秒，约 7 分半后恢复准确 | 输出时间戳存在约 ±10 秒量级的已知失效场景，下游按时间戳对齐画面时不可当作绝对真值 |
+| 句末标点受前置上下文扰动 | issue #30：同一 24 分钟音频，前置 3 秒静音时几乎无句号；前置 5 秒/10 秒静音时句号增至 141/111 个 | 分片窗口的前缀内容会改变输出风格，跨片结果不均匀 |
+| 说话人标签整体缺失 | issue #40：连续单人语音上 `[Sxx]` 标签完全不出现，解析后等价于整段坍缩 | 解析器必须容忍无 `spk` 的段（我们的 `parse_transcript` 对缺标签段的行为需单测覆盖） |
+| 热词诱发幻觉 | issue #32：非语音音频 + 热词提示 → 模型输出包含热词的编造文本 | 热词特性本身可制造幻觉，低语音置信度时应降权或禁用 |
+| 默认提示词对英文音频幻觉中文 | issue #17：官方默认提示词下 5.3 秒英文音频输出无关中文且丢全部时间戳/说话人标记；追加"格式严格限制为 `[起始秒数][Sxx]文本[结束秒数]`"约束后恢复 | 我们实证选定的中文提示词带格式约束，方向正确；英文为主的语料应回归验证 |
+| 亚秒级语音的声纹是噪声 | issue #60：CAM++ 类说话人嵌入在 <1 秒片段上余弦相似度仅 0.18~0.48（≥4 秒为 0.88+），且错误会复利 | 跨窗说话人对齐必须用 ≥1 秒的片段，且要拒绝为噪声片段建立新身份 |
+
+### 5.5 部署栈层：全部只是"单次调用 + 施加限制"，无一做拼接
+
+- **vLLM**：按 90 分钟≈67,500 音频 token 预分配编码器缓存（PR #49403 修的正是这个尺寸估算），超出即请求时拒绝；
+- **SGLang Omni**：上下文上限相同；"chunked prefill"（分块预填充）只是把长提示词分成多批喂给 GPU 的显存调度技巧，**不改变上下文总长，不产生独立转写段**；
+- **FunASR adapter**（`modelscope/FunASR` 仓库，含 CI 测试 `test-moss-adapter.yml`）：是部署契约封装——把三种后端的响应统一为 `sentence_info` 字段、固定模型与服务端版本号。其文档明确写：「不要传 `vad_model` 或 `spk_model`，外部 VAD 切分会破坏跨片段的匿名说话人一致性」——即官方生态对请求级切分的正式立场就是**禁止**；
+- **transformers 5.x 原生集成**（新发现）：模型已进入 transformers 官方文档（`MossTranscribeDiarizeFeatureExtractor`），仍是单次调用语义。
+
+### 5.6 唯一被验证跑通 10 小时的实现：CrispASR（源码级记录）
+
+**存在性证据**：issue #55 中用户 Manamama 报告——「一段 **10 小时以上**的音频在免费版 Google Colab 上完整处理完成，输出 `wc` 计数 162,748 行 / 约 45,708 词 / 1,024,524 字节，耗时约 90 分钟，无显存溢出（CrispASR manages chunks）」。
+
+**机制全部经源码核实**（本地克隆 `CrispStrobe/CrispASR`）：
+
+1. **分片策略**（`crispasr_compute_audio_slices`）：两条路径——开启 `--vad` 时用 Silero/FireRed/WebRTC 等 VAD 模型切出静音边界的语音片，片长由 `--chunk-seconds` 封顶；未开 VAD 时走能量回退 `crispasr_energy_chunk_slices`——**在每个分片窗口末尾 5 秒内选 RMS 能量最低的 100 毫秒处下刀**（注释注明为避免切在词语中间）。结合 §5.4 中 issue #61 的教训，下刀在静音处是对的，但每片的收尾必须贴着语音而非带着静音尾巴。
+2. **逐片推理与时间戳平移**（`crispasr_backend_moss_transcribe_diarize.cpp`）：每片独立调 `moss_diarize_impl` 做单次完整推理（内部仍是 30 秒编码块→拼接→单个动态增长的 KV 缓存→自回归解码）；返回的每段 `t0/t1` 加上该片的时间偏移 `t_offset_cs`。
+3. **接缝合并**（`merge_segments` + `apply_lcs_chunk_dedup`）：用最长公共子串匹配做跨片去重、检测时间戳回跳并告警、相邻同属性段做卫生合并；审计轨迹写入 `seam_log.csv`。**关键反例**：`overlap-save`（重叠窗口保存）机制对 moss 后端被专门禁用（issue #218，commit `21777f4`）——重叠部分在这模型上不但不能平滑接缝，反而放大重复短语。
+4. **退化生成护栏**（issue #218 修复链）：`fix_loops` 检测并坍缩 n-gram 复读环（如连续 "hey hey hey"），且对文本与逐 token 数组同步修剪（`fix_loops_keep_indices`）；time-marker 提示词改造实验被标记为否决；窗式注意力开关实验被否决。
+5. **跨窗说话人——不信任模型标签，靠外挂聚类重打标**：moss 原生的 `(Speaker N)` 标签被明确标注为**窗口局部序数**（源码注释原文："speaker ordinals are window/utterance-local — 'Speaker 1' in one step is not guaranteed to be the same physical voice as 'Speaker 1' in a later step"）。全局一致性是**默认关闭的可选功能**：`--diarize`/`--diarize-embedder` 开启后，`crispasr_apply_global_speaker_stages`（issue #266 引入）在**全片合并后的段列表**上调用可插拔声纹嵌入器（TitaNet 192 维 / ECAPA-TDNN 512 维 / IndexTTS / foxnose）做聚类，把局部序数重映射为全片稳定编号；再上层还有可选的说话人声纹库（`--speaker-db`，需用户确认同意）做闭集实名匹配。流式模式下**明确不做**跨窗聚类（docs/streaming.md）。
+6. **残余伪影诚实披露**：同一 issue 报告的 10 小时输出经 Gemini 代码审查，修复阶段检测到 43 处时间戳回跳、丢弃 18 条重叠 cue——**缝合不是无损的**。
+
+### 5.7 对本项目的结论
+
+1. **单次推理可靠上限**：`min(本服务 MAX_SEQ 预算, 模型 ~16,384 输出 token 习得性早停 ≈40 分钟, 显存曲线)`。`MAX_SEQ` 窗口同时容纳提示词（约 13.5 token/秒音频）与生成内容（高密度口播约 14.4 token/秒音频，见 §2.2），合计约 28 token/秒音频。
+   - **契约已定为 10 分钟**（`MAX_AUDIO_S=600` → `MAX_SEQ=32768`，KV `3,584 MiB`）：600 秒 × 28 ≈ `16,800` token 最坏情况，余量近一倍；档位被 `NUM_SPLITS` 须为 2 的幂的内核约束钉在 2 的幂阶梯上。**`MAX_SEQ` 的取值依据是产品时长契约 × 密度上限，不是现有语料的最长文件**——`vrchat_live`（29 分钟）现在走的是 Go 侧分段合并路径（TBD-10），而不是扩容服务单次窗口去迁就它。
+   - 契约之外的上游理论墙：显存口径 30 分钟≈5GB（#55），60 分钟≈12GB（#53）；即使放开时长限制，~40 分钟处还有模型权重的早停墙——扩容窗口救不了写不完的问题。
+2. **超过单次上限（含 10 小时）的唯一已验证路径 = 自建 CrispASR 式管线**：静音边界切分（片尾贴语音、不留静音尾）→ 逐片推理 + 时间戳平移 → LCS/模糊去重与回跳检测的接缝修复 → n-gram 复读环护栏 → 外挂声纹嵌入聚类对说话人编号做全片重打标（<1 秒片段按噪声处理）。这是一条完整子系统，不是小改动；且存在残余伪影。
+3. **无论走哪条路都必须加覆盖率断言**：对比响应最后一段的 `end_ms` 与音频实际时长，差距过大即标记不完整——静默截断（返回 200 但只覆盖 28%）是该模型被多方实测确认的故障模式。
+4. **对本服务 API 契约的直接加固项**：解析器容忍无 `spk` 标签的段（#40）；热词在低语音置信度场景降权（#32）；提示词保持显式格式约束（#17 已证必要性，我们现有提示词符合）；时间戳存在 ±10 秒级已知偏差场景（#51），下游对齐需知悉。
+5. **官方变量**：维护者已预告"新的流式识别模型"（#60），若发布且解决早停问题，长音频策略应重新评估；当前权重自 Jul 8 起未更新。

@@ -1,6 +1,6 @@
 # UpSeek 系统设计与技术深度调研文档
 
-> **文档状态**：Draft v0.7（v0.2：MMEB-V2/V3 榜单与接口验证；v0.3：字幕检索方案定案；v0.4：Go 技术栈与分片上传；v0.5：归档优先 UX、单索引双轨文档与职责边界；v0.6：统一媒体传输与断点续传、空字幕语义与重跑失效规则；v0.7：限流与并发互斥分层、UPLOADING 停滞出口、TTL 兜底语义与 `expire_at` 定义、DLQ 接管与队列语义约定）
+> **文档状态**：Draft v0.8（v0.2：MMEB-V2/V3 榜单与接口验证；v0.3：字幕检索方案定案；v0.4：Go 技术栈与分片上传；v0.5：归档优先 UX、单索引双轨文档与职责边界；v0.6：统一媒体传输与断点续传、空字幕语义与重跑失效规则；v0.7：限流与并发互斥分层、UPLOADING 停滞出口、TTL 兜底语义与 `expire_at` 定义、DLQ 接管与队列语义约定；v0.8：新增 TBD-09 双推理服务同卡 GPU 争用治理、TBD-10 长音频分段合并待办；ASR 服务契约定档 10 分钟硬上限）
 > **项目定位**：视频内容结构化归档、多模态检索与按需 AI 导读系统（核心业务与编排后端采用 **Golang** 实现，位于 `golang/`；无状态模型推理服务采用 **Python** 实现，位于 `python/`；归档工作台前端采用 **Vue 3** 实现，位于 `frontend/`）  
 > **信息可信度标记说明**：`[官方文档]` 源自官方模型卡/API/库文档；`[源码核实]` 源自第三方库源码直接查证；`[榜单实测]` 源自公开评测集原始分数；`[社区资料]` 源自社区维护的接口文档（如 `bilibili-API-collect` / `yt-dlp`）；`[待本机验证]` 需在目标机器跑 Benchmark 最终确认。
 
@@ -234,7 +234,7 @@
 | :--- | :--- | :--- |
 | **开发团队** | 复旦大学 OpenMOSS 实验室 & 模思智能（Apache-2.0） | 阿里巴巴通义实验室语音团队（Apache-2.0） |
 | **架构范式** | **端到端单次生成**（`Whisper-Medium` 编码器 + `4x Merge` + `Qwen3-0.6B` 自回归解码，128K 上下文）`[官方文档]` | **非自回归级联管线**（`FSMN-VAD` 语音端点检测 + `Paraformer/SenseVoice` 非自回归识别 + `CAM++` 声纹聚类）`[官方文档]` |
-| **输出格式** | 原生生成 `[start][S01]文本[end]`，官方报告支持最长 90 分钟音频 | 直接返回结构化 `sentence_info: [{start, end, spk, text}]`（毫秒级时间戳） |
+| **输出格式** | 原生生成 `[start][S01]文本[end]`，官方报告支持最长 90 分钟音频 ⚠️*（issue 区多方实测存在约 16,384 输出 token 的静默早停，可靠上限约 40 分钟且返回 200 无报错——需输出时间戳覆盖率断言，详见 `EXPERIMENTS_ASR.md` §五）* | 直接返回结构化 `sentence_info: [{start, end, spk, text}]`（毫秒级时间戳） |
 | **多说话人准确率** | 报告评测 AISHELL-4 `cpCER` `15.83%`、播客 `cpCER` `7.37%`，结合语义上下文与音色，跨长时段说话人一致性极强 `[官方文档]` | 中文单人 CER `7.81%~9.89%` `[官方文档]`，声纹聚类在常规访谈中稳定，但对 `<1s` 极短插话偶有归属漂移 |
 | **热词支持（Hotwords）** | **原生支持**：在 Prompt 末尾追加 `热词提示：热词1, 热词2` | **原生支持**：`Paraformer-zh` 支持传入 `hotword='热词1 热词2'` |
 | **GPU 推理速度（参考值）** | H100 + SGLang/vLLM 报告 RTF 约 `0.02 ~ 0.06`（约 16x~50x 实时速度）`[官方文档]` `[待本机验证]` | GPU（A100）上 `SenseVoice-Small` 报告 RTF `0.0059`（约 169x 实时速度）`[官方文档]` |
@@ -488,6 +488,8 @@
 | **TBD-06** | **关键帧抽样与聚类超参数** | 1. Cgo `libavcodec` $Y$ 平面 `dHash` 汉明距离与 `SSIM` 静帧折叠阈值；<br>2. Medoid 代表帧聚簇的余弦相似度合并阈值 $\tau$（初步拟定 `0.90 ~ 0.94`）。 | 属于经验参数，`[待本机验证]`，需拿 3~5 个典型视频实测调优。 |
 | **TBD-07** | **前端技术栈与核心交互实现** | **`Vue 3 + TypeScript + Vite + Tailwind CSS`**，以“创作者与视频归档库”为主体视图，手写原生 `<canvas>` 鼠标矩形框选裁剪、`File.slice()` `4MB` 分片断点续传及原生 `EventSource` SSE 进度监听（砍掉鸡肋的 `videoshot` 雪碧图预览）。 | **✅ 已拍板（Decided）** |
 | **TBD-08** | **是否支持纯音频（无视频流）文件上传** | 若开放：`EXTRACT_FRAMES` 产出 0 帧，`visual_status` 按空结果完成；无帧可取封面，`cover_fid` 留空由前端占位图兜底；仅字幕轨参与索引与检索。 | **⏳ 待讨论**：当前需求仅承诺视频上传；若开放需同步定义空视觉轨语义与封面兜底 |
+| **TBD-09** | **双推理服务同卡 GPU 资源争用治理** | ASR 与 Visual 为两个独立进程（设计允许 `TRANSCRIBE_AUDIO` 与 `EMBED_VISUAL` 双分支并行，各服务内部 `Lock` 串行化），当前实测双峰叠加约 `10 GiB / 15.9 GiB`（~63%）。待治理项：① per-process `set_per_process_memory_fraction` 显存硬顶 + `expandable_segments`，把跨进程挤占 OOM 变成本进程明确报错；② ASR `MAX_SEQ` 扩容已随 10 分钟时长契约落地（8192→32768，KV 由 `896 MiB` 增至 `3,584 MiB`，ASR 常驻约 `5.3 GiB`；档位被 flash-decode kernel 的 `NUM_SPLITS` 2 的幂约束钉在 2 的幂阶梯）——双峰包络需在下次双服务压测时对账；③ API 层忙时准入语义（semaphore 排队上限或显式 `503 busy`；**已实装**：客户端断连协作式取消——等锁/解码中检查点放弃并释放锁，http(s) 媒体拉取经共享 `httpx.AsyncClient` + `task.cancel()` 真中断在飞 socket 读；缺口是存活请求的排队深度仍无上限，且 `to_thread` 中的 CPU/GPU 工作只能协作式早退、不能强杀）；④ 若用户查询路径尾延迟被索引批处理拖长，再考虑 MPS / CUDA green context SM 隔离。 | **⏳ 暂缓**：当前有界并行（Go 各消费者 `prefetch=1`）下安全，触发条件为消费者并发放开、`MAX_SEQ` 扩容或第三模型上卡 |
+| **TBD-10** | **长音频分段合并（Go 编排侧）** | ASR 服务契约硬上限 **600 秒**（引擎层 `MAX_AUDIO_S` 强制，超出返回 413）。>10 分钟的音视频由 Go 侧分段多次调用并合并，照搬 CrispASR 已验证形态（完整证据见 `EXPERIMENTS_ASR.md` §5.6-5.7）：<br>① **切分**：按静音边界下刀（窗口末尾数秒内取 RMS 最低的 ~100ms 处），片长 ≤600s；**注意片尾不得留 ≥0.25s 静音尾**——issue #61 实测会触发整段坍缩成单段无标记；<br>② **调用**：逐段 `/v1/asr/transcriptions`（串行，`prefetch=1`），各段 `start_ms/end_ms += 段偏移`；<br>③ **接缝**：时间戳回跳检测 + LCS/模糊近重去重 + 审计日志；**禁用 overlap-save 式重叠保留**（CrispASR commit `21777f4` 已证伪——重叠放大复读）；<br>④ **说话人**：`[Sxx]` 编号仅段内有效，需外挂声纹嵌入聚类（仅 ≥1s 片段，<1s 声纹为噪声——issue #60）在全片合并段上重打标；<br>⑤ **护栏**：n-gram 复读环检测（文本与 token 同步剪）；<br>⑥ **覆盖率断言**：合并后最后一段 `end_ms` 必须覆盖到音频尾部，否则显式标记"部分转写"——静默截断（200 但只覆盖 28%）是该模型确认故障模式（issue #34）；<br>⑦ 预期残余伪影（10h 实测：43 处回跳、18 条重叠 cue 被弃）；<br>⑧ **断点存储**：分段中间结果走既有 `checkpoint_json` 字段、新增 `checkpoint_json.asr` 命名空间（与 `.media` 分片续传、`.errors.{stage}` 同级的第三阶段检查点，见 §3）——每段转写完 `UPDATE` 该字段，单行事务天然原子，崩溃后读行续跑；硬前提：**同一 `video_item` 的 ASR 阶段只能被一个消费者串行跑完**（与 `.media` 续传规则一致：并行只发生在条目之间）。
 
 ---
 
@@ -526,7 +528,7 @@
 | :--- | :--- | :--- |
 | 直接对音频流计算 Audio Embedding 向量（如 `CLAP`、`LCO-Embedding-Omni`、`Ovis-Omni` 音频塔）来检索台词 | 1. MAEB / MMEB-Audio 榜首模型在跨模态音频检索上准确率仅 `30% ~ 50%`，且单次音频上限仅 30 秒 `[榜单实测]`；<br>2. 音频向量无监督聚类几乎失效（MAEB `Clust` 榜首仅 `1.7%`，最高 `CLAP` 仅 `22.7%`），无法做质心压缩；<br>3. 声学特征（BGM、环境音、音色）与精确词汇语义冲突，无法精确定位专有名词与报错码 | 听觉流一律走“平台字幕 / ASR 转写为精确文字 $\rightarrow$ 字符位置倒排索引”，不建音频向量 |
 | 传统 `Whisper-Large-v3 + pyannote.audio` 级联方案 | 中文测试集字错率（`CER` `12.15%`）劣于 `SenseVoice-Small`（`7.81%`）与 `Paraformer-zh`（`9.89%`）`[官方文档]`；纯 CPU 推理极慢（RTF `> 1.50`）；且无原生说话人分离，外挂 `pyannote` 在长播客中易发生跨窗口说话人漂移 | 统一通过 `FunASR` 封装双引擎：`SenseVoice/Paraformer + CAM++` 与 `MOSS-Transcribe-Diarize 0.9B` |
-| 在 `MOSS-Transcribe-Diarize` 前外挂外部 VAD 将长音频预先切碎 | `MOSS-Transcribe-Diarize` 依赖 128K 上下文结合语义与音色维持全局说话人标签（`[S01]/[S02]`）一致；外部 VAD 切碎音频会破坏跨片段的说话人身份连续性 `[官方文档]` | 调用 `MOSS` 时整段喂入（支持最长 90 分钟音频），仅在非自回归 `SenseVoice/Paraformer` 管线中使用 `FSMN-VAD` |
+| 在 `MOSS-Transcribe-Diarize` 前外挂外部 VAD 将长音频预先切碎 | `MOSS-Transcribe-Diarize` 依赖 128K 上下文结合语义与音色维持全局说话人标签（`[S01]/[S02]`）一致；外部 VAD 切碎音频会破坏跨片段的说话人身份连续性 `[官方文档]` | 调用 `MOSS` 时整段喂入（官方宣称最长 90 分钟，issue 实测可靠上限约 40 分钟且有静默早停——见 `EXPERIMENTS_ASR.md` §五），仅在非自回归 `SenseVoice/Paraformer` 管线中使用 `FSMN-VAD` |
 | 在纯 CPU 环境下强跑自回归 `MOSS-Transcribe-Diarize` | 受限于自回归逐 Token 解码，8 线程 CPU 上 PyTorch RTF 为 `1.23`、`ggml` 移植版 RTF 为 `0.55 ~ 0.78`，且耗时随音频长度非线性增长 `[社区资料]` | 纯 CPU 环境部署时直接配置非自回归 `SenseVoice-Small / Paraformer + CAM++`（CPU 10x~21x 实时速度） |
 
 ### 6.4 视觉抽帧与向量空间压缩层
@@ -783,7 +785,7 @@ CREATE TABLE video_content (
 
 #### 2. RocketMQ 5.x Topic 与消息体契约（Go 端独占生产与消费）
 * **Topic 1：`UPSEEK_INGEST_TASK`（解析与总结任务队列，全部由 Go 进程消费编排）**
-  * **队列数与顺序语义**：Topic 队列数取 Broker 默认（单 Broker 部署下约 4 个）；**不依赖队列顺序与 FIFO**——阶段先后由状态机与 `checkpoint_json` 产物依赖保证；`SimpleConsumer`（POP 模型）无队列绑定，消费者实例数与队列数解耦。
+  * **队列数与顺序语义**：Topic 队列数为 Broker 部署参数 `defaultTopicQueueNums`（发行版默认 8，可按需显式配置；**队列属于 Topic 存储分片，与消费组数量无关**——全部消费组共享同一组队列）；**不依赖队列顺序与 FIFO**——阶段先后由状态机与 `checkpoint_json` 产物依赖保证；`SimpleConsumer`（POP 模型）无队列绑定，消费者实例数与队列数解耦。
   * **Tag 与消费组划分**：
     * `FETCH_MEDIA`（`CG_GO_MEDIA`）：调 `Extractor` 拉取封面、CC 字幕及 `4MB Range` 音视频流；
     * `EXTRACT_FRAMES`（`CG_GO_MEDIA`）：Cgo `libavcodec` 零拷贝抽帧与 $Y$ 平面预筛；
@@ -822,7 +824,7 @@ CREATE TABLE video_content (
    * `GET /api/v1/videos/{id}/events`：先订阅 Go 进程内 `ProgressHub` 的 Channel，再读取 MySQL `video_item` 发送当前状态；后续通知到来时读取最新状态发送，断线重连重新发送快照。不引入持久事件日志，不双写 Redis 状态。
 3. **Go $\leftrightarrow$ Python 无状态推理服务 HTTP 契约**：
    * **视觉 Embedding**：遵循标准 `POST /v1/embeddings`（见 3.1.3 节）；
-   * **语音转写与分离（ASR）**：`POST /v1/audio/transcriptions`，请求体为 `{"audio_url": "http://seaweedfs:8080/{audio_fid}", "hotwords": ["..."]}`，返回结构化分句 `{"segments": [{"start_ms": 1240, "end_ms": 3560, "spk": "S01", "text": "..."}]}`；无语音返回 `{"segments":[]}`。无音轨由 Go 直接使用空结果，不向 Python 发送无效 URL。
+   * **语音转写与分离（ASR）**：`POST /v1/asr/transcriptions`，请求体为 `{"audio_url": "http://seaweedfs:8080/{audio_fid}", "hotwords": ["..."]}`，返回结构化分句 `{"segments": [{"start_ms": 1240, "end_ms": 3560, "spk": "S01", "text": "..."}]}`；无语音返回 `{"segments":[]}`。无音轨由 Go 直接使用空结果，不向 Python 发送无效 URL。
 
 ---
 

@@ -1806,11 +1806,13 @@ wheels = [
 [[package]]
 name = "upseek-inference"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "accelerate" },
+    { name = "av" },
     { name = "fastapi" },
     { name = "flash-linear-attention" },
+    { name = "httpx" },
     { name = "nvidia-ml-py" },
     { name = "pillow" },
     { name = "qwen-vl-utils", extra = ["decord"] },
@@ -1826,8 +1828,10 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "accelerate", specifier = ">=1.1.0" },
+    { name = "av", specifier = ">=14.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "flash-linear-attention", specifier = "==0.5.2" },
+    { name = "httpx", specifier = ">=0.28.0" },
     { name = "nvidia-ml-py", specifier = "==13.615.71" },
     { name = "pillow", specifier = ">=10.0.0" },
     { name = "qwen-vl-utils", extras = ["decord"], specifier = "==0.0.14" },

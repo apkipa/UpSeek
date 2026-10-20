@@ -302,3 +302,23 @@ JPEG 按 `quality=80` 实测编码字节数统计；向量按 `256 × float32 = 
 - [ ] **7 视频语料跨视频检索压测**（对 >5min 视频截取子片段，测跨视频误命中率与同 UI 域干扰）
 - [ ] **整帧图搜图 / 外部截图搜帧测试**（目前仅测了内部帧裁剪查询与文本查询）
 - [ ] **ASR / LLM 文本侧实验（B2 / A6 组）**
+
+---
+
+## 七、REST API 无状态服务封装与实测（`upseek_inference.api_visual`）
+
+按架构文档 §3.1.3 / §7.6.3 契约将上述加速编码路径封装为独立 FastAPI 服务（代码：`python/upseek_inference/`），引擎同源移植为 `VisualEngine` 类（GPU patchify、融合视觉塔 / GatedDeltaNet / MLP / RMSNorm、模板与网格缓存逻辑不变，`threading.Lock` 串行化）。**抽帧、像素折叠与 Medoid 聚簇按架构划分归 Go 侧，不在本服务内**。
+
+- **启动**：`uv run python -m upseek_inference.serve visual --port 8102`；lifespan 加载实测 `8.6s`（去 `lm_head` 后 `alloc=4,221 MiB`），`GET /readyz` 未就绪返回 `503`，就绪后暴露 `mrl_dims` 与 `max_batch_size=32`（与 Go `EmbeddingProvider` 契约对齐）。
+- **契约接口**：`POST /v1/embeddings`（与云端 SiliconFlow `Qwen/Qwen3-VL-Embedding` 多模态接口**严格超集**对齐——已逐字段核对官方 OpenAPI）：
+  - 请求：`input` 接受官方三种形态——裸字符串、单对象、混合数组（数组内裸字符串自动按 `{"text"}` 处理）；对象项支持 `{"text"}`、`{"image"}` 及**扩展的图文融合项 `{"image","text"}`**（指令+裁剪图融成 1 个查询向量，对齐 WeMM SentenceTransformer 原生 item 契约与百炼 `contents` 语义）；`image` 字段兼容 data-URI base64、裸 base64、`file://` 与 `http(s)://`；`dimensions ∈ {64,128,256,512,1024,2048}`；`encoding_format ∈ {"float","base64"}`；`model` 字段按末段名匹配（如 `WeMM-Embedding-2B` 亦可），不匹配返回 `400`；单请求上限 `64` 项。
+  - 响应：`{"object":"list","data":[{"object":"embedding","index":i,"embedding":[..]|"<base64-fp32>"}],"model":"tencent/WeMM-Embedding-2B","usage":{"prompt_tokens","completion_tokens":0,"total_tokens"},"stats":{...}}`（`usage` 按官方规范补齐：图像项计模板 `input_ids` 长度、文本项计 `attention_mask` 和）。
+  - 图文项走实测融合编码路径（`batch=16` 内部分批），纯文本项走 `model.encode` + MRL 截断归一化。
+- **实测**（`python/testdata/test_api_smoke.py`）：
+  - 混合语料 5 帧批编码（`852×480` / `910×512` / `288×512` 混尺寸同批，按 `(size,text)` 连续段自动分组）：返回 `256` 维向量范数 `0.9987~1.0023`（bf16 归一化固有 ±0.3%，与脚本实验同源）；
+  - **逐位确定性**：同一输入重复请求 `max|Δvec| = 0.0`，同批重复项亦 `0.0`；
+  - 裁剪图检索自查：对 `anime@50s` / `terminal@10s` 帧裁 `(5%~55%)` 子图带 `CROP_Q` 查询，5 帧中均 **top-1 命中自身**（`0.633` / `0.774`，次高 `0.39` / `0.72`）——注：同场景连续帧（如诊室近景互裁）属实验已记录的模型固有 rank 歧义，非 API 引入；
+  - 纯文本项 + `dimensions=512` + `encoding_format=base64`：返回 `512` 维 fp32 base64，范数 `1.0000`；
+  - 规范对齐回归（对照 SiliconFlow OpenAPI）：裸字符串 input → 256 维单位向量、`usage.prompt_tokens=10`；单对象（非数组）→ `159 tok`；混合数组 `[裸文本, {image}, {image,text}]` → 3 向量、images/texts 正确分流；裸 base64 图片（无 data-URI 前缀）→ 正常；`model` 末段匹配 `200`、错模型 `400`；空 input `422`；
+  - 预热后单帧项 `wall≈51ms`（含 HTTP + JPEG 解码 + 单件批固定开销），批编码与实验一致 `~18-20ms/帧`；
+  - 取消回归（`testdata/test_api_cancel.py`）：64 项请求占锁时，另一 64 项请求等锁中被断连即放弃（后续 1 项请求 `wall=0.38s` 未等幽灵批），解码中取消在每 16 项子批边界生效，服务端日志出现 `embeddings cancelled: client disconnected`。并发语义与 ASR 服务一致：HTTP 层并行收请求、图像解码在锁外、GPU 编码经 `Lock` 串行（模板/网格缓存为可变状态）。http(s) 图像项经共享 `httpx.AsyncClient` **并发拉取**且 `task.cancel()` 可中断在飞读；`asyncio.gather` 首错传播时其余子任务会被显式取消+排空，不留孤儿下载。

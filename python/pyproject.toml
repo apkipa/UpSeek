@@ -5,8 +5,10 @@ description = "UpSeek stateless inference service (ASR + multimodal embedding)"
 requires-python = ">=3.12"
 dependencies = [
     "accelerate>=1.1.0",
+    "av>=14.0",
     "fastapi>=0.115.0",
     "flash-linear-attention==0.5.2",
+    "httpx>=0.28.0",
     "nvidia-ml-py==13.615.71",
     "pillow>=10.0.0",
     "qwen-vl-utils[decord]==0.0.14",
@@ -16,6 +18,13 @@ dependencies = [
     "transformers==5.9.0",
     "uvicorn>=0.30.0",
 ]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["upseek_inference"]
 
 [tool.uv.sources]
 torch = [
