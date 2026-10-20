@@ -19,6 +19,18 @@ dependencies = [
     "uvicorn>=0.30.0",
 ]
 
+[dependency-groups]
+# testdata 实验脚本依赖（非服务运行时依赖）：
+# test_speaker_remap.py 需要 funasr(AutoModel CAM++ zh-cn 声纹嵌入, 走 modelscope 下载)
+# + kaldi-native-fbank(funasr fbank 后端, 替代 torchaudio) + sklearn/scipy(谱聚类/GMM-BIC/silhouette)
+dev = [
+    "funasr>=1.4.12",
+    "modelscope",
+    "kaldi-native-fbank",
+    "scikit-learn",
+    "scipy",
+]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

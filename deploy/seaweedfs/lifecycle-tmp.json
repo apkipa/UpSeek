@@ -1,0 +1,12 @@
+{
+  "Rules": [
+    {
+      "ID": "tmp-expire-3d",
+      "Status": "Enabled",
+      "Filter": {"Prefix": ""},
+      "Expiration": {"Days": 3},
+      "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}
+    }
+  ]
+}
+

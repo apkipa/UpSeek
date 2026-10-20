@@ -1,0 +1,173 @@
+name: upseek
+
+# TODO(dev→prod 加固，上线前必办)：
+#   1) 所有 published ports 改 "127.0.0.1:port:port"——当前绑 0.0.0.0，明文 dev 凭据等于对 LAN 全开放；
+#   2) 凭据出 git：deploy/seaweedfs/s3.json、MYSQL_ROOT_PASSWORD、weed admin -adminPassword 均为入库明文，
+#      应改为模板 + .env/secrets 注入；
+#   3) s3.json 拆双身份：app 仅 Read/Write/List 给 Go，admin 仅给 s3-init；
+#   4) deploy.resources 资源上限按服务画像逐项配置；
+#   5) mysql:8.0 / redis:7-alpine 为浮动轨道 tag，是否 pin 到不可变版本待决策。
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_0900_ai_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: upseek  # TODO(2): 明文 dev 凭据，出 git
+      MYSQL_DATABASE: upseek
+    ports: ["3307:3306"]
+    volumes: [mysql_data:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-pupseek"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # 双实例分池：core 放不可淘汰的 sess/lock/ratelimit（noeviction，写满报错），
+  # cache 放纯缓存 emb 向量（allkeys-lru，随便挤）——缓存 churn 永远碰不掉会话
+  redis-core:
+    image: redis:7-alpine
+    command: redis-server --maxmemory 256mb --maxmemory-policy noeviction
+    restart: unless-stopped
+    ports: ["6380:6379"]
+    volumes: [redis_data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  redis-cache:
+    image: redis:7-alpine
+    # save "" + appendonly no：纯缓存不持久化，重启即冷缓存
+    command: redis-server --save "" --appendonly no --maxmemory 512mb --maxmemory-policy allkeys-lru
+    restart: unless-stopped
+    ports: ["6381:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  qdrant:
+    image: qdrant/qdrant:v1.19.2
+    restart: unless-stopped
+    ports: ["6333:6333", "6334:6334"]
+    volumes: [qdrant_data:/qdrant/storage]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/localhost/6333' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.48
+    command: >-
+      server -dir=/data -filer -filer.port=8888
+      -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json
+      -ip=seaweedfs -volume.max=100
+    # 卷按 (collection,ttl,replication) 严格分类，PUT/Multipart 会申请不同卷类；
+    # 默认 max=8 一次组合分裂即耗尽 → "No writable volumes"。槽位惰性分配，放宽到 100。
+    restart: unless-stopped
+    ports: ["9333:9333", "8080:8080", "8888:8888", "8333:8333"]  # TODO(1): 0.0.0.0 暴露，改 127.0.0.1 绑定
+    volumes:
+      - seaweed_data:/data
+      - ./deploy/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro  # TODO(2)(3): 明文凭据单 god 身份，拆 app/admin 并出 git
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9333/cluster/status >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # Lifecycle 规则的实际执行者：admin 调度（每日一轮）+ worker 执行
+  seaweedfs-admin:
+    image: chrislusf/seaweedfs:4.48
+    depends_on:
+      seaweedfs: {condition: service_healthy}
+    command: admin -master=seaweedfs:9333 -adminPassword=upseek -ip=0.0.0.0 -dataDir=/data
+    ports: ["23646:23646"]
+    volumes: [seaweed_admin:/data]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:23646/ >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  seaweedfs-worker:
+    image: chrislusf/seaweedfs:4.48
+    depends_on:
+      seaweedfs-admin: {condition: service_healthy}
+    command: worker -admin=seaweedfs-admin:23646 -jobType=all
+    restart: unless-stopped
+
+  # 一次性初始化：建 Bucket + 挂 Lifecycle 规则
+  s3-init:
+    image: amazon/aws-cli:2.38.2
+    depends_on:
+      seaweedfs: {condition: service_healthy}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        (aws s3api head-bucket --bucket upseek-perm --endpoint-url http://seaweedfs:8333 ||
+        aws s3 mb s3://upseek-perm --endpoint-url http://seaweedfs:8333) &&
+        (aws s3api head-bucket --bucket upseek-tmp --endpoint-url http://seaweedfs:8333 ||
+        aws s3 mb s3://upseek-tmp --endpoint-url http://seaweedfs:8333) &&
+        aws s3api put-bucket-lifecycle-configuration --bucket upseek-perm
+        --lifecycle-configuration file:///etc/seaweedfs/lifecycle-perm.json
+        --endpoint-url http://seaweedfs:8333 &&
+        aws s3api put-bucket-lifecycle-configuration --bucket upseek-tmp
+        --lifecycle-configuration file:///etc/seaweedfs/lifecycle-tmp.json
+        --endpoint-url http://seaweedfs:8333 &&
+        aws s3api get-bucket-lifecycle-configuration --bucket upseek-tmp
+        --endpoint-url http://seaweedfs:8333
+    environment:
+      AWS_ACCESS_KEY_ID: upseek
+      AWS_SECRET_ACCESS_KEY: upseeksecret
+    volumes:
+      - ./deploy/seaweedfs/lifecycle-perm.json:/etc/seaweedfs/lifecycle-perm.json:ro
+      - ./deploy/seaweedfs/lifecycle-tmp.json:/etc/seaweedfs/lifecycle-tmp.json:ro
+    restart: "no"
+
+  rmqnamesrv:
+    image: apache/rocketmq:5.5.0
+    user: root  # 同 rmqbroker：logs 卷挂载点 root:root，rocketmq 用户写不进日志
+    command: sh mqnamesrv
+    restart: unless-stopped
+    ports: ["9876:9876"]
+    volumes: [rmq_namesrv_logs:/home/rocketmq/logs]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/localhost/9876' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  rmqbroker:
+    image: apache/rocketmq:5.5.0
+    user: root  # 镜像内无 /home/rocketmq/{store,logs}，named volume 挂载点落成 root:root，
+                # 镜像默认用户 rocketmq(uid=3000) 写 store/lock 被拒 → 以 root 运行绕过
+    depends_on:
+      rmqnamesrv: {condition: service_healthy}
+    command: sh mqbroker -n rmqnamesrv:9876 -c /home/rocketmq/broker.conf --enable-proxy
+    restart: unless-stopped
+    ports: ["10909:10909", "10911:10911", "8081:8081"]
+    volumes:
+      - rmq_broker_logs:/home/rocketmq/logs
+      - rmq_broker_store:/home/rocketmq/store
+      - ./deploy/rocketmq/broker.conf:/home/rocketmq/broker.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "sh mqadmin clusterList -n rmqnamesrv:9876 >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+  # 5.x gRPC POP(SimpleConsumer) 入口由 broker 内嵌 proxy 提供（--enable-proxy，:8081）
+
+volumes:
+  mysql_data:
+  redis_data:
+  qdrant_data:
+  seaweed_data:
+  seaweed_admin:
+  rmq_namesrv_logs:
+  rmq_broker_logs:
+  rmq_broker_store:
