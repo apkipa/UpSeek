@@ -1,6 +1,6 @@
 # UpSeek 系统设计与技术深度调研文档
 
-> **文档状态**：Draft v0.12
+> **文档状态**：Draft v0.13
 >
 > **版本史**：
 >
@@ -13,8 +13,9 @@
 > - **v0.8**：新增 TBD-09 双推理服务同卡 GPU 争用治理、TBD-10 长音频分段合并待办；ASR 服务契约定档 10 分钟硬上限；
 > - **v0.9**：对象存储标准化为 S3——`weed server -filer -s3` 单进程暴露 S3 Gateway，业务模型 `*_fid` 全量迁移为 `*_key` 对象键，分片续传迁移为 S3 Multipart，`?ttl=3d` 迁移为 Bucket Lifecycle `Expiration=3d` + `AbortIncompleteMultipartUpload=1d`（需 SeaweedFS ≥4.x，且 Lifecycle 规则由独立的 `weed admin` 调度器 + `weed worker` 执行器落地，默认每日一轮；确定时序的清理仍由应用层 `AbortMultipartUpload` 兜底）；规则调整为**音视频流一律永久保存**（`upseek-perm` 的 `media/{id}/`，用户上传与平台拉取同等对待），`upseek-tmp` 仅剩可再生中间产物；`checkpoint_json.media` 分片簿记下收为 `upload_id` 句柄，`ListParts` 为服务端权威；
 > - **v0.10**：**说话人识别降级**——跨片全局声纹重打标从合并管线硬性环节剥离为可选 TODO，默认行为改为保留 MOSS 原生 `[Sxx]` 并按片加前缀落库（TBD-10④、§一、§六同步）；同期完成 FunASR 级联（SenseVoice/SeACo-Paraformer）三数据集实测对照，**MOSS 实测后仍拍板为主力引擎**，FunASR 存档为备选（§3.2 表末、§5.12.2）；
-> - **v0.11**：**存储模型重构**——`video_content` 表删除：字幕大 JSON 迁移 `upseek-perm` 的 `content/{id}/{cc|asr}.{task_id}.json`（按产出任务 id 命名的不可变对象，`cc_key`/`asr_key` 指针原子翻牌），`description` 与导读小字段并入 `video_item`；任务执行态从 `video_item` 剥离为 **`video_task` 工单表**（`PENDING|RUNNING|FAILED` + `payload_json` 收编原 `checkpoint_json`，成功即删行），`*_status` 收窄为 `{NONE,READY}` 资产终态——重跑不再把线上 READY 资产打回处理中（§1.5、§4.5、§6.6、§7.1 同步）；
-> - **v0.12**：**运行期配置收敛 `sys_config`**——新增第 5 张表 `sys_config(cfg_key, cfg_value JSON)` 承载运营配置：推理 provider 按 kind 分键 `ai.visual.config / ai.llm.config / ai.asr.config`（各含 `active_model` + `models` 产出方条目 map，条目内联 `driver/endpoint/credential/dim` 等参数，key 即产出方标识）、平台凭据 `extractor.{platform}`、限流旋钮 `ratelimit.{scope}`；Embedding provider 选型从 `config.yaml` 静态绑定改为**运行期热切换**（写走 `active_model`、查同空间、`visual_model ≠ active_model` 派生 OUTDATED、条目删除即空间下线），SESSDATA 等凭据从环境变量迁入可热轮换的 DB 键，且登录态弱化为可选增强——CC 轨尽力而为：未配置/疑似失效/本无 CC 均走 `NONE` 终态销单，`SESSDATA_STALE` 仅日志告警不置 `FAILED`；导读产物同步归位 S3——`overall_summary`/`chapters`/`speaker_map` 合成单一 `content/{id}/summary.{task_id}.json` 对象（§1.5、§7.4 同步）；**资产指针/状态合并为版本戳**——`cc_key`/`asr_key`/`summary_key` 与五个 `*_status` 列收敛为 `media_ver`/`cc_ver`/`asr_ver`/`visual_ver`/`summary_ver` 五列 `BIGINT`（`>0`=READY 且值即产出工单 id、对象名版本号/向量 `gen`，`0`=NONE），指针与状态同列消除"READY 但指针缺失"类不一致；`cover_key` 保留（固定路径覆盖写无版本语义），ASR/CC/视觉空轨一律不落盘以保证 `ver=0` 无歧义（§1.5、§6.2、§7.1、§7.4 同步）。
+> - **v0.11**：**存储模型重构**——`video_content` 表删除：字幕大 JSON 迁移 `upseek-perm` 的 `content/{id}/{cc|asr}.{ver}.json`（按产出任务 id 命名的不可变对象，`cc_key`/`asr_key` 指针原子翻牌），`description` 与导读小字段并入 `video_item`；任务执行态从 `video_item` 剥离为 **`video_task` 工单表**（`PENDING|RUNNING|FAILED` + `payload_json` 收编原 `checkpoint_json`，成功即删行），`*_status` 收窄为 `{NONE,READY}` 资产终态——重跑不再把线上 READY 资产打回处理中（§1.5、§4.5、§6.6、§7.1 同步）；
+> - **v0.12**：**运行期配置收敛 `sys_config`**——新增第 5 张表 `sys_config(cfg_key, cfg_value JSON)` 承载运营配置：推理 provider 按 kind 分键 `ai.visual.config / ai.llm.config / ai.asr.config`（各含 `active_model` + `models` 产出方条目 map，条目内联 `driver/endpoint/credential/dim` 等参数，key 即产出方标识）、平台凭据 `extractor.{platform}`、限流旋钮 `ratelimit.{scope}`；Embedding provider 选型从 `config.yaml` 静态绑定改为**运行期热切换**（写走 `active_model`、查同空间、`visual_model ≠ active_model` 派生 OUTDATED、条目删除即空间下线），SESSDATA 等凭据从环境变量迁入可热轮换的 DB 键，且登录态弱化为可选增强——CC 轨尽力而为：未配置/疑似失效/本无 CC 均走 `NONE` 终态销单，`SESSDATA_STALE` 仅日志告警不置 `FAILED`；导读产物同步归位 S3——`overall_summary`/`chapters`/`speaker_map` 合成单一 `content/{id}/summary.{ver}.json` 对象（§1.5、§7.4 同步）；**资产指针/状态合并为版本戳**——`cc_key`/`asr_key`/`summary_key` 与五个 `*_status` 列收敛为 `media_ver`/`cc_ver`/`asr_ver`/`visual_ver`/`summary_ver` 五列 `BIGINT`（`>0`=READY 且值即产出工单 id、对象名版本号/向量版本戳，`0`=NONE），指针与状态同列消除"READY 但指针缺失"类不一致；`cover_key` 保留（固定路径覆盖写无版本语义），ASR/CC/视觉空轨一律不落盘以保证 `ver=0` 无歧义（§1.5、§6.2、§7.1、§7.4 同步）。
+> - **v0.13**：**工单表升级为派发履历 + 资产表升级为纯事实表**——`video_item.*_ver` 改三值事实语义（`NULL`=未判定/`0`=终态NONE/`>0`=存在且值=产出任务行 `id`，`video_item` 对 `video_task` 零依赖）；`video_task` 行语义改为**一次派发记录**（`status` 扩为 `WAITING|PENDING|RUNNING|FAILED|DONE|CANCELLED` 六态（回退两条：记录重试 `FAILED` 成员按输入定论重落位、`init` 同文件续传 `FAILED→RUNNING`；`CANCELLED`=撤销终态、取消为记录级原子操作；含 `CANCELLED` 成员、或 `FAILED` 成员已被新派发超越的记录均不可重试；输入失败在记录内传染下游 `FAILED`）；建档一次建全管线节点，**重跑=追加新行**、行 `id` 自增天然充当版本戳，`group_id`=组内首行 id 将一次派发聚合为一条任务记录，历史行常驻=派发履历、全终态记录可整体清理，同槽位至多一行非终态）；`PENDING` 恢复严格"就绪待跑"语义，输入就绪由上游收尾事务内 `WAITING→PENDING` 提拔承担；执行侧引入 **`TASK_DONE` 事件 + `CG_GO_ORCH` 编排消费者（master）**——worker 只做 claim→干活→投 done→ACK 零 DB 提交，全部图迁移收敛于 master 收尾事务（翻 `*_ver`+置 `DONE`+提拔+投递，零建行零删行）；调度依赖与数据派生依赖分离，新派发作用域按派生闭包确定、**门禁=作用域内无非终态行（任务冲突不新建、派发不触碰旧行；行 status 不绑派发语义，是不是重跑看 `ver` 事实）**；依赖检查按输入类型读当前行——在跑/在排则等，本记录内输入 `FAILED` 则传染 `FAILED`（缺席≠失败：`ver` 已判定没有的输入照常取用），都有定论动工时按 `ver` 事实取用输入（等待恒为本任务成员，跨任务等待不可达）；重试=`FAILED` 成员同行续跑、重试成功与一次成功同态（断点与"产物即完成证明"靠同 `id` 键），重跑换新行隔离，tmp 产物键统一 `t{task_id}` 前缀隔离派发；双轨 Bleve 建索引从 `ASR` 体内拆为独立 `INDEX` 节点（本管线首个菱形 输入=`[ASR,CC]`，`{ASR,CC}→INDEX`），`SUMMARY` 保持唯一懒建行节点、数据派生但调度不入图（§4.5、§7.1、§500、§845 同步）。
 > **项目定位**：视频内容结构化归档、多模态检索与按需 AI 导读系统（核心业务与编排后端采用 **Golang** 实现，位于 `golang/`；无状态模型推理服务采用 **Python** 实现，位于 `python/`；归档工作台前端采用 **Vue 3** 实现，位于 `frontend/`）  
 > **信息可信度标记说明**：`[官方文档]` 源自官方模型卡/API/库文档；`[源码核实]` 源自第三方库源码直接查证；`[榜单实测]` 源自公开评测集原始分数；`[社区资料]` 源自社区维护的接口文档（如 `bilibili-API-collect` / `yt-dlp`）；`[待本机验证]` 需在目标机器跑 Benchmark 最终确认。
 
@@ -25,12 +26,12 @@
 ### 1.1 系统是什么
 **UpSeek** 首先是一个**视频内容结构化归档与索引系统（Video Content Archive & Indexing System）**，多模态检索是建立在归档索引库之上的核心能力之一。
 
-系统不长期托管原视频文件，而是将各平台创作者的视频（支持 **服务端按链接自动抓取** 与 **用户手动分片上传视频文件并绑定外部链接/创作者** 两种入库方式）转化为结构化的归档资产：
+系统不对外托管与分发原视频（媒体流永久存于内网 `upseek-perm` 供内部处理与重跑，见 1.3），而是将各平台创作者的视频（支持 **服务端按链接自动抓取** 与 **用户手动分片上传视频文件并绑定外部链接/创作者** 两种入库方式）转化为结构化的归档资产：
 1. **台词与画面双路归档索引（入库流水线自动构建）**：为每期归档视频构建**带热词增强的字符 n-gram 位置倒排索引（Bleve）**与**关键帧视觉向量索引（Qdrant）**；ASR 转写附带的片内说话人标签随字幕落库、尽力展示，跨片全局说话人识别已降级为可选 TODO（TBD-10④）。
 2. **按需触发的 AI 结构化导读（On-Demand Summary）**：在归档视频详情页，用户可**按需触发** LLM 生成全片核心摘要、带时间戳的可跳转章节提纲（Chapters），以及多说话人访谈的角色实名映射（如 `[S01] -> UP主(xxx)`、`[S02] -> 嘉宾(yyy)`），避免批量归档时无意义地消耗大模型 Token。
 3. **跨库/单视频多模态检索**：支持在全库、指定创作者或单期视频内部，通过**文本（搜台词 + 搜画面）**或**图片（含鼠标框选局部子图搜原帧）**定位到视频内的具体时间区间 `[start_sec, end_sec]`；已支持的平台可跳转到外部原视频对应秒数，其他平台回退普通源链接。
 
-**工程范围**：本项目是用于面试展示的工程原型，重点展示业务建模、检索算法、Go/Python 职责划分、异构资源流水线与阶段级重试。默认单个 Go 业务进程持有 Bleve，并连接各中间件；不以多实例高可用、跨存储分布式事务或极端输入的完备处理为一期目标。正常流程和常见失败应可演示，不为低收益边界引入生产级治理体系。
+**工程范围**：本项目是用于面试展示的工程原型，重点展示业务建模、检索算法、Go/Python 职责划分、异构资源流水线与任务记录级重试恢复。默认单个 Go 业务进程持有 Bleve，并连接各中间件；不以多实例高可用、跨存储分布式事务或极端输入的完备处理为一期目标。正常流程和常见失败应可演示，不为低收益边界引入生产级治理体系。
 
 ---
 
@@ -41,18 +42,18 @@
 #### 视图一：归档库主页与视频详情导读视图（Archive Library & Detail UX，默认主视图）
 1. **左侧创作者导航栏**：按创作者账号（含平台标识，如 `bilibili`、`youtube`、`douyin`、`other` 等开放标识）浏览已归档的视频列表与各轨索引状态徽标（`CC 字幕` / `ASR 转写` / `画面索引` / `AI 导读`）。
 2. **视频归档详情、补传关联与按需 AI 导读**：点击任意已归档视频进入详情页：
-   * **归档头部与流关联管理**：展示视频标题、所属创作者、绑定的外部原视频链接 `source_url`；**支持对已有视频条目补充上传并关联本地音视频文件**（例如自动拉流受阻或仅建了元数据的条目，补传后直接触发/重跑 ASR 与画面索引）；音视频流永久保存在 `upseek-perm`，随时可直接复用重跑任务（抽帧等中间产物在 `upseek-tmp` `3d` 有效期内复用、过期可从永久媒体重新生成）；
-   * **AI 结构化导读区（按需触发）**：若尚未生成导读（`summary_ver = 0`），显示 **「生成 AI 章节导读与角色映射」** 按钮；用户点击后将已就绪的 ASR 字幕对象（`asr_ver` 所指，含说话人标签）与 CC 字幕对象（`cc_ver` 所指，若有）一并送入 LLM 互补参考，产物以 `content/{id}/summary.{task_id}.json` 对象落库并置 `summary_ver` 为产出工单 id，持久化展示全片摘要（`overall_summary`）、说话人实名映射标签（`speaker_map`）以及**可点击跳转原片对应秒数的章节时间轴（`chapters`）**；
+   * **归档头部与流关联管理**：展示视频标题、所属创作者、绑定的外部原视频链接 `source_url`；**支持对已有视频条目补充上传并关联本地音视频文件**（例如自动拉流受阻或仅建了元数据的条目，补传即媒体入口新派发 `{MEDIA,FRAMES,ASR,VISUAL,INDEX}`，冲突 `409`）；音视频流永久保存在 `upseek-perm`，重跑时直接取用（抽帧等中间产物在 `upseek-tmp` `3d` 有效期内复用、过期可从永久媒体重新生成）；
+   * **AI 结构化导读区（按需触发）**：若尚未生成导读（`summary_ver IS NULL`），显示 **「生成 AI 章节导读与角色映射」** 按钮；用户点击后将已就绪的 ASR 字幕对象（`asr_ver` 所指，含说话人标签）与 CC 字幕对象（`cc_ver` 所指，若有）一并送入 LLM 互补参考，产物以 `content/{id}/summary.{ver}.json` 对象落库并置 `summary_ver = 该派发任务行 id`，持久化展示全片摘要（`overall_summary`）、说话人实名映射标签（`speaker_map`）以及**可点击跳转原片对应秒数的章节时间轴（`chapters`）**；
    * **单视频内部检索**：支持直接在当前视频内部检索台词（可选 `全部 / 仅 CC / 仅 ASR`）或画面节点。
 
 #### 视图二：新建归档抽屉——支持“链接自动抓取”与“手动上传新建/补传关联”（Ingest UX）
 1. **方式 A（链接自动抓取新建，适用于已内置抓取器的站点如 `bilibili` / `youtube`）**：
    * 粘贴单视频链接或创作者主页链接 $\to$ 预览并手动勾选需归档的视频/分 P（限制单次上限 $N$ 个） $\to$ 自动启动双路索引：有 CC 则拉取存入 `upseek-perm` 并置 `cc_ver`；**有音轨时不因存在 CC 而跳过 ASR**，无音轨或无语音则 ASR 空轨不落盘（`asr_ver=0`）；随后统一构建双轨字幕索引，同时抽帧构建画面向量索引。
 2. **方式 B（手动上传本地视频——支持直接新建条目，或关联到已有条目）**：
-   * **上传新建**：选择创作者、填写标题与外部链接后，原子创建归档条目及 `MEDIA` 工单（`video_task` 行）；本地文件通过 `File.slice()` 按 `8MB` 分片断点续传，续传句柄直接记在该工单的 `payload_json`。整文件 SHA-256 校验通过后销 `MEDIA` 单并置 `media_ver`，自动接续 ASR 与画面索引处理；
+   * **上传新建**：选择创作者、填写标题与外部链接后，原子创建归档条目并一次建全管线节点（`video_task` 行：`MEDIA` `PENDING` + `FRAMES`/`ASR`/`INDEX`/`VISUAL` `WAITING`）；本地文件通过 `File.slice()` 按 `8MB` 分片断点续传，续传句柄直接记在该工单的 `payload_json`。整文件 SHA-256 校验通过后置 `MEDIA` `DONE` 并置 `media_ver`，自动接续 ASR 与画面索引处理；
    * **对已有条目补传关联**：在拉流失败或待补流的已有视频条目上直接上传本地文件，绑定/覆盖 `upseek-perm` 的 `media/{id}/` 音视频流对象，无缝接续跑完 ASR 与画面索引。
 3. **SSE 渐进式状态反馈**：
-   * 解析期间通过原生 `EventSource` 实时推送聚合视图：**`video_item` 的资产版本戳（`*_ver`）+ `video_task` 在途工单**（某阶段 `PENDING/RUNNING` 显示"处理中"徽标、`FAILED` 显示"失败可重试"、`ver=0` 且无工单显示"无此轨"）；台词轨以 `TRANSCRIBE_AUDIO` 完成（`asr_ver`/`cc_ver` 落定，即两轨统一建索引完毕）、画面轨以 `visual_ver > 0` 为开放对应检索的门径，互不阻塞。
+   * 解析期间通过原生 `EventSource` 实时推送聚合视图：**`video_item` 的资产事实（`*_ver` 三值：`NULL` 呈现"未定/处理中"、`0` 呈现"确定无"、`>0` 呈现就绪）+ `video_task` 在途/失败工单**（过程细节——`FAILED` 徽标、错误文案、重试按钮属任务事实域，SSE 聚合时一并读出展示，但非 `video_item` 自身语义）；台词轨以 `INDEX` 工单 `DONE`（两轨统一建索引完毕，`asr_ver`/`cc_ver` 已落定）、画面轨以 `visual_ver > 0` 为开放对应检索的门径，互不阻塞。
 
 #### 视图三：多模态混合检索视图（Multimodal Search & Crop UX）
 1. **双模态检索输入**：
@@ -64,7 +65,7 @@
 ---
 
 ### 1.3 系统合规与功能边界（不做什么）
-1. **原片永久入对象存储但不对外分发、不提供在线播放**：用户上传与平台拉取的音视频流一律经 S3 Multipart 永久存入 **`upseek-perm`**（`media/{id}/`），保证任意时刻可免外部直链重跑 ASR/抽帧；抽帧与向量分片属可再生中间产物，仍入 `upseek-tmp`（Lifecycle `Expiration=3d`）到期自动清理。长期保存元数据（MySQL）、字幕与导读产物对象（S3 `content/{id}/`）、文本倒排索引（Bleve）、视觉向量与区间（Qdrant）。原片仅作内部处理与重跑素材，不提供对外下载与播放接口。
+1. **原片永久入对象存储但不对外分发、不提供在线播放**：用户上传与平台拉取的音视频流一律经 S3 Multipart 永久存入 **`upseek-perm`**（`media/{id}/`），保证任意时刻可免外部直链重跑管线；抽帧与向量分片属可再生中间产物，仍入 `upseek-tmp`（Lifecycle `Expiration=3d`）到期自动清理。长期保存元数据（MySQL）、字幕与导读产物对象（S3 `content/{id}/`）、文本倒排索引（Bleve）、视觉向量与区间（Qdrant）。原片仅作内部处理与重跑素材，不提供对外下载与播放接口。
 2. **不提供完整逐字稿导出**：搜索接口仅返回命中处 $\le 80$ 字的上下文 Snippet，详情页仅展示 AI 提炼后的摘要与章节提纲，不对外暴露 `upseek-perm` 中 CC / ASR 字幕原文对象的下载。
 3. **播放流量归还源站**：支持的平台跳转到原视频对应秒数，未知平台仅打开 `source_url`；未绑定源链接的手动归档仍可检索，但不显示播放跳转按钮，不提供本地播放兜底。
 
@@ -75,7 +76,7 @@
    * 响应同时通过 JSON 返回 `session_id` 并种下 `HttpOnly; SameSite=Lax` Cookie（使得浏览器原生 `EventSource` SSE 进度流与 `<img src>` 封面请求无需把 Token 拼入 URL 即可自动完成鉴权）；登出或封禁直接 `DEL` Redis Key 即时生效。
 2. **角色权限边界（3 级角色）**：
    * **`VIEWER`（只读用户）**：浏览创作者与归档列表、查看视频详情与已生成的 AI 导读、执行多模态检索；
-   * **`MEMBER`（普通成员）**：在 `VIEWER` 基础上，可新建归档（`URL_FETCH`）、手动分片上传关联视频（`FILE_UPLOAD`）、按需点击触发 AI 导读（`GENERATE_SUMMARY`）及重跑任务；
+   * **`MEMBER`（普通成员）**：在 `VIEWER` 基础上，可新建归档（`URL_FETCH`）、手动分片上传关联视频（`FILE_UPLOAD`）、按需点击触发 AI 导读（`GENERATE_SUMMARY`）及产物重做（转写/字幕/索引等弹窗入口）；
    * **`ADMIN`（管理员）**：在 `MEMBER` 基础上，可执行归档视频彻底移除与用户管理（系统首次启动若无用户自动按环境变量初始化默认 `ADMIN`）。
 3. **请求限流与并发互斥（入口 / 出口 / 单资源三层）**：
    * **入口限流（Gin 中间件 + Redis 固定窗计数）**：统一在 Gin 中间件按 `upseek:ratelimit:{scope}:{id}` 计数（Key 规范见 7.5），超限返回 `429 Too Many Requests`；**限额值存 `sys_config` 的 `ratelimit.{scope}` 键**（`{"limit":N,"window_sec":W}`，短 TTL 缓存读取、热改不重启），演示环境取宽松默认值：
@@ -85,56 +86,57 @@
      * `summary`：按 `user_id`，约束 LLM Token 消耗；
      * 分片 `chunks` 接口不走频率限流，由该条目 `MEDIA` 工单（`video_task`）与文件边界（分片编号、总大小、整文件 hash）约束。
    * **出口限速（进程内 `x/time/rate`）**：每个 `Extractor` 实例持有一个平台级 limiter，元数据请求与 `8MB Range` 拉流共用，主动压低对 B 站/YouTube 的请求频率；LLM 与 Embedding API 客户端各自挂一个 limiter。与 4.5.1 中“收到 `-352`/`429` 后投递 `DeliveryTimestamp` 延迟消息退避”构成 **主动限速 + 被动退避** 两层保护。
-   * **单资源并发互斥**：触发 `GENERATE_SUMMARY` 时直接 `INSERT video_task(video_item_id, 'SUMMARY', 'PENDING')`——`uk_video_task(video_item_id, task_type)` 唯一键冲突即返回 `409`（唯一键本身就是单视频同类任务互斥锁，不额外占用 Redis）；同一分 P 的并发建档去重仍由 `upseek:lock:ingest:*` 短期锁（7.5）加 `(creator_id, external_id, part_id)` 唯一键兜底。
+   * **单资源并发互斥**：触发 `GENERATE_SUMMARY` 时直接 `INSERT video_task(video_item_id, 'SUMMARY', group_id=id, 'PENDING')`——先锁 `video_item` 行再查同槽位已有非终态行即 `409`（"同槽位至多一行非终态"不变量本身就是单视频同类任务互斥语义，不额外占用 Redis）；同一分 P 的并发建档去重仍由 `upseek:lock:ingest:*` 短期锁（7.5）加 `(creator_id, external_id, part_id)` 唯一键兜底。
 
 ---
 
 ### 1.5 核心业务逻辑与状态流转规则（Core Business Rules）
 
 1. **归档入库、幂等判重与手动补传关联（`URL_FETCH` vs `FILE_UPLOAD`）**：
-   * **同一业务模型、两种媒体来源**：两者都先原子创建 `video_item` 及对应 `video_task` 工单，再为该条目取得媒体，**统一以存在 `MEDIA` 工单（`PENDING/RUNNING`）表示媒体传入中（含排队）**。来源仅由 `ingest_mode = URL_FETCH / FILE_UPLOAD` 区分；分片和断点句柄均属于该条目 `MEDIA` 工单的 `payload_json`，媒体就绪后接入同一套处理流水线，不按来源拆分生命周期。**`video_item` 不再承载过程状态**：五个 `*_ver` 版本戳列仅为资产终态载体——`>0` 即 READY（值为产出该资产的 `video_task.id`，兼作对象名版本号），`0` 即 NONE（"`ver=0` + 工单存在"推导为在途/失败）；指针与状态同列，"状态 READY 但产物指针缺失"在构造上不可能。执行态与断点句柄全部归于 `video_task` 行。
-   * **TODO：徽标读取路径备选优化**：列表页"处理中/失败可重试"徽标需对 `video_task` 做一次 `video_item_id IN (page_ids)` 批量索引查询（单条查询、表体恒小，READY 条目查回空集）。若日后读放大成为瓶颈，可在 `video_item` 加 `inflight_mask` 冗余列、随工单插删同事务维护——**暂不引入**：那是把过程态投影塞回资产表，为省一次小表索引查询换双写漂移风险不值，保留拆分收益。
+   * **同一业务模型、两种媒体来源**：两者都先原子创建 `video_item` 及对应 `video_task` 工单，再为该条目取得媒体，**统一以存在 `MEDIA` 工单（`PENDING/RUNNING`）表示媒体传入中（含排队）**。来源仅由 `ingest_mode = URL_FETCH / FILE_UPLOAD` 区分；分片和断点句柄均属于该条目 `MEDIA` 工单的 `payload_json`，媒体就绪后接入同一套处理流水线，不按来源拆分生命周期。**`video_item` 不再承载过程状态**：五个 `*_ver` 列为**资产存在性的三值事实**——`NULL`=未判定（管线未给出答案，在途/待重试/未触发等一切未定情形统一收敛于此，过程细节零泄漏）、`0`=终态 NONE（该次产出确认无——供消费方当"确定没有"读，不阻重做把它翻成 `>0`）、`>0`=存在（值为产出任务行 `id`，对象键 `content/{id}/{cc|asr|summary}.{ver}.json` 直接派生）。事实自足：**`video_item` 对 `video_task` 零依赖**——读它即可回答每份资产"有/没有/未定"，派发与否是 `video_task` 自己的问题域；重跑只是追加新任务行、翻 `ver`，READY 资产不回落 `NULL`。
+   * **TODO：徽标读取路径备选优化**：列表页"处理中/失败可重试"徽标需对 `video_task` 做一次 `video_item_id IN (page_ids)` 批量索引查询（单条查询、表体恒小，READY 条目查回空集）。谓词注意："处理中"=存在非终态行（`WAITING/PENDING/RUNNING`——非终态行恒为槽位最新派发，无需过滤新旧）；"失败可重试"=存在**当前行**（同 `(item,type)` 中 `max(id)`）为 `FAILED`、其所属记录无 `CANCELLED` 成员且该记录全部 `FAILED` 成员均为槽位当前行（含取消成员、或成员已被新派发超越的记录按⑥均不可重试）的槽位；当前行 `CANCELLED` 可另作"已取消"徽标（与上两徽标互斥）。若日后读放大成为瓶颈，可在 `video_item` 加 `inflight_mask` 冗余列、随工单状态迁移同事务维护——**暂不引入**：那是把过程态投影塞回资产表，为省一次小表索引查询换双写漂移风险不值，保留拆分收益。
    * **共用断点续传规则（S3 Multipart Upload）**：按 `8MB` part 上传（S3 协议要求非末段 part ≥5MiB），`CreateMultipartUpload` 取得 `upload_id` 后逐 `UploadPart` 写入，每个 part 成功落盘仅刷新工单 `updated_at`（停滞检测），**不落本地分片映射**——已完成 part 一律以 `ListParts(upload_id)` 服务端权威恢复，只补齐缺失 part，最后 `CompleteMultipartUpload` 合成对象；用户上传由浏览器 `File.slice()` 提供缺失部分，源站拉取由 Go 发起对应 HTTP Range 请求；重新初始化或重投任务不清空同一文件的有效工单负载。
    * **传输停滞判定与出口**：`MEDIA` 工单 `updated_at` 随每次分片落盘自动刷新，即最后传输活动时间。工单 `RUNNING` 且无活动超过阈值（可配置，演示取 `1h`，须小于未完成 Multipart 上传的 `AbortIncompleteMultipartUpload` 回收期 `1d`）视为传输中止，惰性置工单 `FAILED` 并记 `error_msg='UPLOAD_ABORT'`。`FAILED` 工单单行留存即条目可删除；`payload_json` 句柄仍可在重新 `init` / 重投 `FETCH_MEDIA` 时复用续传。浏览器上传路径由此与 `FETCH_MEDIA` 消费失败获得相同的失败出口，不新增字段或后台扫描。
    * **链接抓取新建（`URL_FETCH`）**：
      * 用户输入单视频或创作者主页 URL，先调用预览接口（`Extractor.Analyze` + 拉取列表），手动勾选需归档的分 P（限制单次提交上限 $N$ 个）；
      * 提交时以唯一键 `(creator_id, external_id, part_id)` 判重：已有条目一律不重复建行，失败阶段通过重试入口恢复；
-     * 同一事务新建 `video_item`（五个 `*_ver` 初始均为 `0`）与 `MEDIA`、`CC` 两条 `PENDING` 工单，提交后投递 `FETCH_MEDIA` 消息。Go 从源站读取分片并经 S3 Multipart 写入 `upseek-perm` Bucket（`media/{id}/`），和用户上传使用相同的工单与断点规则。
+     * 同一事务新建 `video_item`（五个 `*_ver` 初始均为 `NULL`——未判定）并**一次建全管线节点**：`MEDIA`/`CC` 落 `PENDING`，`FRAMES`/`ASR`/`INDEX`/`VISUAL` 落 `WAITING`（共 6 行 `video_task`——DAG 实例在建档时一次定下来，此后图迁移纯状态推进零建行）；提交后投递 `FETCH_MEDIA` 消息。Go 从源站读取分片并经 S3 Multipart 写入 `upseek-perm` Bucket（`media/{id}/`），和用户上传使用相同的工单与断点规则。
    * **手动分片上传新建（`FILE_UPLOAD`）**：
      * 用户选择已有 `creator`（或新建任意 `platform` 的创作者），填写 `title` 与 `source_url`；
-     * 在一个 MySQL 事务中创建 `video_item`（`*_ver` 全 `0`）与 `MEDIA` 工单，返回 `video_item_id`；手动上传无平台字幕故不建 `CC` 工单。创建成功即进入媒体获取阶段，"媒体传入中"由工单存在性表达，是合法业务状态；
+     * 在一个 MySQL 事务中创建 `video_item`（`media/asr/visual/summary_ver` 初始 `NULL`、`cc_ver` 直接 `0`——手动上传无平台字幕节点，存在性建档即判定）并一次建全管线节点：`MEDIA` 落 `PENDING`，`FRAMES`/`ASR`/`INDEX`/`VISUAL` 落 `WAITING`（无 `CC` 节点共 5 行；`INDEX` 的 `CC` 输入类型无行=没有这份输入，执行期读 `cc_ver` 事实），返回 `video_item_id`。创建成功即进入媒体获取阶段，"媒体传入中"由 `media_ver IS NULL` 与 `MEDIA` 工单表达，是合法业务状态；
      * 使用该条目 ID 完成 `init -> chunks -> complete`，以整文件 SHA-256 校验上传内容，并将文件大小、hash 与 `upload_id` 句柄存入 `MEDIA` 工单 `payload_json`（`init` 时工单置 `RUNNING`）；
-     * 分片齐备、整文件 hash 校验通过并 `CompleteMultipartUpload` 合成对象后，同事务置 `media_ver = 当前MEDIA工单id`、删除 `MEDIA` 工单、插入 `FRAMES`/`ASR` 工单，投递 `EXTRACT_FRAMES`（合成文件尚无独立音轨，`TRANSCRIBE_AUDIO` 待 `EXTRACT_FRAMES` 解复用剥离 `audio.m4s` 后再投递）。`complete` 不再创建业务条目；原子建档不意味着必须等到文件上传完成后才能有条目。
+     * 分片齐备、整文件 hash 校验通过并 `CompleteMultipartUpload` 合成对象后，同事务置 `media_ver = MEDIA 工单行 id`、`MEDIA` 工单 `→DONE`、提拔 `FRAMES`/`ASR` `WAITING→PENDING`，投递 `EXTRACT_FRAMES` 与 `TRANSCRIBE_AUDIO`（上传条目 `ASR` 不等 `FRAMES`——开工时 `audio.m4s` 尚未存在，由 Go 从 `video.m4s` 即时解复用音轨落 `upseek-tmp` 供 `audio_url`，`FRAMES` 剥出的永久 `audio.m4s` 为对称媒体件、非 `ASR` 依赖，见 §493）。`complete` 不再创建业务条目；原子建档不意味着必须等到文件上传完成后才能有条目。
    * **对拉流失败的已有条目手动补传关联**：
-     * 当已有条目拉流失败或待补流时，直接在该条目上初始化上传：重建 `MEDIA` 工单（`FAILED` 行复用置 `PENDING`）、当前媒体来源 `ingest_mode` 更新为 `FILE_UPLOAD`，仍使用该条目的 ID，不重复建档；不同来源的文件不混用分片，本次上传使用对应文件 hash 的工单负载；
-     * 上传及完成校验过程中保留已有外部标识、元数据、`cover_key` 与 `cc_ver` 所指字幕对象。`complete` 成功后置 `media_ver`、销 `MEDIA` 工单并插 `FRAMES`/`ASR` 工单，投递 `EXTRACT_FRAMES`（`TRANSCRIBE_AUDIO` 同样待音轨剥离后投递）。仅在没有封面时生成封面。
+     * 当已有条目拉流失败或待换源时，直接在该条目上初始化上传（旧行常驻作履历）：`upload/init` 即 `MEDIA` 槽位的驱动入口——同文件续传（`file_sha256` 与 `upload_id` 句柄匹配、且该行所属记录无 `CANCELLED` 成员）复用会话：`PENDING`（就绪等传）/`RUNNING` 行直驱 `RUNNING` 幂等返回剩余分片、`FAILED` 行 `FAILED→RUNNING` 由客户端直驱复跑（上传无 worker 认领，状态机第二条回退边仅此一处；已取消记录不复活，同文件落②新派发）；换文件/换源则作 `MEDIA` 入口新派发——范围 `{MEDIA,FRAMES,ASR,VISUAL,INDEX}`（`CC` 独立分支不涉），任一槽位非终态即 `409`（任务冲突不新建，旧任务未收尾先取消其记录）；当前媒体来源 `ingest_mode` 更新为 `FILE_UPLOAD`，仍使用该条目的 ID，不重复建档；不同来源的文件不混用分片，本次上传使用对应文件 hash 的工单负载；
+     * 上传及完成校验过程中保留已有外部标识、元数据、`cover_key` 与 `cc_ver` 所指字幕对象。`complete` 成功后经内联 `closeTask` 置 `media_ver`、`MEDIA` →`DONE` 并按 §479④ 提拔下游（`FRAMES`/`ASR` →`PENDING` 各投其 stage 消息）；封面由 `FRAMES` 在 `cover_key` 为空时生成（§493）。
 
 2. **双轨字幕（CC + ASR）统一处理、热词构造与建索引规则**：
-   * **`FETCH_MEDIA` 仅拉取落库、不建倒排**：在 `FETCH_MEDIA` 阶段，若原视频存在平台 CC 字幕，仅将其原始 JSON `PutObject` 至 `upseek-perm` 的 `content/{id}/cc.{task_id}.json` 并置 `cc_ver = 当前CC工单id`、销 `CC` 工单。**CC 为尽力而为轨，登录态是可选增强而非门槛**——`extractor.bilibili.sessdata` 可空：未配置登录态、源站返回空字幕列表（含登录态疑似失效的静默空值）或本无 CC 均置 `cc_ver = 0` 并销单（重跑置空则同时删除旧版本对象）；已配置登录态而遇 `need_login_subtitle=true && subtitles=[]` 形态时另记 `SESSDATA_STALE` 日志告警提示运维更新凭据，**不置 `FAILED`**；仅 CC 接口调用失败（超时/非空错误码）才将 `CC` 工单置 `FAILED` 记 `error_msg`，不阻塞 `MEDIA` 工单与下游分支，手动重试即重投 `FETCH_MEDIA`（消费者发现 `MEDIA` 工单已销且媒体就绪时只补拉 CC 部分）。**不在此阶段单独操作 Bleve**；
+   * **`FETCH_MEDIA` 仅拉取落库、不建倒排**：在 `FETCH_MEDIA` 阶段，若原视频存在平台 CC 字幕，仅将其原始 JSON `PutObject` 至 `upseek-perm` 的 `content/{id}/cc.{ver}.json` 后投 `TASK_DONE`——编排消费者置 `cc_ver = CC 工单行 id`、`CC` 工单 `DONE`。**CC 为尽力而为轨，登录态是可选增强而非门槛**——`extractor.bilibili.sessdata` 可空：未配置登录态、源站返回空字幕列表（含登录态疑似失效的静默空值）或本无 CC 均投 `TASK_DONE`，编排消费者置 `cc_ver = 0` 并置 `DONE`（重跑置空则同时删除旧版本对象）；已配置登录态而遇 `need_login_subtitle=true && subtitles=[]` 形态时另记 `SESSDATA_STALE` 日志告警提示运维更新凭据，**不置 `FAILED`**；仅 CC 接口调用失败（超时/非空错误码）才将 `CC` 工单置 `FAILED` 记 `error_msg`，不阻塞 `MEDIA` 工单与下游分支，手动重试即重投 `FETCH_MEDIA`（消费者发现 `MEDIA` 已 `DONE` 且媒体就绪时只补拉 CC 部分）。**不在此阶段单独操作 Bleve**；
    * **ASR 热词（Hotwords）构造规则**：仅提取结构化短词——取 **`creator.name`（创作者昵称）+ `video_item.tags_json`（标签数组，过滤长度 $>15$ 的长句）** 传入 Python ASR 接口（严禁将整段自然语言简介 `description` 或长标题塞入 `hotwords`，以免干扰声学解码器先验）；
-   * **没有 ASR 就按空结果处理（空产物不落盘）**：无音轨时跳过模型调用，无语音时接受模型返回的空 `segments`——空轨**不写字幕对象**、`asr_ver` 置 `0`（初建为保持 `0`；重跑置空则清 `0` 并删除旧版本对象，终态 NONE）；缺失的 CC 同样作为空输入参与处理，不因此阻塞画面索引；网络错误或推理异常仍按失败重试（ASR 工单 `FAILED`），不伪装成无语音；
-   * **`TRANSCRIBE_AUDIO` 统一构建双轨 Bleve 索引**：非空 ASR 结果以 `content/{id}/asr.{task_id}.json` 落 S3（空结果不落盘），Go 将 CC 与 ASR **一起归一化，在同一个 `bleve.Batch` 中更新两轨**：非空轨写入 `"{id}:cc"` / `"{id}:asr"`，空轨删除对应旧文档。成功后在 MySQL 事务中按 ASR 轨内容置 `asr_ver`（非空 = `ASR` 工单 id，空轨清 `0`；`cc_ver` 已于 `FETCH_MEDIA` 落定不在此处变更）、更新 `norm_version = CurrentNormVersion` 并销 `ASR` 工单；两轨都为空也正常完成，不创建空文本索引文档。
+   * **没有 ASR 就按空结果处理（空产物不落盘）**：无音轨时跳过模型调用，无语音时接受模型返回的空 `segments`——空轨**不写字幕对象**、`asr_ver` 置 `0`（初建由 `NULL` 落定 `0`；重跑置空则清 `0` 并删除旧版本对象，终态 NONE）；缺失的 CC 同样作为空输入参与处理，不因此阻塞画面索引；网络错误或推理异常仍按失败重试（ASR 工单 `FAILED`），不伪装成无语音；
+   * **`TRANSCRIBE_AUDIO` 只产 ASR 对象，`BUILD_INDEX` 统一构建双轨 Bleve 索引**：非空 ASR 结果以 `content/{id}/asr.{ver}.json` 落 S3（空结果不落盘），完工投 `TASK_DONE`，编排消费者置 `asr_ver`（非空 = `ASR` 工单行 id，空轨清 `0`）并置 `DONE`。**`INDEX` 节点 输入=`[ASR,CC]`（菱形汇合——双路输入都有定论才动工；本记录内任一输入 `FAILED` 则索引行同 `FAILED` 传染，缺席轨按 `ver` 取用；上传条目 `CC` 类型无行=没有这份输入）**：`BUILD_INDEX` 消费者按 `cc_ver`/`asr_ver` 派生键读两轨对象，归一化后在**同一个 `bleve.Batch` 中更新两轨**——非空轨写入 `"{id}:cc"` / `"{id}:asr"`，空轨删除对应旧文档；完工投 `TASK_DONE`，编排消费者置 `norm_version = CurrentNormVersion` 并置 `DONE`，同时同步失效两轨字幕缓存与导读提示（见 1.5）。两轨都为空也正常完成，不创建空文本索引文档。
 
 3. **按需 AI 导读（`GENERATE_SUMMARY`）与 `speaker_map` 业务规则**：
-   * **默认态**：视频入库及 ASR 跑完后，`summary_ver` 保持 `0`——导读产物尚未生成（ASR 仅能按音色区分出匿名编号 `"S01"`、`"S02"`，无法得知真实人名；且在未启用跨片重打标时编号仅片内一致，落库形态为 `S03@2` 式片前缀局部编号，LLM 映射据此尽力而为）。
-   * **触发前置条件**：仅当字幕已就绪（`asr_ver > 0` 或 `cc_ver > 0`）且无 `SUMMARY` 工单在途时，允许 `MEMBER / ADMIN` 在详情页点击触发 `GENERATE_SUMMARY`（`INSERT` 工单撞唯一键即 `409 Conflict`）。
+   * **默认态**：视频入库及 ASR 跑完后，`summary_ver` 保持 `NULL`——导读产物尚未生成（按需触发前属"未判定"非"确定没有"）（ASR 仅能按音色区分出匿名编号 `"S01"`、`"S02"`，无法得知真实人名；且在未启用跨片重打标时编号仅片内一致，落库形态为 `S03@2` 式片前缀局部编号，LLM 映射据此尽力而为）。
+   * **触发前置条件**：仅当字幕已就绪（`asr_ver > 0` 或 `cc_ver > 0`）时允许 `MEMBER / ADMIN` 在详情页触发 `GENERATE_SUMMARY`——`SUMMARY` 是唯一懒建行节点：无行则 `INSERT PENDING`（同槽位已有非终态行即 `409` 并发重复触发），当前行终态（`DONE`/`FAILED`/`CANCELLED`）则追加新派发行重生成；重跑期间旧 `summary_ver` 所指导读持续可读。
    * **LLM 输入组装与角色推断**：
      * Go 读取 **`creator.name` + `video_item.title / part_title / description`（视频简介）+ `asr_ver` 所指 ASR 字幕对象（带 `[S01]/[S02]` 的对话文本）+ `cc_ver` 所指 CC 字幕对象（若有，提供准确专有名词写法参照）** 一并送入 LLM；
-     * 通过 `ResponseFormatJSONSchema` 一次性生成单一产物对象 `{"overall_summary": "...", "chapters": [...], "speaker_map": {...}}`：`speaker_map` 若能从简介、片头自我介绍或互相称呼中推断出具体身份，则输出如 `{"S01": "UP主(xxx)", "S02": "嘉宾(yyy)"}`；若上下文无姓名线索，则兜底输出角色描述（如 `{"S01": "主讲人"}`）；若仅有无声纹的 CC 字幕而无 ASR，则输出 `{}`。产物 `PutObject` 至 `content/{id}/summary.{task_id}.json` 后同事务置 `summary_ver = 当前SUMMARY工单id` 并销 `SUMMARY` 单。
+     * 通过 `ResponseFormatJSONSchema` 一次性生成单一产物对象 `{"overall_summary": "...", "chapters": [...], "speaker_map": {...}}`：`speaker_map` 若能从简介、片头自我介绍或互相称呼中推断出具体身份，则输出如 `{"S01": "UP主(xxx)", "S02": "嘉宾(yyy)"}`；若上下文无姓名线索，则兜底输出角色描述（如 `{"S01": "主讲人"}`）；若仅有无声纹的 CC 字幕而无 ASR，则输出 `{}`。产物 `PutObject` 至 `content/{id}/summary.{ver}.json`（内嵌 `{src_asr_ver, src_cc_ver}` 输入快照供前端判定"字幕已更新"）后投 `TASK_DONE`；编排消费者同事务置 `summary_ver = SUMMARY 工单行 id` 并置 `SUMMARY` 行 `DONE`。
    * **展示层降级与原始数据不可变性**：ASR 字幕对象内的 `"S01"` / `"S02"` 不被姓名改写；映射仅对当前转写稿有效，不假定重新 ASR 后编号仍对应同一人。`speaker_map` 缺位或为空时展示原始编号，存在映射时仅在展示层替换。
-   * **重跑后的失效规则**：重新 ASR 或替换媒体导致字幕内容更新时，必须 invalidate 两轨的 `SubtitleDoc` L1 缓存及相关查询结果缓存，并**删除 `summary_ver` 所指对象、`summary_ver` 清 `0`**，等待用户按需重新生成。仅从同一份字幕重建 Bleve 不清除导读；索引内容变化时失效缓存的片段 IDF，避免沿用旧统计。
+   * **重跑后的失效规则**：重新 ASR 或替换媒体导致字幕内容更新时，必须 invalidate 两轨的 `SubtitleDoc` L1 缓存及相关查询结果缓存；导读对象不删——其内嵌 `{src_asr_ver, src_cc_ver}` 快照与当前 `ver` 失配后由前端提示"可重新生成"，重生成=用户再触发 `SUMMARY`（见 §485）。仅从同一份字幕重建 Bleve 不影响导读；索引内容变化时失效缓存的片段 IDF，避免沿用旧统计。
 
 4. **单阶段失败重跑（Retry）与 `3d` 过期回退规则**：
-   * **媒体尚未传完时恢复**：将原条目 `MEDIA` 工单重置为 `PENDING`（或在 `init` 接口续走），读取其 `payload_json` 中的 `upload_id`，以 `ListParts` 恢复各流已完成 part（服务端权威，不在本地记 part 映射），按前述共用规则补齐缺失分片；不要求对象已合成才能续传，也不因重试从零开始。来源决定是重投 `FETCH_MEDIA` 由 Go 继续拉取，还是由浏览器继续上传。
-   * **后续处理阶段失败时恢复**：用户点击重试（`FAILED` 工单置回 `PENDING` 并重投对应消息），Go 检查该工单 `payload_json` 中所需的上游临时产物（`audio`/`manifest_key`/`video`）是否仍存在——**以 S3 `HeadObject` 为权威存在性判定**（`expire_at` 仅为免探测的快速估算，缺失一律按过期处理）：
-     * **仍存在（Lifecycle `3d` 有效期内）**：直接复用 `upseek-tmp` 中已有的临时产物，仅重投失败阶段对应的消息（如仅重投 `TRANSCRIBE_AUDIO` 或 `EMBED_VISUAL`）；
-     * **已过期（已被 Lifecycle 清理）**：`URL_FETCH` 可回退重投 `FETCH_MEDIA`；手动上传的媒体需提示重新上传，在原条目上重建 `MEDIA` 工单并重新记录分片，不创建新条目。
-   * **画面分支状态**：画面路"处理中"由 `FRAMES`/`VISUAL` 工单存在性表达（覆盖已排队的抽帧与后续视觉编码）；抽帧失败置 `FRAMES` 工单 `FAILED` 并记 `error_msg`。若 `manifest_key` 尚未生成，重试 `EXTRACT_FRAMES`，否则重试 `EMBED_VISUAL`。
-   * **重跑不摘牌（资产-工单分离的核心收益）**：对已 `READY` 的资产重跑（如升级 ASR 模型）只是新建对应工单——**`video_item` 的就绪态全程不变**，用户继续消费旧资产；新产物写独立对象（字幕按 `content/{id}/asr.{task_id}.json` 命名），索引重建完成后才在同一事务中翻牌 `*_ver` 并销单，旧对象随后删除；重跑失败只留在工单 `FAILED`，线上旧资产完好无损。
-   * **翻牌序列与崩溃窗口（接受有界孤儿，一期不设专用 GC）**：发布次序恒为 `PutObject(新对象) → 索引/校验就绪 → MySQL 事务提交（翻 `*_ver` + 销单）→ `DeleteObject(旧对象)`；末步删除**无法纳入事务**（S3 操作不属于 MySQL 事务），属提交后 best-effort。崩溃仅两类窗口——**提交前崩**：新对象已存在但 `ver` 未翻、成无引用孤儿（重试复用同一工单 id、同 key 覆盖写自愈）；**提交后崩**：`ver` 已指新、旧对象成孤儿。两类均有界（≤1 件/失败次），且 `content/{id}/` 前缀级删除在条目下架时天然全覆盖回收。**Qdrant 侧同形**：换代删旧点（`gen < 当前`）也在事务外，崩溃残留的换代点随下次 `gen` 换代或条目删除一并清扫。**接受有界孤儿不做实时 GC**：若日后需要，存活集可由 `*_ver` 精确推导——`content/{id}/` 前缀内凡非 `cc.{cc_ver}`/`asr.{asr_ver}`/`summary.{summary_ver}` 者即孤儿，单条 `ListObjectsV2` 对账可清扫（TODO 留作运维项）。
+   * **媒体尚未传完时恢复**：记录重试把 `FAILED` 的 `MEDIA` 成员重落位 `PENDING` 重投（同文件也可在 `init` 接口续走 `FAILED→RUNNING`），读取其 `payload_json` 中的 `upload_id`，以 `ListParts` 恢复各流已完成 part（服务端权威，不在本地记 part 映射），按前述共用规则补齐缺失分片；不要求对象已合成才能续传，也不因重试从零开始。来源决定是重投 `FETCH_MEDIA` 由 Go 继续拉取，还是由浏览器继续上传。
+   * **后续处理阶段失败时恢复**：用户点击重试（该记录全部 `FAILED` 成员按输入定论重落位——有定论的 `PENDING` 重投、没定论的 `WAITING`），Go 检查该工单 `payload_json` 中所需的上游产物（`audio`/`video` 媒体流在 `upseek-perm`，`manifest_key` 等中间产物在 `upseek-tmp`）是否仍存在——**以 S3 `HeadObject` 为权威存在性检查**（`expire_at` 仅为免探测的快速估算，缺失一律按过期处理）：
+     * **仍存在（Lifecycle `3d` 有效期内）**：直接复用 `upseek-tmp` 中已有的临时产物，重落位为 `PENDING` 的成员投各自 stage 消息续跑；
+     * **tmp 产物已过期/缺失**：成员重跑时 `HeadObject` 探测缺失即从 `upseek-perm` 永久媒体重新生成（§732 自愈路径），不需要额外动作；
+     * **媒体本身缺失**（对象丢失或未完成会话已被 `AbortIncompleteMultipartUpload` 回收）：`MEDIA` 行已 `DONE` 的不归重试管——`URL_FETCH` 与手动上传均按媒体入口新派发 `{MEDIA,FRAMES,ASR,VISUAL,INDEX}`（前者重拉、后者提示重新上传），不创建新条目；`MEDIA` 行尚 `FAILED` 时 `URL_FETCH` 也可记录重试重投 `FETCH_MEDIA`。
+   * **画面分支状态**：画面路"处理中"由 `FRAMES`/`VISUAL` 工单非终态（`WAITING`/`PENDING`/`RUNNING`）状态表达；抽帧失败置 `FRAMES` 工单 `FAILED` 并记 `error_msg`。该记录重试——`manifest_key` 未生成时由 `FRAMES` 成员续跑、已生成则由 `VISUAL` 成员续跑。
+   * **重跑不摘牌（资产-工单分离的核心收益）**：对已 `READY` 的资产重跑（如升级 ASR 模型）只是同槽位追加一条新派发行（新 `task_id`，旧行原样留作履历）——**`video_item` 的就绪态全程不变**（`ver` 保持旧值），用户继续消费旧资产；新产物写独立对象（字幕按 `content/{id}/asr.{ver}.json` 命名，`ver`=新派发行 id），索引重建完成后才在同一事务中翻牌 `*_ver` 并置 `DONE`，旧对象随后删除；重跑失败只落在新派发行的 `FAILED`，线上旧资产完好无损。
+   * **翻牌序列与崩溃窗口（接受有界孤儿，一期不设专用 GC）**：发布次序恒为 `PutObject(新对象) → 索引/校验就绪 → MySQL 事务提交（翻 `*_ver` + 置 `DONE`）→ `DeleteObject(旧对象)`；末步删除**无法纳入事务**（S3 操作不属于 MySQL 事务），属提交后 best-effort。崩溃仅两类窗口——**提交前崩**：新对象已存在但 `ver` 未翻、成无引用孤儿（重试同行同键幂等覆盖，不产生新孤儿；孤儿主要来自被重跑超越的旧派生产物，由前缀对账清扫）；**提交后崩**：`ver` 已指新、旧对象成孤儿。两类均有界（≤1 件/失败次），且 `content/{id}/` 前缀级删除在条目下架时天然全覆盖回收。**Qdrant 侧同形**：换代删旧点（`task_id < 当前`）也在事务外，崩溃残留的换代点随下次重跑换代或条目删除一并清扫。**接受有界孤儿不做实时 GC**：若日后需要，存活集可由 `*_ver` 精确推导——`content/{id}/` 前缀内凡非 `cc.{cc_ver}`/`asr.{asr_ver}`/`summary.{summary_ver}` 者即孤儿，单条 `ListObjectsV2` 对账可清扫（TODO 留作运维项）。
 
 5. **归档视频下架删除规则**：
-   * **删除前置校验**：若条目存在 `PENDING`/`RUNNING` 工单（媒体传入中或任一处理任务在途），拒绝删除并返回 `409 Conflict`；`FAILED` 工单不阻塞删除，随行一并清理。
+   * **删除前置校验**：若条目存在非终态（`WAITING`/`PENDING`/`RUNNING`）工单（媒体传入中或任一处理任务在途/等输入），拒绝删除并返回 `409 Conflict`；`FAILED`/`DONE`/`CANCELLED` 工单不阻塞删除，随行级联清理。
    * **同步幂等清理顺序**：对处于终态的视频，Go 在请求内按 **“先删内嵌 Bleve 文档（`"{id}:asr"` 与 `"{id}:cc"`）$\to$ 再删 Qdrant 向量（按 `visual_model` 对应 Collection 的 `video_item_id` Filter）$\to$ 再删 S3 对象（`upseek-perm` 的 `covers/{id}.webp`、`media/{id}/` 与 `content/{id}/` 前缀下全部对象，及 `upseek-tmp` 的 `items/{id}/` 前缀下全部残留对象）$\to$ 全部成功后在同一事务中物理删除 `video_task` 与 `video_item` 行”** 的顺序同步执行。因前序删除均幂等，若中途报错 MySQL 记录仍在，再次调用即可删净。
 
 ---
@@ -174,7 +176,7 @@
    * 从 `formats[]` 中选出纯音频流（`vcodec == "none"`）和 360p 纯画面流（`acodec == "none" && height <= 360`），拿到解密后的 `googlevideo.com/videoplayback?...` 直链、`filesize` 及 `http_headers`；
    * Go 先读取 `MEDIA` 工单 `payload_json` 取 `upload_id`、经 `ListParts` 恢复已完成 part，仅对缺失 part 按 `8MB` 窗口发起 HTTP `Range: bytes=start-end`；中断恢复时跳过已完成 part。
 3. **原生字幕提取**：
-   * 从 `subtitles`（人工 CC 字幕）中提取 `vtt` / `srv3` 直链由 Go 下载解析，`PutObject` 入 `upseek-perm` 并置 `cc_ver`。
+   * 从 `subtitles`（人工 CC 字幕）中提取 `vtt` / `srv3` 直链由 Go 下载解析，`PutObject` 入 `upseek-perm`（`cc_ver` 由 `closeTask` 统一翻，worker 不直写）。
 
 ---
 
@@ -242,7 +244,7 @@
      * **失效语义（读时派生，零全表更新）**：`visual_ver > 0 && visual_model != active_model` 时对外派生 **`OUTDATED`**（`active_model` 翻回即恢复；条目从 `models` 删除 = 该空间失去编码器，等效派生 OUTDATED）。条目删除只摘编码器，Qdrant collection 数据留孤儿、手工清理，加回条目即恢复；
      * **写一致性守卫**：管理面写 `ai.visual.config` 时强制校验 `active_model ∈ models.keys()`（同文档单写天然原子，无半切态），并逐条目探活端点比对自报模型/维度与声明参数，不符即拒；
      * **`EmbeddingProvider` 退化为协议驱动接口**：按条目 `driver` 分发请求组装与 Prompt 模板，`ModelSpaceID()/Dimensions()/MaxBatchSize()` 的返回值由条目字段供给，接口不再绑定编译期选型。
-   * **字幕失效（启动自动自愈，机制不变）**：仅对两轨输入已确定的条目重建——即 **CC 与 ASR 工单均已销单**（`cc_ver`/`asr_ver` 落终态，`>0` 时对应 `content/{id}/{cc|asr}.{ver}.json` 对象就位）。此时若 `norm_version != CurrentNormVersion`，按 `cc_ver`/`asr_ver` 派生对象键从 `upseek-perm` 读取统一重建两轨并更新版本；尚有字幕工单在途的新条目继续原流水线，不在启动时抢先发布 CC。索引目录缺失时，从上述已完成条目全量重建，不依赖版本差异筛选。
+   * **字幕失效（启动自动自愈，机制不变）**：仅对 `INDEX` 节点已 `DONE` 的条目重建——若 `norm_version != CurrentNormVersion`，重跑 `INDEX`（追加单节点新派发行，各输入类型都有定论即 `PENDING`），按 `cc_ver`/`asr_ver` 派生对象键从 `upseek-perm` 读取统一重建两轨；`INDEX` 仍 `WAITING/PENDING/RUNNING` 的新条目继续原流水线，不在启动时抢先发布 CC。索引目录缺失时，从上述已完成条目全量重建，不依赖版本差异筛选。
 
 #### 3.1.4 为什么不需要额外部署独立 OCR 模型（如 PaddleOCR）？
 在设计视觉检索链路时，我们**明确不引入独立的 OCR 文字识别管线**，原因有三：
@@ -264,12 +266,12 @@
 | **多说话人准确率** | 报告评测 AISHELL-4 `cpCER` `15.83%`、播客 `cpCER` `7.37%`，结合语义上下文与音色，跨长时段说话人一致性极强 `[官方文档]` | 中文单人 CER `7.81%~9.89%` `[官方文档]`，声纹聚类在常规访谈中稳定，但对 `<1s` 极短插话偶有归属漂移 |
 | **语种覆盖** | **50+ 语种**（INTERSPEECH 2026 MLC-SLM 挑战赛 14 语第一）`[官方文档]` | SenseVoice-Small 5 语（中粤英日韩）；`paraformer-zh` **仅中文** |
 | **热词支持（Hotwords）** | **原生支持**：在 Prompt 末尾追加 `热词提示：热词1, 热词2` | `SenseVoice` **不支持**；`SeACo-Paraformer`（即 `paraformer-zh` 别名）支持 `hotword='热词1 热词2'` |
-| **本机实测裁决（RTX 5080，`EXPERIMENTS_ASR.md` §5.12）** | **590s 硬切 4 片+四级接缝合并全绿**；优化后 ~23× 实时（高密度段） | SenseVoice `vlog_doc` 36s/16.4×、字差 vs MOSS 18.2%（互搏非胜负）、**日语假名注入**新故障；Paraformer-zh 28s/21×、字差 19.4% **+ VAD 边界削字劣化 + 30 条标点垃圾段**、仅中文 |
+| **本机实测结论（RTX 5080，`EXPERIMENTS_ASR.md` §5.12）** | **590s 硬切 4 片+四级接缝合并全绿**；优化后 ~23× 实时（高密度段） | SenseVoice `vlog_doc` 36s/16.4×、字差 vs MOSS 18.2%（互搏非胜负）、**日语假名注入**新故障；Paraformer-zh 28s/21×、字差 19.4% **+ VAD 边界削字劣化 + 30 条标点垃圾段**、仅中文 |
 | **GPU 推理速度（参考值）** | H100 + SGLang/vLLM 报告 RTF 约 `0.02 ~ 0.06`（约 16x~50x 实时速度）`[官方文档]` `[待本机验证]` | GPU（A100）上 `SenseVoice-Small` 报告 RTF `0.0059`（约 169x 实时速度）`[官方文档]` |
 | **纯 CPU 推理速度（参考值）** | **较慢（受限于自回归逐 Token 生成）**：在 20 核 CPU（8 线程）上，PyTorch 参考实现 RTF 为 `1.23`，C++17 `ggml` 移植版 `moss-transcribe.cpp` 实测 RTF 为 `0.55 ~ 0.78`（即 10 分钟音频约需 6~8 分钟），且耗时随音频长度非线性增长 `[社区资料]` `[待本机验证]` | **极快（纯 CPU 友好）**：FunASR 基准测试中 8 线程 CPU 上 `SenseVoice-Small` 约 17.2x 实时速度、`Paraformer` 约 10x~21x 实时速度 `[官方文档]` `[待本机验证]` |
 | **工程集成方案** | 1. **禁止外挂外部 VAD 预先切碎音频**（会破坏跨片段的 `[S01]` 全局说话人一致性）`[官方文档]`；<br>2. 长视频需将 `max_new_tokens` 设为 `32768~65536` 防截断；<br>3. 需启用 `sdpa` 或 `flash_attention_2`。 | **统一无状态推理封装**：`FunASR (>=1.4.12)` 已内置 `MOSS-Transcribe-Diarize` Adapter，Python 推理服务在启动时按配置加载选定模型（有 GPU 环境配 `MOSS` 或 `SenseVoice/Paraformer + CAM++`），对外暴露统一的转写接口。 |
 
-**选型结论（v0.10 实测后拍板）**：**MOSS-Transcribe-Diarize 为主力引擎**——50+ 语种（vs paraformer 仅中文）、字准三家无可证优劣、崩溃模式护栏已建成且全绿、接缝合并成本已沉没；FunASR 级联（SenseVoice/Paraformer）降级为**已实测存档的备选引擎**（适用 CPU-only 部署、情绪/事件标签入索引等场景，复跑脚本 `test_sensevoice.py`），完整对照与裁决理由见 `EXPERIMENTS_ASR.md` §5.12.2。
+**选型结论（v0.10 实测后拍板）**：**MOSS-Transcribe-Diarize 为主力引擎**——50+ 语种（vs paraformer 仅中文）、字准三家无可证优劣、崩溃模式护栏已建成且全绿、接缝合并成本已沉没；FunASR 级联（SenseVoice/Paraformer）降级为**已实测存档的备选引擎**（适用 CPU-only 部署、情绪/事件标签入索引等场景，复跑脚本 `test_sensevoice.py`），完整对照与选型理由见 `EXPERIMENTS_ASR.md` §5.12.2。
 
 ---
 
@@ -296,7 +298,7 @@
 | **2. 字符归一化与繁转简**<br>*(对应 4.3.2 节)* | **`golang.org/x/text/unicode/norm`**<br>+ `//go:embed` 内嵌 OpenCC **`TSCharacters.txt` 单字表（取首候选，`map[rune]rune`）** | • `liuzl/gocc` / `longbridge/opencc` 默认 `t2s`（含 `TSPhrases.txt` 词组表）<br>• 单字等价类并查集坍缩 | **⚠️ 源码与词表实测核查（三难取舍）**：<br>1. **纯单字首候选**：实测 `發/髮→发`、`後→后`、`乾/幹→干`、`復/複→复`、`裏/裡→里`、`臺/檯/颱→台`、`係/繫→系`、`鐘/鍾→钟`、`匯/彙→汇`、`麵→面` 的首候选已收敛到同一简体字 `[源码核实]`，该转换本身保持逐字上下文无关。完整归一化还包含 NFKC 与排版规则，召回保证以 4.3 的归一化序列为准，不承诺任意原始码点切片都保留子串关系。<br>2. **为何否决“单字等价类坍缩”**：`TSCharacters.txt` 中有 71 个多候选字（含 `畫→画 划`、`像→像 象`、`鍊→炼 链`、`哩→哩 里`）`[源码核实]`，坍缩会导致简体高频字 `画=划`、`像=象`、`链=炼`、`哩=里` 合并而产生误命中。<br>3. **为何否决 `TSPhrases.txt` 词组表**：词组匹配依赖上下文边界，截断词组（如从 `今天反覆測試` 截取 `覆測`，或从 `康乾盛世` 截取 `乾盛`）会使入库与查询转换不一致，影响常见截断查询。<br>4. **边界处理**：`反覆/反复`、`計畫/计划`、`沈沒/沉没` 等用词差异自然落入第二档（如 `反复测试` 命中 `反`+`测试`，覆盖 3/4），不增加词组规则。 |
 | **3. 向量数据库与 Go 客户端**<br>*(Qdrant `v1.19.2`)* | **`Qdrant`** (`Rust` 单二进制容器)<br>+ 官方 Go SDK **`github.com/qdrant/go-client`** (`v1.19.4`，Apache-2.0) | • **`Milvus` (`v2.6.14`)**：标准 Compose 需 `standalone + etcd + minio` 3 容器，必须 `LoadCollection` 驻留内存，且旧 `milvus-sdk-go/v2` 已废弃迁入主仓库 `milvus/client/v2`<br>• **`Weaviate` (`v1.37+`)**：Go SDK `v5.7.3` 仍以 GraphQL 为主（gRPC 搜索仅标为 Experimental）<br>• **`pgvector` (`0.8`)**：需额外部署 PostgreSQL，与现有 MySQL 8.0 双栈割裂<br>• **`Chroma`**：不支持嵌套数组 Metadata 且缺官方 gRPC Go SDK | 1. **轻量零依赖**：Rust 单容器空载内存仅 `~80MB`、空载 CPU `0%`，支持 `mmap` 按需读盘与 `v1.18/v1.19` 的 Scalar/Binary/TurboQuant 4-bit 量化 `[官方文档]`。<br>2. **Filterable HNSW**：将 Payload 倒排索引直接织入 HNSW 图遍历过程，按 `creator_id / platform / pub_ts` 过滤时不掉召回率。<br>3. **原生嵌套 JSON Payload**：直接存储多时间段数组 `intervals: [{start_sec, end_sec}]`，由 Go 端通过官方 Protobuf gRPC SDK 独占读写。 |
 | **4. 对象存储客户端**<br>*(SeaweedFS S3 Gateway)* | **`aws-sdk-go-v2`** 走 S3 网关（`seaweedfs:8333`，Filer+S3 由 `weed server -filer -s3` 单进程提供） | • 标准库 `net/http` 直连 Volume/Master 裸 API（`?cm=true` `ChunkManifest` 与 `/dir/assign?count=N` 均为 SeaweedFS 私有协议，无标准化价值且需自造清单簿记） | 1. **标准化**：S3 是唯一被广泛实现的私有对象存储协议——任意 `aws-sdk` / `mc` / `rclone` 可直接读写与排障；Python 推理端取媒体用 **Presigned GET URL**，与调用云端对象存储完全同构。<br>2. **断点续传协议原生内置**：`CreateMultipartUpload → UploadPart(partNumber) → ListParts → CompleteMultipartUpload`——**分片进度由服务端权威记账**，本地 `MEDIA` 工单 `payload_json` 只留 `upload_id` 句柄与文件身份（`total_size`/`file_sha256`），已完成 part 一律以 `ListParts` 恢复、不落本地簿记；烂尾上传由 `AbortIncompleteMultipartUpload` Lifecycle 规则回收（对比：裸 API 的 `?cm=true` 要自己维护 ChunkManifest JSON）。<br>3. **TTL 声明化**：`?ttl=3d` 逐请求传参改为 Bucket 级 `LifecycleConfiguration`（`upseek-tmp` 配 `Expiration=3d` + `AbortIncompleteMultipartUpload`；`upseek-perm` 封面/头像/媒体仅配 `AbortIncompleteMultipartUpload`）。<br>4. **代价接受**：放弃裸 API 的 `/dir/assign` 批量预分配与 fid 直寻址（对象一律 `bucket+key` 寻址，`PutObject` 单次调用成本同等可忽略）。 |
-| **5. 关系型数据库访问**<br>*(MySQL 8.0)* | **`gorm.io/gorm`** (`v1.31.2`，可选配 `gorm.io/gen` `v0.3.29`) | • `entgo.io/ent`（图模型代码生成过重）<br>• `sqlc`（处理动态可选搜索过滤条件较繁琐） | 全库共 5 张表（`sys_user`、`creator`、`video_item`、`video_task`、`sys_config`——资产/工单分离：字幕大 JSON 已迁 S3 对象，`video_content` 副表取消；工单行数恒为在途+失败量，成功即删；`sys_config` 承载运行期 AI provider、平台凭据与限流旋钮）。`GORM` 支持 `AutoMigrate` 与动态条件拼接。 |
+| **5. 关系型数据库访问**<br>*(MySQL 8.0)* | **`gorm.io/gorm`** (`v1.31.2`，可选配 `gorm.io/gen` `v0.3.29`) | • `entgo.io/ent`（图模型代码生成过重）<br>• `sqlc`（处理动态可选搜索过滤条件较繁琐） | 全库共 5 张表（`sys_user`、`creator`、`video_item`、`video_task`、`sys_config`——资产/工单分离：字幕大 JSON 已迁 S3 对象，`video_content` 副表取消；工单行=派发记录常驻（建档一次建全 URL 条目 6 行/上传 5 行，重跑追加新行，完成置 `DONE` 不删）；`sys_config` 承载运行期 AI provider、平台凭据与限流旋钮）。`GORM` 支持 `AutoMigrate` 与动态条件拼接。 |
 | **6. 消息队列与任务编排**<br>*(Go 独占生产与消费)* | **`RocketMQ 5.x`** (`Apache-2.0`)<br>• Go: `github.com/apache/rocketmq-clients/golang/v5` (`v5.1.4`)<br>*(Python 仅作纯 HTTP/gRPC 推理服务，无需接入 MQ)* | • `apache/rocketmq-client-go/v2`（旧 4.x Remoting 协议）<br>• `Kafka`（分区模型不适合作分钟级单条任务流控与任意精度定时延迟重试） | **✅ 已定案（Go 单端闭环编排）**：<br>1. **Go 独占消费与编排**：由 Go 统一拉取 RocketMQ 异步解析任务、按 Batch 调无状态推理接口并直接操作 MySQL/Bleve/Qdrant，省去跨语言 MQ 回执队列。<br>2. **原生任意精度定时/延迟消息**：遇源站 `-352` 或模型 API `429` 限流时一行代码设 `DeliveryTimestamp` 指数退避重试。<br>3. **`SimpleConsumer` 背压与按 Batch 续期**：Go 的视觉/ASR 消费者使用 `Receive(1, invisibleDuration)` 控制对推理端的并发度，每算完一个 Batch 调 `ChangeInvisibleDuration` 动态续期。<br>4. **版本与容器轻量化**：Go 锁定修复了 `Sign` 空指针的 `v5.1.4`；Docker 启用 `sh mqbroker --enable-proxy`（Local 同进程模式）`[官方文档]`。 |
 | **7. 进程内 L1 缓存与并发原语** | • L1 缓存：**`github.com/maypok86/otter`**（或 `hashicorp/golang-lru/v2/expirable`）<br>• 并发：**`golang.org/x/sync/errgroup`** + **`singleflight`** + **`x/time/rate`** | **`github.com/dgraph-io/ristretto/v2`** | 实测基准表明 `ristretto` 在混合读写争用下因缓冲通道丢弃写入（drop writes），在小容量缓存（$< 10,000$ 条）上命中率显著退化；`otter`（无锁/低争用 `W-TinyLFU`）或带 TTL 的 `golang-lru/v2/expirable` 在吞吐与命中率上更稳定。并发编排与请求合并直接使用 Go 官方 `x/sync` 原语；`x/time/rate` 用于 `Extractor` 平台级与 LLM/Embedding API 客户端的出口限速（见 1.4）。 |
 | **8. Web 框架与 LLM 总结 SDK** | • Web + SSE：**`github.com/gin-gonic/gin`**<br>• LLM SDK：**`github.com/openai/openai-go/v3`** (`v3.79.0`) | `gofiber/fiber`（底层基于 `fasthttp`，不兼容标准库 `net/http` 接口与上下文） | `Gin` 兼容标准 `net/http`，写 SSE 实时进度流极简；`openai-go/v3` 原生兼容 Go 1.27，支持自定义 `BaseURL`（无缝切换通义千问 / DeepSeek API）与 `ResponseFormatJSONSchema` 结构化输出。 |
@@ -312,7 +314,7 @@
 1. **第一级（Go 进程内 `libavcodec` 零拷贝解码、手动上传音轨剥离与 $Y$ 平面像素级预去重）**：
    * **进程内解码与手动上传音轨免重编码剥离（Stream Copy）**：
      * 平台自动抓取（`URL_FETCH`）拿到的天然是分离好的 `media/{id}/audio.m4s` 与 360p `media/{id}/video.m4s`（`EXTRACT_FRAMES` 与 `TRANSCRIBE_AUDIO` 可立即并行启动）；
-     * 若为用户手动分片上传的音画合成文件（`.mp4 / .mkv`，初始仅有 `video.m4s`），则先执行 `EXTRACT_FRAMES`：Go 在解复用循环中将音频包免重编码剥离为独立 `audio.m4s`（入 `upseek-perm` 永久媒体前缀），与关键帧清单一同保存后，投递 `TRANSCRIBE_AUDIO` 与 `EMBED_VISUAL` 并行执行。无音轨也进入统一字幕处理，只将 ASR 输入视为空，不要求生成音频文件。
+     * 若为用户手动分片上传的音画合成文件（`.mp4 / .mkv`，初始仅有 `video.m4s`），`EXTRACT_FRAMES` 在解复用循环中将音频包免重编码剥离为独立 `audio.m4s`（入 `upseek-perm` 永久媒体前缀，作对称媒体件）；`TRANSCRIBE_AUDIO` 不等它——`MEDIA` 收尾即提拔，由 Go 从 `video.m4s` 即时解复用音轨落 `upseek-tmp` 供 `audio_url`（见 §493）。无音轨也进入统一字幕处理，只将 ASR 输入视为空，不要求生成音频文件。
      * 对视频流（`AVMEDIA_TYPE_VIDEO`）配置 `codecCtx->skip_frame = AVDISCARD_NONREF` 跳过非参考 B 帧，解码出原生 `YUV420P` 的 `C.AVFrame`。
    * **原位 $Y$ 平面像素级预筛（砍掉 70%~85% 静止冗余帧，0 字节拷贝、0 次 `YUV->RGB` 转换）**：
      * 在每次调用 `av_frame_unref(frame)` 之前，使用 `unsafe.Slice((*byte)(unsafe.Pointer(frame.data[0])), yStride*h)` 直接原位映射 `YUV420P` 的 **Luma $Y$（灰度亮度）平面**，依次执行三道微秒级 CPU 过滤：
@@ -329,7 +331,7 @@
      由于 $v_{i^*}$ 本身就是单张清晰真实画面的单位归一化向量（$\|v_{i^*}\|_2 = 1$），**既 100% 保留了单帧细粒度局部特征（对局部截图框选检索 `I-VG` 至关重要），又天然处于单位球面上无需二次归一化，还能自动避开镜头切换边缘带动态模糊的过渡帧**。
    * **多时间区间合并**：将该簇内所有帧的时间跨度 $[t_{i, \text{start}}, t_{i, \text{end}})$ 按相邻或间隔 $\le 1\text{s}$ 合并为连续时间段数组（允许一个代表帧挂载多个不连续的时间区间，自然压缩反复出现的机位或 PPT）：
      $$\text{intervals}_k = \big[[t_{\text{start}, 1}, t_{\text{end}, 1}], [t_{\text{start}, 2}, t_{\text{end}, 2}], \dots\big]$$
-   * **写入向量库与自动回收**：经 `sys_config` `ai.visual.config` 的 `active_model` 条目调用 provider 编码（工单 `payload_json` 快照该条目，见 3.1.3），将 $(\text{video\_item\_id}, \mu_k, \text{intervals}_k)$ 写入 Qdrant 对应空间 Collection，点 payload 附 **`gen` 代次标记**（取产出 `VISUAL` 工单 id）：重跑时新 `gen` 点先 `Upsert`、再按 `Filter(video_item_id ∧ gen < 当前)` 删除旧点——**旧向量在重跑全程可检索，换代窗口仅为收尾的删旧动作**，与字幕路"新对象+版本戳翻牌"同语义；全部点替换完成后置 `visual_ver = gen` 并销单。`upseek-tmp` 中的暂存对象在 Lifecycle `3d` 有效期内保留供重跑复用，到期自动回收（详见 4.5）。
+   * **写入向量库与自动回收**：经 `sys_config` `ai.visual.config` 的 `active_model` 条目调用 provider 编码（工单 `payload_json` 快照该条目，见 3.1.3），将 $(\text{video\_item\_id}, \mu_k, \text{intervals}_k)$ 写入 Qdrant 对应空间 Collection，点 payload 附 **`task_id` 版本戳**（取该次派发行 id）：重跑时新派发行的点先 `Upsert`、再按 `Filter(video_item_id ∧ task_id < 当前)` 删除旧点——**旧向量在重跑全程可检索，换代窗口仅为收尾的删旧动作**，与字幕路"新对象+版本戳翻牌"同语义；全部点替换完成后投 `TASK_DONE`；编排消费者置 `visual_ver = 该派发行 id` 并置 `VISUAL` 行 `DONE`。`upseek-tmp` 中的暂存对象在 Lifecycle `3d` 有效期内保留供重跑复用，到期自动回收（详见 4.5）。
 
 ---
 
@@ -337,8 +339,8 @@
 
 1. **为什么不论有无 CC 字幕，默认都跑自建 ASR 并独立存储？**
    * **平台 CC 字幕（`cc_ver` 所指对象）与自建 ASR（`asr_ver` 所指对象）性质不同、高度互补**：
-     * **平台 CC 字幕**：若视频存在原生 CC 字幕，在 `FETCH_MEDIA` 阶段即可拉取并以 `content/{id}/cc.{task_id}.json` 落 `upseek-perm`（人工校对的词汇准确，但**完全没有说话人声纹标签 `[S01] / [S02]`**，且部分视频的 CC 轨实为 BGM 歌词轨、后期吐槽注释或外语翻译轨）；
-     * **自建 ASR（`FunASR / MOSS`）**：**有音频时不因存在 CC 而跳过 ASR**，使用 `creator.name + tags_json` 热词，产出匿名说话人代号与毫秒时间戳，独立落 `content/{id}/asr.{task_id}.json` 并置 `asr_ver`；无音轨或无语音时**空轨不落盘**、`asr_ver` 置 `0`（重跑置空删旧对象）。随后在 `TRANSCRIBE_AUDIO` 中将两轨统一更新到 Bleve 并更新 `norm_version`，两份数据不互相覆盖。
+     * **平台 CC 字幕**：若视频存在原生 CC 字幕，在 `FETCH_MEDIA` 阶段即可拉取并以 `content/{id}/cc.{ver}.json` 落 `upseek-perm`（人工校对的词汇准确，但**完全没有说话人声纹标签 `[S01] / [S02]`**，且部分视频的 CC 轨实为 BGM 歌词轨、后期吐槽注释或外语翻译轨）；
+     * **自建 ASR（`FunASR / MOSS`）**：**有音频时不因存在 CC 而跳过 ASR**，使用 `creator.name + tags_json` 热词，产出匿名说话人代号与毫秒时间戳，独立落 `content/{id}/asr.{ver}.json` 并置 `asr_ver`；无音轨或无语音时**空轨不落盘**、`asr_ver` 置 `0`（重跑置空删旧对象）。随后在 `BUILD_INDEX` 中将两轨统一更新到 Bleve 并更新 `norm_version`，两份数据不互相覆盖。
 2. **单 Bleve 索引内按 `track` 字段标记双轨独立文档（共享全库 IDF 基数，绝不跨轨缝合）**：
    * **单索引双轨独立文档**：ASR 与 CC 字幕对象写入同一个内嵌 Bleve 索引实例 `./data/bleve/subtitles_v{norm_version}.bleve`，Document ID 分别为 `"{video_item_id}:asr"` 与 `"{video_item_id}:cc"`，并通过 `track` 字段（`"asr"` 或 `"cc"`）标记轨来源。
    * **为什么同库按 `track` 标记比拆成两个独立目录更合理？**
@@ -377,7 +379,7 @@
 
 #### 4.3.3 索引结构
 * `g1` / `g2` / `g3` 三个字段：分别存储序列中每个位置起始的 1/2/3-gram 及其位置（含偏移），不区分字符类型。
-* n-gram 只是查找的加速路径，不是语义单位。只存 `g1`（单字 + 位置）在逻辑上已足以判定任意子串；`g2`/`g3` 把相邻关系预先物化，换取更短的倒排表和更有区分度的粗召回。
+* n-gram 只是查找的加速路径，不是语义单位。只存 `g1`（单字 + 位置）在逻辑上已足以判定任意子串；`g2`/`g3` 把相邻关系预先算好，换取更短的倒排表和更有区分度的粗召回。
 * **分词器实现（`blevesearch/bleve/v2`）**：
   * 自定义 20 行的 `RuneNGramTokenizer{N: n}`（实现 `analysis.Tokenizer` 接口），将归一化字符串转为 `[]rune`，对每个下标 $i \in [0, L-n]$ 输出 `Position = i + 1` 的 Token，并在字段映射上开启 `IncludeTermVectors = true` `[源码核实]`。（注：**严禁**使用 Bleve 内置的 `single` + `analysis/token/ngram` TokenFilter，因内置 Filter 会将所有子 n-gram 的 `Position` 全部赋为父 Token 的 `1` `[源码核实]`）。
 
@@ -467,33 +469,36 @@
 
 ### 4.5 异步解析流水线、RocketMQ 5.x 编排、S3 暂存与进度可视化
 
-长视频解析链路横跨外部平台拉流、FFmpeg 解码抽帧、GPU 批量编码、ASR 转写、Bleve/Qdrant 建索引与 LLM 总结。为防止中途异常（GPU OOM、网络抖动、进程重启）导致任务从头重跑并触发 B 站/YouTube `-352` 风控，系统采用 **“`video_task` 工单驱动的并行分支 + RocketMQ 5.x + S3 永久媒体（`upseek-perm`）与 `upseek-tmp` 暂存 + SSE 实时进度推送”** 架构：**资产就绪态（`video_item.*_ver`：`>0`=READY、`0`=NONE，值即产出工单 id/对象名版本号）与作业执行态（`video_task` 行的 `PENDING/RUNNING/FAILED` + `payload_json` 断点负载）彻底分离**，任务跑完即销单并原子翻牌资产版本戳：
+长视频解析链路横跨外部平台拉流、FFmpeg 解码抽帧、GPU 批量编码、ASR 转写、Bleve/Qdrant 建索引与 LLM 总结。为防止中途异常（GPU OOM、网络抖动、进程重启）导致任务从头重跑并触发 B 站/YouTube `-352` 风控，系统采用 **“`video_task` 工单驱动的并行分支 + RocketMQ 5.x + S3 永久媒体（`upseek-perm`）与 `upseek-tmp` 暂存 + SSE 实时进度推送”** 架构：**资产事实（`video_item.*_ver` 三值：`NULL`=未判定、`0`=终态NONE、`>0`=存在且值=产出任务行 id）与作业执行态（`video_task` 行的 `WAITING/PENDING/RUNNING/FAILED/DONE/CANCELLED` + `payload_json` 断点负载）彻底分离**，任务跑完置 `DONE` 并原子翻牌资产事实戳：
 
 这里的 **Broker 就是 RocketMQ 服务端的消息存储与投递组件**，不是新增业务服务。MQ 的核心用途是按网络、CPU、GPU/API 资源拆分并发阀门、缓冲阶段间速率差，并提供独立重试边界；不要求每个数据库或索引操作都拆成消息。一期通过阶段幂等、发送失败报错重试及用户手动重试完成演示闭环，不额外引入事务消息或独立 Outbox 系统。
 
-入库或阶段衔接时消息发送失败，将对应 `video_task` 工单置 `FAILED` 并记 `error_msg`，允许用户重试已有条目（工单置回 `PENDING` 并重投），不重复建档。这里不承诺跨存储 Exactly-Once，任务按可重复执行设计。
+入库或阶段衔接时消息发送失败，将对应 `video_task` 工单置 `FAILED` 并记 `error_msg`——**须按 `task_id` 对仍 `PENDING` 的行条件更新**：发送失败是模糊结果，消息可能实际已到、行已被认领 `RUNNING`，无条件覆盖会误杀在跑任务；已被认领的跳过（消息到了、行自会跑完）。允许用户重试已有条目（该记录 `FAILED` 成员按定论重落位并重投），不重复建档。这里不承诺跨存储 Exactly-Once，任务按可重复执行设计。
 
-**MySQL↔MQ 一致性模型（工单行即事实上的 Outbox）**：次序恒为**先 DB 提交、后投递**——消息绝不会指向不存在的工单，已提交的欠账不会因回滚蒸发；`PENDING` 工单行 = "欠下游一次执行"的权威记录，消息只是唤醒提示。**启动对账（规范）**：Go 启动时 `SELECT * FROM video_task WHERE status='PENDING'` 全量重投对应消息——消息 at-least-once 幂等（重复到达由 `uk_video_task` 认领检查跳过），以此覆盖"提交后、投递前"进程崩溃导致的 PENDING 丢消息窗口。**TODO**：`idx_stall` 判定从 `RUNNING` 扩到 `PENDING`（超阈值重投消息而非置 `FAILED`——欠账仍在只是无人被叫醒），可再兜住"投递返回成功但 Broker 侧丢失"的更窄窗口。
+**MySQL↔MQ 一致性模型（工单行即事实上的 Outbox）**：次序恒为**先 DB 提交、后投递**——消息绝不会指向不存在的工单，已提交的待跑行不会因回滚蒸发；`PENDING` 工单行 = "就绪待跑、差一次执行"的权威记录，消息只是唤醒提示。**启动对账（规范）**：Go 启动时 `SELECT * FROM video_task WHERE status='PENDING'` 全量重投对应消息——消息 at-least-once 幂等（重复到达由 `status='PENDING'` 条件 CAS 认领跳过），以此覆盖"提交后、投递前"进程崩溃导致的 PENDING 丢消息窗口。**唯一豁免：`ingest_mode='FILE_UPLOAD'` 条目的 `MEDIA PENDING` 行**——它由 `init` HTTP 驱动、本就没有对应 MQ 消息，重投会让 `FETCH_MEDIA` 消费者对着上传条目去拉源站（语义全错）；对账按 `task_type`+`ingest_mode` 过滤。**TODO**：`idx_stall` 判定从 `RUNNING` 扩到 `PENDING`（超阈值重投消息而非置 `FAILED`——就绪行还在只是没人被叫醒；同样豁免 `FILE_UPLOAD` 的 `MEDIA`，否则等传行永远"超时"被误投），可再兜住"投递返回成功但 Broker 侧丢失"的更窄窗口。
 
-**工单状态机（`video_task.status` 三态 + 销单，成功不是状态而是删行）**：状态集仅 `PENDING | RUNNING | FAILED`，进度粒度不下放——`status` 只表达"谁在负责"，进度全在 `payload_json` 句柄与 S3 服务端状态。迁移驱动分布式落在五方、全部由行级仲裁串行：① **认领**（`PENDING→RUNNING`）：消费者按 `stage→task_type` 映射对工单集合做条件更新 `WHERE status='PENDING'`，重复消息撞键即弃；MQ 租约过期重投时 `RUNNING` 行视为**接管**（`invisibleDuration` 失效即原持有者已死，接管方按 `payload_json` 断点续跑，不跳过等停滞扫描）；`upload/init` 为特例——浏览器上传不经 MQ，HTTP 路径直置 `RUNNING`。② **收尾**（`RUNNING→删行`）：认领消费者在事务内翻 `*_ver`+删当前单+插后继单，下游阶段由此被点燃。③ **失败**（`RUNNING→FAILED`）：四路殊途同归——消费端自报错误、`attempt` 超限、停滞扫描（`RUNNING && updated_at>1h` 惰性）、DLQ 接管，均置 `FAILED`+`error_msg`。④ **重试**（`FAILED→PENDING`）：仅用户触发（重试按钮/`init` 接管），随后重投消息。⑤ **唤醒**（非状态迁移）：启动对账与 PENDING 清扫（TODO）只把欠账重投为消息，不碰状态。
+**工单状态机（`video_task.status` 六态，行=一次派发、常驻作履历、全终态记录可整体清理）**：状态集 `WAITING | PENDING | RUNNING | FAILED | DONE | CANCELLED`，进度粒度不下放——`status` 只表达"这次派发处于什么位置"，进度全在 `payload_json` 句柄与 S3 服务端状态。**行 id（自增）即该次派发的版本戳**：`*_ver` 存它、终产物键 `asr.{id}.json` 用它、tmp 产物 `t{id}/` 前缀隔离它；**`group_id` = 组内首行（入口行）`id`（首行自指，建行事务内插首行后回填自身）**，同批派发行聚合为一条任务记录。**槽位当前行** = 同 `(video_item_id, task_type)` 中 `max(id)` 的行；不变量：同槽位至多一行非终态（被新派发超越的旧行恒为终态 `DONE`/`FAILED`/`CANCELLED`）。迁移驱动各方、全部由条目行锁串行：① **建行/新派发**（条目行锁事务内追加行——入库建全/重跑/`init` 换源/`SUMMARY` 触发同一机制）：入库按来源类型一次建全——URL 条目 `MEDIA`/`CC` 落 `PENDING`（无输入），`FRAMES`/`ASR`/`INDEX`/`VISUAL` 落 `WAITING`；上传条目无 `CC` 节点（共五行）。建行前先查：**作用域内任一槽位当前行非终态（`WAITING`/`PENDING`/`RUNNING`）→ `409`——任务冲突不新建，派发不触碰旧行**；槽位当前行终态（`DONE`/`FAILED`/`CANCELLED`）或无行（历史已清理）→ 追加新行。旧任务未收尾想放行：先取消其记录再派发——组合在界面层完成，引擎各操作互不相干。新行落位：其全部输入类型都有定论（查法同④）→ `PENDING`，否则 `WAITING`；同批行 `group_id` = 首行 id。`SUMMARY` 唯一懒建行（触发即单节点新派发）。② **认领**（`PENDING→RUNNING`，worker 执行）：纯 CAS 条件更新，**claim 不验依赖**——`PENDING` 的语义即"依赖已清、就绪待跑"；重复消息撞键即弃；MQ 租约过期重投时 `RUNNING` 行视为**接管**（`invisibleDuration` 失效即原持有者已死，接管方按 `payload_json`+产物探测断点续跑）；`upload/init` 为特例——HTTP 路径直置 `RUNNING`。③ **完工上报**（worker→master）：worker 干完投 `TASK_DONE`（载荷 `{video_item_id, task_type, task_id, error?}`——`task_id` 精确指认被认领的那行，`error` 非空即自报失败走⑤，`FETCH_MEDIA` 消费者持 `MEDIA`/`CC` 两节点需子任务级上报）后 ACK；worker 自身零 DB 提交。④ **收尾**（`RUNNING→DONE`，master `CG_GO_ORCH` 或 HTTP 路径内联 `closeTask`）：事务内先锁 `video_item` 行（翻 `*_ver` 顺带或显式 `FOR UPDATE`，统一串行化并发收尾）→ 翻 `*_ver`（`NULL→task_id`/`NULL→0`/`旧值→新task_id`）→ 本行 `→DONE` → 对每条出边子节点查它要的每份输入（查**本记录内的输入成员行**；输入类型在本记录无成员则该路输入只读 `ver` 事实、恒有定论）：某输入成员 `WAITING`/`PENDING`/`RUNNING` 即**等**；某输入成员 `FAILED`/`CANCELLED` 即本行 `FAILED`——失败即定论且**本记录内传染**（`CANCELLED` 防御性并入失败分支：被砍的输入同样给不出产物；记录级取消本就原子置全部非终态成员 `CANCELLED`，子行同被砍、此分支正常不可达。它记录的 `FAILED`/`CANCELLED` 行对本文只是终态历史、不传染），产物在残缺输入下算的不算数、不存在"残轨 `DONE`"；输入成员全 `DONE` 即**全有定论** → `WAITING→PENDING` 并投其 stage 消息。**缺席与失败是两回事**：输入类型无成员或 `ver` 判定没有 = "确定没有"照常取用，输入 `FAILED` = "做过但砸了"直接挂。都有定论后按 `ver` 事实取用：`>0` 照用、`0`/`NULL`=没有这路输入。**可推出一个结构性事实：等待中的步骤，它等的"还在做的输入"恒落在本任务内**——某输入类型还没定论 ⟹ 派发它的那条任务里必带着等它的下游步骤（派生闭包同批建行）⟹ 该下游槽位被占，别的任务建不出同类型行；故"等别的任务的活"在可达状态下不存在（实现按类型读当前行即可，行为与"只等本任务上游"等价）；未入组的输入类型执行期读 `ver` 事实。输入全有定论即提拔——无原料可吃的（如 `INDEX` 两轨全空）照常 `DONE` 不建空档，不设"没活可干"特例。**零建行、零删行**；幂等——指定 `task_id` 行已 `DONE` 即跳过，迟到 done 落到非 `RUNNING` 行一并丢弃。⑤ **失败**（`RUNNING→FAILED`；DLQ 另有 `PENDING→FAILED` 断循环边，见 §501）：四路殊途同归——自报错误（`TASK_DONE` 带 `error` 字段，worker 零 DB 提交只能经事件上报）、`attempt` 超限、`MEDIA` 传输停滞扫描、DLQ 接管，均置 `FAILED`+`error_msg`；置 `FAILED` 后在同一条目行锁事务内按④查子节点——**失败即定论且带传染**：出边子节点里有它做输入的，本行直接 `FAILED`，传染沿出边递归（被标 `FAILED` 的行同样去查它的子节点）。⑥ **重试**（对任务记录触发，记录级动词）：前置——**记录有 `FAILED` 成员、不含 `CANCELLED` 成员，且 `FAILED` 成员仍为各自槽位当前行才可重试**：无 `FAILED` 无活可复；含 `CANCELLED` 即已作废翻篇，重试只复活失败行会造成半截复活（产物出来、被取消的下游永远缺）；成员已被新派发超越则该记录已翻篇、活在新派发那条记录上——重试旧行会让同槽位出现两行非终态、两笔派发赛跑覆盖 `ver`，违反槽位不变量（`409`，操作新记录）；想重来走条目重做建新记录；该记录全部 `FAILED` 成员**先上游后下游**逐个按输入定论重新落位（查法同④）——次序承载语义：先落下游则它查到上游还是 `FAILED` 会跟着留 `FAILED`，先翻回上游为排队中，下游才落 `WAITING` 等它——输入还没定论 → `WAITING`、都有定论 → `PENDING` 重投；同一笔活**同派发同行续跑**（行 id 不变、`ver` 仍是它、`t{id}/` tmp 前缀与终产物探测天然续跑断点），清 `error_msg`、`retry_count++`。**不变量：重试跑完后记录与一次跑成功的记录同态**——输入失败的下游也是 `FAILED`，一起被重落位兜住，天然无残轨（`DONE` 成员恒建立在健康输入上，永不被打回）。要放弃这笔活重派走新派发（见下段）。⑦ **取消**（记录级原子操作，用户/运维对一条任务记录触发）：该记录全部非终态行一次置 `CANCELLED`——`WAITING`/`PENDING` 直置；`RUNNING` 标记后 worker 于分片/段/批断点查行状态见 `CANCELLED` 即停手（协作式早退为省资源优化，基础语义=标记+迟到结果丢弃），`upseek-tmp` 残留交 Lifecycle、`MEDIA` 会话 `AbortMultipartUpload`、迟到 done 被④丢弃；`*_ver` 保持 `NULL`（这份产物从未产出，不写 `0` 谎报）。**无阶段级取消——行只被自己记录的操作触碰（取消/重试/清除）**；等待中的步骤所等的"还在做的输入"在可达状态下恒为本记录成员（见④结构性事实），不存在跨记录等待。`CANCELLED` 终态不适用重试（复活=新派发）、含 `CANCELLED` 成员的记录整体不可重试（见⑥）、不阻塞删除/重跑/触发。⑧ **唤醒**（非状态迁移）：启动对账（PENDING 清扫，TODO）只把 `PENDING` 就绪行重投为消息——`WAITING` 行的唤醒由上游收尾的提拔承担，永不进对账；`FILE_UPLOAD` 的 `MEDIA PENDING` 由 `init` 驱动无消息可投，对账豁免（见 §478）。**历史清理**：以整条记录为粒度——记录全部成员终态即整体删除（与"清除"动词同口径）。不设逐行清理：本记录 `FAILED` 输入成员若先被删，等待行会把"做过但砸了"误读成"没这份输入"而提前动工；整条终态记录里已没有还在读的等待行，它记录的查法又只读本记录成员，删除无影响。
 
-**条目内并发安全（四道机制合成）**：claim CAS 吞重复消息；`uk_video_task` 使同型工单结构互斥；每类工单有且仅有一个生产阶段且"销单+插单同事务"（无并发建单窗口）；`video_item` 上的并发 UPDATE 列不相交（`asr_ver`/`norm_version` vs `visual_ver`）由行锁串行。产物侧同形隔离：`FRAMES`/`VISUAL` 写 `items/{id}/`+Qdrant、`ASR` 写 `content/{id}/asr.*`+Bleve，落点零重叠。**已知残窗**：`SUMMARY` 插入与条目 `DELETE` 竞态可产生无父行孤儿工单（全库无 FK，INSERT 不校验 `video_item` 存在）——闭法为触发时校验父行存在或挂"无父行工单"对账清扫（TODO）。
+**条目内并发安全（四道机制合成）**：claim CAS 吞重复消息；同槽位至多一行非终态的不变量由派发入口在条目行锁事务内先查后建保证（作用域任一槽位非终态即 `409`）；节点存在性在建档事务一次建全（收尾只做 `DONE`+提拔，无并发建单窗口）；`video_item` 行锁串行化全部收尾/新派发/取消事务（含无 ver 节点，统一先锁后判）。产物侧同形隔离：`FRAMES`/`VISUAL` 写 `items/{id}/`+Qdrant、`ASR`/`CC`/`SUMMARY` 写 `content/{id}/`、`INDEX` 写 Bleve，落点零重叠。**已知残窗**：`SUMMARY` 插入与条目 `DELETE` 竞态可产生无父行孤儿工单（全库无 FK，INSERT 不校验 `video_item` 存在）——闭法为触发时校验父行存在或挂"无父行工单"对账清扫（TODO）。
 
-**工作流图结构声明式化（`taskGraph` 边表 + `closeTask` 共享收尾函数）**：迁移原子性要求"销单+插后继"必须与 `*_ver` 翻牌同事务——故**收尾只能由认领 worker 在自己事务内做，不可外移给独立 orchestrator**（独立调度器会切断事务边界，把"提交↔通知"缝隙重新引入）。但 **DAG 结构从代码提为数据**：Go 侧集中维护 `taskGraph` 边表（`MEDIA→{FRAMES,ASR}`、`FRAMES→{VISUAL}`、其余为空）+ 边谓词；worker 收尾统一调 `closeTask(tx, taskRow)`——翻 `*_ver`、销当前单、按边表对后继做 `depsCleared` 判定后插入、提交后投递。**菱形依赖的汇合协议（后到者点火）**：多上游后继以 `NeedsAll` 边谓词声明；上游各自收尾事务中先执行 `*_ver` UPDATE（`video_item` 行锁天然串行化并发收尾事务）、再查其余上游工单是否已清，仅最后提交者观察到全部上游销单并插入后继——恰好一击，不双插不漏插。**否决回执驱动迁移**：worker 完成后投"完成回执"由主服务推进状态机，将把一条"提交↔投递"边变成两条（一致性窗口翻倍）且解不掉任何实质耦合——worker 与迁移同进程同库，回执只在执行方不能持有迁移事务时才是正确机制（即 §610 已否决的 `UPSEEK_AI_CALLBACK` 形态）。
+**编排消费者（master，`CG_GO_ORCH`）——图迁移的单点执行者**：worker 干完只投 `TASK_DONE` 事件，**不碰图边、零 DB 提交**；master 消费 done 事件——`error` 非空走 §479⑤ 失败路径（同一条目行锁事务内置 `FAILED`+`error_msg`+传染子节点），`error` 空执行 `closeTask(tx, taskRow)`——**幂等**：行非 `RUNNING` 即丢弃（`DONE` 重复、`FAILED`/`CANCELLED` 行迟到 done 一并安全，同 §479④）。事务内：先锁 `video_item` 行（翻 `*_ver` 顺带或显式 `FOR UPDATE`——**凡收尾事务一律加行锁**，`FRAMES` 这类无 `ver` 节点同规，否则两个无 ver 上游并发收尾互看未清会丢提拔）→ 翻 `*_ver`（值=该次派发的 `task_id`）→ 本行 `→DONE` → 对每条出边子节点查其**各输入类型都有定论**（查法同 §479④；输入按 `ver` 事实取用；历史旧行恒终态不参与检查）则 `WAITING→PENDING` 并投递——因冲突门禁，"还在做的输入"在可达状态下恒为本任务步骤（见 §479④ 结构性事实）。`taskGraph` 边表静态声明：`MEDIA→{FRAMES,ASR}`、`FRAMES→VISUAL`、`{ASR,CC}→INDEX`（双轨索引为本管线唯一菱形汇合点——`{ASR,CC}` 的两次 done 由行锁串行，后到者观察另一侧 `DONE` 恰好提拔一次）；DAG 实例由建档建行与状态承载，`close` 对"图长什么样"是盲的。**崩溃语义复用现有全套**：worker 干完未及投 done→`RUNNING` 租约过期重投→接管方按产物探测发现终产物已齐→补投 done（产物即完成证明，无需 `done_at`）；master 提交后未及投递→`PENDING` 启动对账（提拔 `WAITING→PENDING` 在同事务，不会遗留"前驱已 DONE 但子仍 WAITING"）；done 消息毒化→`%DLQ%` 同规则接管。**扩缩容零特判**：master 只是普通消费组，N 实例由 Broker 分摊 done 事件，无单例选举；HTTP 路径收尾直连同一 `closeTask`（`upload/complete` 需同步返回就绪态），图权威仍在同一处代码。worker→done→master 仍是"先 DB 提交、后投递"——commit→dispatch 边仅 master 收尾一条。
+
+**新派发与重跑语义（追加派发 + 调度依赖/派生依赖两类关系分离）**：调度依赖（`taskGraph` 边=谁等谁，管 `WAITING→PENDING` 提拔）与**数据派生依赖**（谁的产物是谁的函数，管失效级联）是两个关系——本管线每条边恰好两者皆是（`{ASR,CC}→INDEX` 拆出后两关系重合），但 `SUMMARY` 这类**手动节点数据派生而调度不入图**（不入自动管线、永不级联）。**两个操作平面不交叉**：**条目/产物面**动作（建档、重做某产物、`init` 换源、触发导读）落**新派发、新记录**；**任务记录面**动词（重试=`FAILED` 成员按输入定论重落位续跑、取消=记录未完成行全标死、清除=删除整条终态记录）**永不建行**。"重跑"不是记录上的操作，是产物面"再做一份"的动作名——是不是重跑看 `ver` 事实（该产物有/没有/未定），与行状态无关。**新派发定义**：`set = {入口} ∪ 派生闭包(入口)`（沿派生边传递闭包——下游产物以入口产物为原料，入口换代则下游必重做；调度边与 `SUMMARY` 等手动节点不涉）。产物级入口集：转写→{ASR,INDEX}、字幕→{CC,INDEX}、索引→{INDEX}、画面向量→{VISUAL}、导读→{SUMMARY}、媒体重拉/重传→{MEDIA,FRAMES,ASR,VISUAL,INDEX}（`CC` 独立分支不涉；`FRAMES` 无产物不入入口集）。入口呈现：六个产物级入口收在详情页"重做"弹窗里，不铺常驻按钮。执行：事务内先锁 `video_item` 行（与收尾/取消串行）→ **门禁：`set` 内任一槽位当前行非终态（`WAITING`/`PENDING`/`RUNNING`）即 `409`——任务冲突不新建** → 通过则对 `set` 内各类型追加新行（新 `task_id`），新行 `status := 任一输入类型还没定论 → WAITING | PENDING`，同批 `group_id` 聚合（组内首行=入口行），新 `PENDING` 行投消息；级联由 close 的提拔自序推进。`ver` 在新派发落地前保持旧值（旧资产持续可读，不摘牌）。**`SUMMARY` 与失效**：导读对象内嵌 `{src_asr_ver, src_cc_ver}` 快照，前端比快照与当前 `ver` 展示"可重新生成"提示——纯展示级派生，重生成=用户再触发重跑 `SUMMARY`。
 
 #### 4.5.1 RocketMQ 5.x、Go 总控编排与 Python 纯无状态推理服务的职责边界
 1. **Go 独占任务消费与存储编排，Python 仅作 100% 纯粹的无状态推理服务（Inference Server）**：
    * **Python 推理端 (`python/`)**：**不连接 RocketMQ、不连接 MySQL / Redis / Bleve / Qdrant**，不包含任何业务状态机逻辑。仅对外暴露无状态的 **Embedding 推理接口**与 **ASR 转写接口**（与云端在线模型 API 完全同构）。
    * **Go 核心后端 (`golang/`)**：作为**唯一的 RocketMQ 生产者与消费者**，独占全部业务编排与持久化存储访问：
-     * 消费 `FETCH_MEDIA`：认领该条目 `MEDIA`（`RUNNING`）与 `CC` 两张工单；调 `Extractor` 拉取封面（`PutObject` 入 `upseek-perm` 永久 `cover_key`；创作者 `avatar_key` 为空时一并拉取转存头像）、拉取原生 CC 字幕（登录态读 `sys_config` `extractor.bilibili.sessdata`，**可空**——为空则按无登录态抓取，CC 缺位属预期形态；有 CC 则 `PutObject` 至 `content/{id}/cc.{task_id}.json` 置 `cc_ver` 销 `CC` 单，无则 `cc_ver` 置 `0` 销单（重跑置空删旧对象），仅接口异常才置 `CC` 单 `FAILED`）、按 `8MB Range` 逐 part 拉流经 S3 Multipart 写入 `upseek-perm`（`upload_id` 等句柄记 `MEDIA` 单 `payload_json`）；
-     * 消费 `EXTRACT_FRAMES`：认领 `FRAMES` 工单；Cgo `libavcodec` 零拷贝映射 $Y$ 亮度平面预筛，将留下的 30~80 张关键帧 `PutObject` 写入 `upseek-tmp`（`cover_key == ''` 时统一取首张非黑屏关键帧生成永久封面入 `upseek-perm`——含源站封面缺失的兜底；若为手动上传的音画合成文件，另将 `AVMEDIA_TYPE_AUDIO` 音轨包 Stream Copy 剥离为独立的轻量音频流对象）；
-     * 消费 `TRANSCRIBE_AUDIO`：认领 `ASR` 工单；有音频时提取热词调用 Python ASR（>600s 按 TBD-10 分段，段结果落 `items/{id}/asr/{idx}.json`），无音轨/无语音则空轨不落盘；非空终稿 `PutObject` 至 `content/{id}/asr.{task_id}.json` 后在一个 `bleve.Batch` 中更新两轨的非空文档、删除空轨旧文档，再同事务置 `asr_ver`（`cc_ver` 已于 `FETCH_MEDIA` 落定）、更新 `norm_version`、销 `ASR` 单。字幕内容更新时同步失效缓存与已有导读，见 1.5；
-     * 消费 `EMBED_VISUAL`：认领 `VISUAL` 工单；读 `sys_config` `ai.visual.config` 取 `active_model` 条目并**快照进 `payload_json`**（`{space, driver, endpoint, dim, batch_size}`，防任务中途切活跃导致批间混入不同空间）；Go 按条目 `batch_size`（本地 GPU 为 32 张/批，百炼 API 为 10 张/批）经 `driver` 分发的 `EmbeddingProvider` 拿到向量，在 Go 进程内保存 Batch 分片、调 `ChangeInvisibleDuration` 续期、推 SSE 进度，全部 Batch 完成后**直接在 Go 内存中执行高阈值 Medoid 代表帧折叠与 `intervals` 合并（几十个向量算余弦点积耗时 `< 0.1ms`）**并批量 `Upsert` 到该空间 Collection、按 `gen` 换代删旧点；
-     * 消费 `GENERATE_SUMMARY`（用户按需触发，认领 `SUMMARY` 工单）：按 `cc_ver`/`asr_ver` 派生对象键从 S3 读取双轨字幕，连同 `creator.name + title + description` 调 `ai.llm.config` 的 `active_model` 条目（driver/endpoint/credential）生成 `{"overall_summary","chapters","speaker_map"}` 单一产物，`PutObject` 至 `content/{id}/summary.{task_id}.json`，同事务置 `summary_ver` 并销单。
-   * **同步幂等下架删除（无需绕行 MQ）**：删除归档视频（仅允许删除无 `PENDING/RUNNING` 工单的条目，否则返回 `409 Conflict`）由 Go 在 HTTP 接口内直接同步幂等执行：**先依次删除内嵌 Bleve 索引文档（`"{id}:asr"` 与 `"{id}:cc"`）、Qdrant 向量（按 `video_item.visual_model` 对应 Collection 的 `video_item_id` Filter 删除）及 S3 对象（`covers/{id}.webp`、`media/{id}/`、`content/{id}/` 与 `upseek-tmp` 的 `items/{id}/` 前缀下全部残留对象），全部成功后再同一事务物理删除 `video_task` 与 `video_item` 记录**（因前序删除均幂等，若中途报错 MySQL 记录仍在，再次请求即可完整清理）。
-2. **`SimpleConsumer` 算力背压与续期**：Go 的 `EMBED_VISUAL` 和 `TRANSCRIBE_AUDIO` 消费者使用 `SimpleConsumer` 控制并发度；处理期间定期调用 `ChangeInvisibleDuration`，不要求等待一次长 ASR 或视觉 Batch 完成后才续期。阶段结果落库、后继消息发送成功后 ACK；重投时复用已完成产物，不重复计算，但仍需完成后继消息投递。
-3. **定时退避与重试上限**：遇到源站 `-352` 或模型 API `429` 时，可投递带 `DeliveryTimestamp` 的延迟消息。应用按 `attempt` 控制重试上限，超过上限主动置对应工单 `FAILED` 并记 `error_msg`，由用户手动重试或补传；应用新发消息的次数不等于 Broker 原生重投次数，不声称自动进入 DLQ 就会自动修改工单状态。
-4. **DLQ 兜底接管**：Go 为各消费组订阅 `%DLQ%` 死信 Topic；对 Broker 重投超限（如消费者反复死在同一条消息处理中途，`attempt` 来不及自增）的死信，按 `video_item_id` + 消息 `stage` 映射的 `task_type` 定位工单置 `FAILED` 并记 `error_msg = 'dead_letter'`（`FETCH_MEDIA` 映射 `MEDIA`/`CC` 两行时置仍在 `RUNNING` 者，均不在则置 `MEDIA`），之后走正常手动重试——避免工单永久停在 `RUNNING` 且条目无法删除。
+     * 消费 `FETCH_MEDIA`：认领该条目 `MEDIA`（`RUNNING`）与 `CC` 两张工单；调 `Extractor` 拉取封面（`PutObject` 入 `upseek-perm`；创作者 `avatar_key` 为空时一并拉取转存头像；封面/头像键挂本行负载经 `closeTask` 回填 `video_item.cover_key`/`creator.avatar_key`——worker 零 DB 提交不直写）、拉取原生 CC 字幕（登录态读 `sys_config` `extractor.bilibili.sessdata`，**可空**——为空则按无登录态抓取，CC 缺位属预期形态；CC 子任务与媒体传输各完工即投 `TASK_DONE`——由编排消费者置 `cc_ver`/`media_ver` 并置 `DONE`（有 CC 则对象落 `content/{id}/cc.{ver}.json`、无则 `cc_ver` 置 `0`、重跑置空删旧对象、仅接口异常才置 `CC` 单 `FAILED`，语义同 1.5））、按 `8MB Range` 逐 part 拉流经 S3 Multipart 写入 `upseek-perm`（`upload_id` 等句柄记 `MEDIA` 单 `payload_json`）；
+     * 消费 `EXTRACT_FRAMES`：认领 `FRAMES` 工单；Cgo `libavcodec` 零拷贝映射 $Y$ 亮度平面预筛，将留下的 30~80 张关键帧 `PutObject` 写入 `upseek-tmp`（`cover_key == ''` 时统一取首张非黑屏关键帧生成永久封面入 `upseek-perm`——含源站封面缺失的兜底；若为手动上传的音画合成文件，另将 `AVMEDIA_TYPE_AUDIO` 音轨包 Stream Copy 剥离为独立的轻量音频流对象）；探测的容器元数据与封面键挂本行负载，由 `closeTask` 回填上传条目建档时为 `0` 的 `duration_sec` 与 `cover_key`（worker 零 DB 提交，不直写 `video_item`）；完工投 `TASK_DONE`，由编排消费者置 `DONE` 并提拔 `VISUAL` 为 `PENDING`（上传条目 `ASR` 等 `MEDIA` 即可动工、与 `FRAMES` 并行——`ASR` 依赖在 `taskGraph` 仅 `MEDIA`：`audio.m4s` 永久件已存在则直接取用，尚未存在（上传条目 `ASR` 先于 `FRAMES` 开工）则由 Go 从 `video.m4s` 即时解复用音轨落 `upseek-tmp` 供 `audio_url`；`FRAMES` 剥出的 `audio.m4s` 属永久媒体件对称产物、非 `ASR` 依赖）；
+     * 消费 `TRANSCRIBE_AUDIO`：认领 `ASR` 工单；有音频时提取热词调用 Python ASR（>600s 按 TBD-10 分段，段结果落 `items/{id}/asr/t{task_id}/{idx}.json`），无音轨/无语音则空轨不落盘；非空终稿 `PutObject` 至 `content/{id}/asr.{ver}.json`，完工投 `TASK_DONE`；编排消费者置 `asr_ver` 并置 `DONE`（**本节点只产对象，不碰索引**）；
+     * 消费 `BUILD_INDEX`：认领 `INDEX` 工单（菱形汇合 输入=`[ASR,CC]`；本记录内任一输入 `FAILED` 则同 `FAILED`）；按 `cc_ver`/`asr_ver` 派生键读两轨对象，归一化后在一个 `bleve.Batch` 中更新两轨的非空文档、删除空轨旧文档，完工投 `TASK_DONE`；编排消费者置 `norm_version` 并置 `DONE`，同时同步失效两轨字幕缓存与导读提示（见 1.5）；
+     * 消费 `EMBED_VISUAL`：认领 `VISUAL` 工单；读 `sys_config` `ai.visual.config` 取 `active_model` 条目并**快照进 `payload_json`**（`{space, driver, endpoint, dim, batch_size}`，防任务中途切活跃导致批间混入不同空间）；Go 按条目 `batch_size`（本地 GPU 为 32 张/批，百炼 API 为 10 张/批）经 `driver` 分发的 `EmbeddingProvider` 拿到向量，在 Go 进程内保存 Batch 分片、调 `ChangeInvisibleDuration` 续期、推 SSE 进度，全部 Batch 完成后**直接在 Go 内存中执行高阈值 Medoid 代表帧折叠与 `intervals` 合并（几十个向量算余弦点积耗时 `< 0.1ms`）**并批量 `Upsert` 到该空间 Collection、按 `task_id` 换代删旧点；完工投 `TASK_DONE`，编排消费者置 `visual_ver = 该派发行 id` 与 `visual_model` 并置 `VISUAL` 行 `DONE`；
+     * 消费 `GENERATE_SUMMARY`（用户按需触发，认领 `SUMMARY` 工单）：按 `cc_ver`/`asr_ver` 派生对象键从 S3 读取双轨字幕，连同 `creator.name + title + description` 调 `ai.llm.config` 的 `active_model` 条目（driver/endpoint/credential）生成 `{"overall_summary","chapters","speaker_map"}` 单一产物，`PutObject` 至 `content/{id}/summary.{ver}.json` 后投 `TASK_DONE`；编排消费者同事务置 `summary_ver` 并置 `SUMMARY` 单 `DONE`。
+   * **同步幂等下架删除（无需绕行 MQ）**：删除归档视频（仅允许删除无非终态工单的条目——`WAITING`/`PENDING`/`RUNNING` 在飞即拒，否则返回 `409 Conflict`）由 Go 在 HTTP 接口内直接同步幂等执行：**先依次删除内嵌 Bleve 索引文档（`"{id}:asr"` 与 `"{id}:cc"`）、Qdrant 向量（按 `video_item.visual_model` 对应 Collection 的 `video_item_id` Filter 删除）及 S3 对象（`covers/{id}.webp`、`media/{id}/`、`content/{id}/` 与 `upseek-tmp` 的 `items/{id}/` 前缀下全部残留对象），全部成功后再同一事务物理删除 `video_task` 与 `video_item` 记录**（因前序删除均幂等，若中途报错 MySQL 记录仍在，再次请求即可完整清理）。
+2. **`SimpleConsumer` 算力背压与续期**：Go 的 `EMBED_VISUAL` 和 `TRANSCRIBE_AUDIO` 消费者使用 `SimpleConsumer` 控制并发度；处理期间定期调用 `ChangeInvisibleDuration`，不要求等待一次长 ASR 或视觉 Batch 完成后才续期。阶段产物落盘、`TASK_DONE` 事件发送成功后 ACK；重投时按产物探测复用已完成产物，不重复计算，仅补发完工事件由编排消费者幂等收尾（工单行已销即跳过）。
+3. **定时退避与重试上限**：遇到源站 `-352` 或模型 API `429` 时，可投递带 `DeliveryTimestamp` 的延迟消息。应用按 `attempt` 控制重试上限，超限由消费者投 `TASK_DONE{error}` 经 master 置 `FAILED`+`error_msg`（worker 零 DB 提交不变），由用户手动重试或补传；应用新发消息的次数不等于 Broker 原生重投次数，不声称自动进入 DLQ 就会自动修改工单状态。
+4. **DLQ 兜底接管**：Go 为各消费组订阅 `%DLQ%` 死信 Topic；对 Broker 重投超限（如消费者反复死在同一条消息处理中途，`attempt` 来不及自增）的死信，按死信消息体 `task_id` 精确定位该行（不经 `stage` 猜型），仍非终态（`PENDING`/`RUNNING`）即置 `FAILED` 并记 `error_msg = 'dead_letter'`——`PENDING` 行同样置 `FAILED`：消息毒化到无法被认领时必须断循环显形，否则该行永远卡在就绪态被对账反复重投（`PENDING→FAILED` 仅此一条 DLQ 边）；行已终态则跳过（`DONE` 行不被死信回头打）。之后走正常手动重试——避免工单永久停在 `RUNNING` 且条目无法删除。
 5. **封面与音视频流永久存储（`upseek-perm`）、可再生中间产物 `3d` Lifecycle 保留复用（`upseek-tmp`）**：
    * **封面与音视频流永久保存**：每个归档视频的封面压缩为 `~20KB` `.webp`（记入 `video_item.cover_key`）与 `media/{id}/{audio,video}.m4s` 音视频流均存入 `upseek-perm`（**无过期规则**，Multipart 续传 + `AbortIncompleteMultipartUpload` 回收烂尾会话），用户上传与平台拉取同等对待，任意时刻可免外部直链重跑下游阶段。
    * **可再生中间产物在 `3d` 有效期内保留复用，到期自动清理**：去重关键帧、抽帧清单与 Batch 向量分片写入 `upseek-tmp`（Lifecycle `Expiration=3d`）。当次任务完成后在有效期内保留，方便免重跑直接复用，到期由 Bucket Lifecycle 自动回收——即使过期也可从 `upseek-perm` 永久媒体重新生成，不构成不可恢复损失。有效期定位为泄漏兜底而非业务时限，取值与 `expire_at` 语义见 7.1 `video_task.payload_json` 规范。
@@ -502,15 +507,16 @@
 
 > **关键业务规则**：
 > 1. **入库自动构建双路索引**：有音轨默认跑 ASR，不因已有 CC 而跳过；无 ASR 内容按空轨处理。字幕两轨统一建索引，与画面分支并行；
-> 2. **AI 结构化总结（`GENERATE_SUMMARY`）由用户按需触发（On-Demand）**：入库时不自动调用 LLM（`summary_ver` 初始为 `0`），仅当用户在视频详情页点击「生成 AI 导读」时才按需投递 `GENERATE_SUMMARY` 任务。
+> 2. **AI 结构化总结（`GENERATE_SUMMARY`）由用户按需触发（On-Demand）**：入库时不自动调用 LLM（`summary_ver` 初始为 `NULL`），仅当用户在视频详情页点击「生成 AI 导读」时才按需投递 `GENERATE_SUMMARY` 任务。
 
 | 任务阶段 Tag | 触发方式与执行主体 | 执行动作 | 落盘与暂存位置 | 异常中断与重跑恢复行为 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`FETCH_MEDIA`** | **`URL_FETCH` 入库自动触发**<br>Go 消费 | 认领 `MEDIA`+`CC` 工单；拉取元数据、永久封面与 CC（`PutObject` 入 `upseek-perm`，只置 `cc_ver`，不建索引），按 `8MB Range` 补齐缺失 part 并 `CompleteMultipartUpload` 合成对象。完成后同事务置 `media_ver`、销 `MEDIA`/`CC` 单、插 `FRAMES`/`ASR` 工单，并行投递 `EXTRACT_FRAMES` 与 `TRANSCRIBE_AUDIO` | 封面、媒体流与 CC 字幕对象均入 **`upseek-perm` (永久)** | 读取 `MEDIA` 单 `payload_json` 的 `upload_id` 并以 `ListParts` 恢复已完成 part 续传，不因消息重投清空负载；失败置 `MEDIA` 单 `FAILED` 并记 `error_msg`，可续拉或手动补传，保留已有元数据、封面和 CC 对象 |
-| **`EXTRACT_FRAMES`** | **`FETCH_MEDIA` 完成后**<br>或已有条目 `complete` 上传校验后<br>Go 消费 | 认领 `FRAMES` 工单；从 `media/{id}/` 视频流解码并以 `dHash/SSIM` 预筛，保存关键帧与 `manifest_key`（记工单 `payload_json`）。手动上传文件同时剥离音轨；`cover_key` 为空时（含源站封面缺失）统一取首帧生成封面。完成后销 `FRAMES` 单、插 `VISUAL` 工单并投递 `EMBED_VISUAL`，手动上传还投递 `TRANSCRIBE_AUDIO`（无音轨也进入空结果处理） | 关键帧、清单及可选音频入 **`upseek-tmp` (Lifecycle `3d`)** | 抽帧失败置 `FRAMES` 单 `FAILED` 并记 `error_msg`；清单未生成时重试抽帧，已生成则复用下游产物 |
-| **`TRANSCRIBE_AUDIO`**<br>*(分支 1：字幕路)* | **媒体音轨情况确定后自动触发**<br>Go 消费 | 认领 `ASR` 工单；按 `ai.asr.config` 的 `active_model` 条目取 Python ASR 端点，有音频则调用、无音轨或无语音则空轨不落盘（`asr_ver` 置 `0`，重跑置空删旧对象）；非空终稿 `PutObject` 至 `content/{id}/asr.{task_id}.json` 后 **一个 `bleve.Batch` 同时更新 CC/ASR：非空轨建档、空轨删除旧文档**。成功后同事务置 `asr_ver`（`cc_ver` 已于 `FETCH_MEDIA` 落定）、更新单个 `norm_version`、销 `ASR` 单 | 字幕对象入 **`upseek-perm`**；单 **Bleve** 索引以 `:cc / :asr` 与 `track` 标识 | 失败置 `ASR` 单 `FAILED` 并记 `error_msg`，重试重跑本阶段；内容替换后失效缓存与导读；仅升级归一化规则时复用对象统一重建，不重跑模型 |
-| **`EMBED_VISUAL`**<br>*(分支 2：画面路)* | **`EXTRACT_FRAMES` 完成后自动触发**<br>Go 消费 $\to$ 按 Batch 调 `EmbeddingProvider` | 认领 `VISUAL` 工单；读 `ai.visual.config` 取 `active_model` 条目快照进 `payload_json`（`{space, driver, endpoint, dim, batch_size}`），Go 按条目 `batch_size`（本地 32 张/批，百炼 10 张/批）调 `EmbeddingProvider` 算向量 $\rightarrow$ Go 内存执行高阈值 Medoid 代表帧折叠 $\rightarrow$ 批量 `Upsert` 到该空间 Qdrant Collection（点 payload 带 `gen`=工单 id，重跑换代为"先写新点、再删 `gen` 旧点"，旧向量全程可检索，见 4.1） | 每算完 1 批将向量分片 `PutObject` 写回 **`upseek-tmp`**（完成集由 `ListObjectsV2` 前缀枚举恢复，不落工单负载）；入 **Qdrant** 后置 `visual_ver = gen` 与 `visual_model`、销 `VISUAL` 单 | 失败置 `VISUAL` 单 `FAILED` 并记 `error_msg`；若长视频算到第 `5/8` 批时限流或超时，重试时 `ListObjectsV2` 检测到前 4 批分片已存在，**直接从第 5 批继续算** |
-| **`GENERATE_SUMMARY`** | **用户按需触发 (On-Demand)**<br>Go 消费 | 用户在详情页点击「生成 AI 导读」（需 `asr_ver` 或 `cc_ver` 已 `>0`，插 `SUMMARY` 工单撞唯一键即 409）：Go 按 `*_ver` 派生对象键从 S3 读取双轨字幕连同 `creator.name + title + description` 互补参考，经 `ai.llm.config` 的 `active_model` 条目调 LLM 一次性生成全文摘要 `overall_summary`、章节时间轴 `chapters` 与角色实名映射 `speaker_map` | 产物合成单一 JSON `PutObject` 入 **`upseek-perm`** `content/{id}/summary.{task_id}.json`（未触发前 `summary_ver=0`），同事务置 `summary_ver = 当前工单id` 并销 `SUMMARY` 单 | 失败置 `SUMMARY` 单 `FAILED` 并记 `error_msg`，可重新触发；按需单独触发或重新生成，完全不影响归档入库流水线；`speaker_map` 缺位或为空时前端展示原始 `[ASR · S01]` |
+| **`FETCH_MEDIA`** | **`URL_FETCH` 入库自动触发**<br>Go 消费 | 认领 `MEDIA`+`CC` 工单；拉取元数据、永久封面与 CC（`PutObject` 入 `upseek-perm`，只置 `cc_ver`，不建索引），按 `8MB Range` 补齐缺失 part 并 `CompleteMultipartUpload` 合成对象。完成后投 `TASK_DONE`；编排消费者（`CG_GO_ORCH`）同事务置 `media_ver`、回填 `cover_key`/`avatar_key`、`MEDIA`/`CC` →`DONE`、提拔 `FRAMES`/`ASR` →`PENDING` 并投递 `EXTRACT_FRAMES` 与 `TRANSCRIBE_AUDIO` | 封面、媒体流与 CC 字幕对象均入 **`upseek-perm` (永久)** | 读取 `MEDIA` 单 `payload_json` 的 `upload_id` 并以 `ListParts` 恢复已完成 part 续传，不因消息重投清空负载；失败置 `MEDIA` 单 `FAILED` 并记 `error_msg`，可续拉或手动补传，保留已有元数据、封面和 CC 对象 |
+| **`EXTRACT_FRAMES`** | **`FETCH_MEDIA` 完成后**<br>或已有条目 `complete` 上传校验后<br>Go 消费 | 认领 `FRAMES` 工单；从 `media/{id}/` 视频流解码并以 `dHash/SSIM` 预筛，保存关键帧与 `manifest_key`（记工单 `payload_json`）。手动上传文件同时剥离音轨；`cover_key` 为空时（含源站封面缺失）统一取首帧生成封面。完成后投 `TASK_DONE`；编排消费者同事务置 `FRAMES` →`DONE`、提拔 `VISUAL` →`PENDING` 并投递 `EMBED_VISUAL` | 关键帧、清单及可选音频入 **`upseek-tmp` (Lifecycle `3d`)** | 抽帧失败置 `FRAMES` 单 `FAILED` 并记 `error_msg`；清单未生成时 `FRAMES` 成员续跑，已生成则由 `VISUAL` 成员续跑复用 |
+| **`TRANSCRIBE_AUDIO`**<br>*(分支 1：字幕路)* | **`MEDIA` 完工后自动触发**<br>Go 消费 | 认领 `ASR` 工单；按 `ai.asr.config` 的 `active_model` 条目取 Python ASR 端点，`audio.m4s` 已存在直接用、上传条目未剥出时 Go 从 `video.m4s` 即时解复用落 `upseek-tmp` 供 `audio_url`（§493）；有音频则调用、无音轨或无语音则空轨不落盘（`asr_ver` 置 `0`，重跑置空删旧对象）；非空终稿 `PutObject` 至 `content/{id}/asr.{ver}.json` 后投 `TASK_DONE`；编排消费者同事务置 `asr_ver`、`ASR` →`DONE` 并按依赖提拔 `INDEX`（菱形汇合：双路输入都有定论才 `PENDING`） | 字幕对象入 **`upseek-perm`**；单 **Bleve** 索引以 `:cc / :asr` 与 `track` 标识 | 失败置 `ASR` 单 `FAILED` 并记 `error_msg`，记录重试按定论重落位重跑；内容替换后失效缓存与导读提示；仅升级归一化规则时复用对象统一重建，不重跑模型 |
+| **`BUILD_INDEX`**<br>*(字幕路汇合)* | **`ASR`+`CC` 双路输入都有定论后自动触发**（菱形汇合；本记录内任一输入 `FAILED` 则索引行同 `FAILED`，不提拔）<br>Go 消费 | 认领 `INDEX` 工单；按 `cc_ver`/`asr_ver` 派生键读两轨对象，归一化后**一个 `bleve.Batch` 更新两轨**：非空轨建档 `"{id}:cc"`/`"{id}:asr"`、空轨删旧文档；完工投 `TASK_DONE`；编排消费者置 `norm_version` 并置 `DONE`，同步失效字幕缓存与导读提示 | 单 **Bleve** 索引（`:cc`/`:asr` 双轨文档） | 失败置 `INDEX` 单 `FAILED` 并记 `error_msg`，记录重试按定论重落位重跑；`CC`/`ASR` 重跑经 `derives` 边自动级联到本节点 |
+| **`EMBED_VISUAL`**<br>*(分支 2：画面路)* | **`EXTRACT_FRAMES` 完成后自动触发**<br>Go 消费 $\to$ 按 Batch 调 `EmbeddingProvider` | 认领 `VISUAL` 工单；读 `ai.visual.config` 取 `active_model` 条目快照进 `payload_json`（`{space, driver, endpoint, dim, batch_size}`），Go 按条目 `batch_size`（本地 32 张/批，百炼 10 张/批）调 `EmbeddingProvider` 算向量 $\rightarrow$ Go 内存执行高阈值 Medoid 代表帧折叠 $\rightarrow$ 批量 `Upsert` 到该空间 Qdrant Collection（点 payload 带 `task_id`=派发行版本戳，重跑换代为"先写新点、再删 `task_id` 旧点"，旧向量全程可检索，见 4.1） | 每算完 1 批将向量分片 `PutObject` 写回 **`upseek-tmp`**（完成集由 `ListObjectsV2` 前缀枚举恢复，不落工单负载）；入 **Qdrant** 后投 `TASK_DONE`；编排消费者置 `visual_ver = 该派发行 id` 与 `visual_model`、`VISUAL` →`DONE` | 失败置 `VISUAL` 单 `FAILED` 并记 `error_msg`；若长视频算到第 `5/8` 批时限流或超时，重试时 `ListObjectsV2` 检测到前 4 批分片已存在，**直接从第 5 批继续算** |
+| **`GENERATE_SUMMARY`** | **用户按需触发 (On-Demand)**<br>Go 消费 | 用户在详情页点击「生成 AI 导读」（需 `asr_ver` 或 `cc_ver` 已 `>0`，插 `SUMMARY` 工单，同槽位已有非终态行即 409）：Go 按 `*_ver` 派生对象键从 S3 读取双轨字幕连同 `creator.name + title + description` 互补参考，经 `ai.llm.config` 的 `active_model` 条目调 LLM 一次性生成全文摘要 `overall_summary`、章节时间轴 `chapters` 与角色实名映射 `speaker_map` | 产物合成单一 JSON `PutObject` 入 **`upseek-perm`** `content/{id}/summary.{ver}.json`（未触发前 `summary_ver IS NULL`），完工投 `TASK_DONE`；编排消费者同事务置 `summary_ver = SUMMARY 行 id` 并置 `SUMMARY` →`DONE` | 失败置 `SUMMARY` 单 `FAILED` 并记 `error_msg`，可重新触发；按需单独触发或重新生成，完全不影响归档入库流水线；`speaker_map` 缺位或为空时前端展示原始 `[ASR · S01]` |
 
 ---
 
@@ -518,7 +524,7 @@
 
 | 编号 | 决策项 | 备选方案对比 | 当前倾向 / 待确认点 |
 | :--- | :--- | :--- | :--- |
-| **TBD-01** | **多模态与语音模型选型** | **视觉 Embedding**：`EmbeddingProvider` 按 `driver` 分发的协议驱动接口，provider 实例参数由 `sys_config` `ai.visual.config`（`active_model` + `models` map）运行期供给（本地 GPU 部署 **`tencent/WeMM-Embedding-2B`**，无本地 GPU 环境可登记硅基流动 **`Qwen/Qwen3-VL-Embedding-8B`** 或百炼 **`qwen3-vl-embedding`** API 条目，写/查均只走 `active_model`，`video_item.visual_model` 落空间戳做失效标记）；**不引入独立 OCR 模型**。<br>**语音 ASR/分离**：不论有无 CC 字幕默认均跑 **`MOSS-Transcribe-Diarize 0.9B`**（三数据集实测主力，§3.2 裁决；FunASR 级联 `SenseVoice/SeACo-Paraformer + CAM++` 存档为备选引擎）并与平台 CC 字幕双轨独立存储、按 `track` 独立建档。 | **✅ 已拍板（Decided）** |
+| **TBD-01** | **多模态与语音模型选型** | **视觉 Embedding**：`EmbeddingProvider` 按 `driver` 分发的协议驱动接口，provider 实例参数由 `sys_config` `ai.visual.config`（`active_model` + `models` map）运行期供给（本地 GPU 部署 **`tencent/WeMM-Embedding-2B`**，无本地 GPU 环境可登记硅基流动 **`Qwen/Qwen3-VL-Embedding-8B`** 或百炼 **`qwen3-vl-embedding`** API 条目，写/查均只走 `active_model`，`video_item.visual_model` 落空间戳做失效标记）；**不引入独立 OCR 模型**。<br>**语音 ASR/分离**：不论有无 CC 字幕默认均跑 **`MOSS-Transcribe-Diarize 0.9B`**（三数据集实测主力，§3.2 选型；FunASR 级联 `SenseVoice/SeACo-Paraformer + CAM++` 存档为备选引擎）并与平台 CC 字幕双轨独立存储、按 `track` 独立建档。 | **✅ 已拍板（Decided）** |
 | **TBD-02** | **字幕检索（倒排索引）方案** | Go 内嵌 **`blevesearch/bleve/v2`**，自定义 20 行 `RuneNGramTokenizer` 构建字符 1/2/3-gram 位置索引（不分词、不用词典）；单索引 `subtitles_v{norm_version}.bleve` 内以 `docID = "{video_item_id}:{track}"` 及 `track` 字段（`cc \| asr`）标记双轨独立文档，共享全库 IDF 基数且绝不跨轨时间重叠缝合。详见 4.3 及第 6.5 节。 | **✅ 已拍板（Decided）**；参数待实测（见 4.3.6） |
 | **TBD-03** | **存储与消息队列中间件选型** | **关系库**：`MySQL 8.0` (`GORM v1.31.2`)；**向量库**：`Qdrant` (`qdrant/go-client v1.19.4`)；**对象存储**：`SeaweedFS`（S3 Gateway 统一对外，`upseek-perm` 永久保存封面 `cover_key`、全部音视频流与 CC/ASR 字幕对象 `content/{id}/`，抽帧与向量分片等可再生中间产物入 `upseek-tmp` 按 Lifecycle `3d` 保留复用、到期自动清理）；**消息队列**：`RocketMQ 5.x`（由 Go 端独占生产与消费，Python 仅作无状态推理服务）。MySQL 5 表：`sys_user` / `creator` / `video_item`（纯资产）/ `video_task`（工单）/ `sys_config`（运行期配置 KV）。 | **✅ 已拍板（Decided）** |
 | **TBD-04** | **视频归档入库方式与配额** | 支持 **① 外部链接自动抓取**（通过平台 `Extractor` 分析/拉取/渲染，手动勾选上限 N 期）与 **② 用户手动分片上传视频并绑定外部链接/创作者（含新建条目与对已有条目补传关联）** 双模式。 | **✅ 已拍板（Decided）** |
@@ -527,7 +533,7 @@
 | **TBD-07** | **前端技术栈与核心交互实现** | **`Vue 3 + TypeScript + Vite + Tailwind CSS`**，以“创作者与视频归档库”为主体视图，手写原生 `<canvas>` 鼠标矩形框选裁剪、`File.slice()` `8MB` 分片断点续传及原生 `EventSource` SSE 进度监听（砍掉鸡肋的 `videoshot` 雪碧图预览）。 | **✅ 已拍板（Decided）** |
 | **TBD-08** | **是否支持纯音频（无视频流）文件上传** | 若开放：`EXTRACT_FRAMES` 产出 0 帧，空视觉轨不落点、`visual_ver` 保持 `0`（终态 NONE）；无帧可取封面，`cover_key` 留空由前端占位图兜底；仅字幕轨参与索引与检索。 | **⏳ 待讨论**：当前需求仅承诺视频上传；若开放需同步定义空视觉轨语义与封面兜底 |
 | **TBD-09** | **双推理服务同卡 GPU 资源争用治理** | ASR 与 Visual 为两个独立进程（设计允许 `TRANSCRIBE_AUDIO` 与 `EMBED_VISUAL` 双分支并行，各服务内部 `Lock` 串行化），当前实测双峰叠加约 `10 GiB / 15.9 GiB`（~63%）。待治理项：① per-process `set_per_process_memory_fraction` 显存硬顶 + `expandable_segments`，把跨进程挤占 OOM 变成本进程明确报错；② ASR `MAX_SEQ` 扩容已随 10 分钟时长契约落地（8192→32768，KV 由 `896 MiB` 增至 `3,584 MiB`，ASR 常驻约 `5.3 GiB`；档位被 flash-decode kernel 的 `NUM_SPLITS` 2 的幂约束钉在 2 的幂阶梯）——双峰包络需在下次双服务压测时对账；③ API 层忙时准入语义（semaphore 排队上限或显式 `503 busy`；**已实装**：客户端断连协作式取消——等锁/解码中检查点放弃并释放锁，http(s) 媒体拉取经共享 `httpx.AsyncClient` + `task.cancel()` 真中断在飞 socket 读；缺口是存活请求的排队深度仍无上限，且 `to_thread` 中的 CPU/GPU 工作只能协作式早退、不能强杀）；④ 若用户查询路径尾延迟被索引批处理拖长，再考虑 MPS / CUDA green context SM 隔离。 | **⏳ 暂缓**：当前有界并行（Go 各消费者 `prefetch=1`）下安全，触发条件为消费者并发放开、`MAX_SEQ` 扩容或第三模型上卡 |
-| **TBD-10** | **长音频分段合并（Go 编排侧）** | ASR 服务契约硬上限 **600 秒**（引擎层 `MAX_AUDIO_S` 强制，超出返回 413）。>10 分钟的音视频由 Go 侧分段多次调用并合并。**方案已定（拍板：定长硬切+重叠对齐，不引入 VAD/静音检测依赖）**：<br>① **切分**：定长硬切——片长 `segment_ms≤600s`（工程建议取 **`300~540s` 且为 `30s` 整数倍**，对齐 Whisper 内部 30s 编码窗并减少接缝数；实测 600s 内字准率不随片长衰减，切短反而增加接缝与 `60~120s` 档融合长句，见 `EXPERIMENTS_ASR.md` §5.9），相邻片保留 `overlap_ms` 小重叠（建议 `10~15s`，可配置）；切点不做静音探测，可能落在词中间，由接缝对齐消化；分段是纯确定性函数（`ceil(duration/segment_ms)`），无需持久化切分计划；<br>② **调用**：逐段 `/v1/asr/transcriptions`（串行，`prefetch=1`），各段 `start_ms/end_ms += 段偏移`；<br>③ **接缝**：左片在重叠区 $[S, E]$ 内的核心作用是兜住恰好跨过左切点 $S$ 被物理截断的那一句，越往右越逼近硬切终点 $E$。采用**重叠区尽早切右单点交接（Earliest-Right Handoff Splice）+ 4 级退避**：先将两侧重叠区 cue 拼成字符流做**后缀-前缀半全局对齐**——**L1 句间同步锚点交接（首选，零破句）**：若 $S$ 落在停顿处且右片首句首字即与左片对齐（`pairs[0]==(0,0)`），直接从右片首句全量接管（`u=0, v=0`）；否则在 $(S, E)$ 内取越过 $S$ 处跨界句后满足公共静默区间约束且文本对齐的**最早**同步句界 $(u, v)$ 交接（$L[:u] + R[v:]$）；**L2 单侧超长融合 cue**：一侧为跨满重叠区的超长 cue、另一侧有正常断句时，按对齐锚点切开超长 cue 并**直接借用对侧真实声学句界时间戳**（不做全句插值）；**L3 双侧同时超长 cue**：两侧均无内部句界时，在公共重叠子串中间标点处切开，时间戳严格在重叠窗 $[S, E]$ 内有界映射（$t^* = S + \alpha(E-S)$）；**L4 兜底**：文本完全发散时退避中点保守交接并打审计日志；**这不是 CrispASR 否决的 overlap-save**（commit `21777f4` 否的是"重叠区双份保留"）；<br>④ **说话人（已降级为可选 TODO，不阻塞管线）**：说话人识别**不再是合并管线的硬性环节**。**默认行为**：保留 MOSS 各片原生 `[Sxx]` 并按片加前缀落库（如 `S03@2`），仅承诺片内一致性——跨片编号可能漂移（`S08→S28`）或撞号，展示层与 `speaker_map` 对此尽力而为。**跨片全局重打标（TODO，未实现）**：不影响入库流水线；若日后业务需要全局说话人，按 `EXPERIMENTS_ASR.md` §5.10 存档配方实现（CAM++ 组级拼接嵌入 → `p10≥0.16` 单人否决 → `PCA+GMM/BIC` 锚定 → 全区间 `silhouette` 谱聚类），嵌入模型选型见 §5.11；实现时嵌入与组标签可作副产物随 `asr_ver` 所指对象旁路存储；<br>⑤ **护栏**：n-gram 复读环检测（文本与 token 同步剪）；**坍缩检测**——单片输出全员无 `[Sxx]` 标记即判 issue #61 型坍缩（硬切可能把切点落进长停顿、切出带静音尾的片），命中则微调该片边界重转；<br>⑥ **覆盖率断言**：合并后最后一段 `end_ms` 必须覆盖到音频尾部，否则显式标记"部分转写"——静默截断（200 但只覆盖 28%）是该模型确认故障模式（issue #34）；<br>⑦ 实测结果（vlog_doc 590s×4 片 + talk_show 110.2s×4 片 + 3 类超长台词压测，RTX5080）：vlog_doc 基线 364→合并 367 cues、talk_show 基线 33→合并 35 cues，全部 **0 坍缩、0 时间戳回跳、0 接缝重留或漏句**；独立解码存在全文措辞漂移（语义等价非逐字等价）与 speaker 编号漂移 28→23（重打标必要性实锤）——见 `EXPERIMENTS_ASR.md` §5.8；<br>⑧ **断点存储**：段结果落 `upseek-tmp` 对象 `items/{id}/asr/{idx}.json`，`ASR` 工单 `payload_json` 只留 `{segment_ms, overlap_ms, total_segments}` 参数级状态（分段确定性可重算，无需计划文件；完成集由 `ListObjectsV2(items/{id}/asr/)` 枚举恢复）——硬前提：**同一 `video_item` 的 ASR 任务只能被一个消费者串行跑完**，由 `uk_video_task(video_item_id,'ASR')` 唯一键强约束（与 `MEDIA` 续传规则一致：并行只发生在条目之间）；合并终稿写 `content/{id}/asr.{task_id}.json` 并原子翻牌 `asr_ver`。
+| **TBD-10** | **长音频分段合并（Go 编排侧）** | ASR 服务契约硬上限 **600 秒**（引擎层 `MAX_AUDIO_S` 强制，超出返回 413）。>10 分钟的音视频由 Go 侧分段多次调用并合并。**方案已定（拍板：定长硬切+重叠对齐，不引入 VAD/静音检测依赖）**：<br>① **切分**：定长硬切——片长 `segment_ms≤600s`（工程建议取 **`300~540s` 且为 `30s` 整数倍**，对齐 Whisper 内部 30s 编码窗并减少接缝数；实测 600s 内字准率不随片长衰减，切短反而增加接缝与 `60~120s` 档融合长句，见 `EXPERIMENTS_ASR.md` §5.9），相邻片保留 `overlap_ms` 小重叠（建议 `10~15s`，可配置）；切点不做静音探测，可能落在词中间，由接缝对齐消化；分段是纯确定性函数（`ceil(duration/segment_ms)`），无需持久化切分计划；<br>② **调用**：逐段 `/v1/asr/transcriptions`（串行，`prefetch=1`），各段 `start_ms/end_ms += 段偏移`；<br>③ **接缝**：左片在重叠区 $[S, E]$ 内的核心作用是兜住恰好跨过左切点 $S$ 被物理截断的那一句，越往右越逼近硬切终点 $E$。采用**重叠区尽早切右单点交接（Earliest-Right Handoff Splice）+ 4 级退避**：先将两侧重叠区 cue 拼成字符流做**后缀-前缀半全局对齐**——**L1 句间同步锚点交接（首选，零破句）**：若 $S$ 落在停顿处且右片首句首字即与左片对齐（`pairs[0]==(0,0)`），直接从右片首句全量接管（`u=0, v=0`）；否则在 $(S, E)$ 内取越过 $S$ 处跨界句后满足公共静默区间约束且文本对齐的**最早**同步句界 $(u, v)$ 交接（$L[:u] + R[v:]$）；**L2 单侧超长融合 cue**：一侧为跨满重叠区的超长 cue、另一侧有正常断句时，按对齐锚点切开超长 cue 并**直接借用对侧真实声学句界时间戳**（不做全句插值）；**L3 双侧同时超长 cue**：两侧均无内部句界时，在公共重叠子串中间标点处切开，时间戳严格在重叠窗 $[S, E]$ 内有界映射（$t^* = S + \alpha(E-S)$）；**L4 兜底**：文本完全发散时退避中点保守交接并打审计日志；**这不是 CrispASR 否决的 overlap-save**（commit `21777f4` 否的是"重叠区双份保留"）；<br>④ **说话人（已降级为可选 TODO，不阻塞管线）**：说话人识别**不再是合并管线的硬性环节**。**默认行为**：保留 MOSS 各片原生 `[Sxx]` 并按片加前缀落库（如 `S03@2`），仅承诺片内一致性——跨片编号可能漂移（`S08→S28`）或撞号，展示层与 `speaker_map` 对此尽力而为。**跨片全局重打标（TODO，未实现）**：不影响入库流水线；若日后业务需要全局说话人，按 `EXPERIMENTS_ASR.md` §5.10 存档配方实现（CAM++ 组级拼接嵌入 → `p10≥0.16` 单人否决 → `PCA+GMM/BIC` 锚定 → 全区间 `silhouette` 谱聚类），嵌入模型选型见 §5.11；实现时嵌入与组标签可作副产物随 `asr_ver` 所指对象旁路存储；<br>⑤ **护栏**：n-gram 复读环检测（文本与 token 同步剪）；**坍缩检测**——单片输出全员无 `[Sxx]` 标记即判 issue #61 型坍缩（硬切可能把切点落进长停顿、切出带静音尾的片），命中则微调该片边界重转；<br>⑥ **覆盖率断言**：合并后最后一段 `end_ms` 必须覆盖到音频尾部，否则显式标记"部分转写"——静默截断（200 但只覆盖 28%）是该模型确认故障模式（issue #34）；<br>⑦ 实测结果（vlog_doc 590s×4 片 + talk_show 110.2s×4 片 + 3 类超长台词压测，RTX5080）：vlog_doc 基线 364→合并 367 cues、talk_show 基线 33→合并 35 cues，全部 **0 坍缩、0 时间戳回跳、0 接缝重留或漏句**；独立解码存在全文措辞漂移（语义等价非逐字等价）与 speaker 编号漂移 28→23（重打标必要性实锤）——见 `EXPERIMENTS_ASR.md` §5.8；<br>⑧ **断点存储**：段结果落 `upseek-tmp` 对象 `items/{id}/asr/t{task_id}/{idx}.json`，`ASR` 工单 `payload_json` 只留 `{segment_ms, overlap_ms, total_segments}` 参数级状态（分段确定性可重算，无需计划文件；完成集由 `ListObjectsV2(items/{id}/asr/t{task_id}/)` 枚举本派发恢复）——硬前提：**同一 `video_item` 的 ASR 任务只能被一个消费者串行跑完**，由"同槽位至多一行非终态"不变量强约束（claim CAS 只命中当前派发行）（与 `MEDIA` 续传规则一致：并行只发生在条目之间）；合并终稿写 `content/{id}/asr.{ver}.json` 并原子翻牌 `asr_ver`。
 
 ---
 
@@ -590,10 +596,10 @@
 | camelCase 驼峰拆分召回 | 依赖原文大小写书写习惯，若字幕原文为全小写 `completablefuture` 则拆不出 `future`，导致同一个字符序列因大小写不同而漏召回 | 召回层统一靠小写化后的连续子串匹配（100% 召回），原文小写$\to$大写切换仅作为第一档排序加分项 |
 | 英文词干提取（Stemming） | 属于语言规则先验；第二档的极大公共片段匹配（如 `configuring` 与 `configure` 共享 8 字符片段 `configur`）已天然提供大部分词形容错 | 不引入词干提取器 |
 | 逆序（负位置距离）直接淘汰 | 顺序约束只在单个连续片段内部成立；query 的不同片段在原文中换序极其常见（如搜 `怎么玩原神`，原文为 `原神新手到底怎么玩`） | 片段内部要求连续保序，不同片段之间允许换序（正序仅作加分项，逆序不淘汰） |
-| 仅存单字（`g1`）+ 位置 | 逻辑上虽足以判定任意子串（未被原理性否定），但常用单字倒排表过长，第二档粗召回缺乏区分度 | 增加 `g2 / g3` 作为相邻关系的预物化加速层（`g3` 是否保留待基准测试最终确认） |
+| 仅存单字（`g1`）+ 位置 | 逻辑上虽足以判定任意子串（未被原理性否定），但常用单字倒排表过长，第二档粗召回缺乏区分度 | 增加 `g2 / g3` 作为相邻关系的预建加速层（`g3` 是否保留待基准测试最终确认） |
 | MySQL `FULLTEXT` + ngram parser | `ngram_token_size` 为只读启动参数，全局只能取固定一个 $n$ `[官方文档]`；且 SQL 层无法读取命中字符位置、无法实现极大公共片段拼接与自定义打分 | 仅以 `upseek-perm` 字幕对象（`cc_ver`/`asr_ver` 所指）存分 P 完整字幕底稿，检索交由内嵌 Bleve v2 |
-| 将单期视频字幕拆成上千行存入 MySQL `subtitle_segment` 明细表 | 1000 期视频会产生百万行碎片记录；建索引与 LLM 总结每次都要 `SELECT` 上千行重新拼接；且检索命中时原本可在内存对偏移数组做微秒级二分查找，拆表反而导致多余的 SQL 查询 | 砍掉多行字幕表，每个分 P 的字幕以 `upseek-perm` 中 `content/{id}/{cc|asr}.{task_id}.json` 独立对象存储（唯一事实源），由 Go 在内存 `otter` L1 缓存中维护 `anchors` 数组进行微秒级二分定位秒数与说话人 |
-| 字幕底稿留 MySQL `MEDIUMTEXT` 大字段（旧 `video_content` 方案） | 1. 底稿是流水线产物而非元数据，与媒体流/封面同性质，S3 才是产物归处；<br>2. `MEDIUMTEXT` 走 InnoDB off-page 存储并不省空间，反而拖宽备份与 binlog，且让 `video_content` 沦为"为大字段而存在的副表"；<br>3. 挪走后小字段可直接并入 `video_item`，冷热分离的拆表理由消失 | 流水线产物 JSON 全部迁移 `upseek-perm` 的 `content/{id}/` 前缀——字幕 `cc|asr.{task_id}.json` 与导读 `summary.{task_id}.json` 对象按产出任务 `task_id` 命名、不可变，翻牌 `cc_ver`/`asr_ver`/`summary_ver` 版本戳即切换版本（指针与状态同列）；仅 `description` 等源站元数据并入 `video_item`，`video_content` 表删除 |
+| 将单期视频字幕拆成上千行存入 MySQL `subtitle_segment` 明细表 | 1000 期视频会产生百万行碎片记录；建索引与 LLM 总结每次都要 `SELECT` 上千行重新拼接；且检索命中时原本可在内存对偏移数组做微秒级二分查找，拆表反而导致多余的 SQL 查询 | 砍掉多行字幕表，每个分 P 的字幕以 `upseek-perm` 中 `content/{id}/{cc|asr}.{ver}.json` 独立对象存储（唯一事实源），由 Go 在内存 `otter` L1 缓存中维护 `anchors` 数组进行微秒级二分定位秒数与说话人 |
+| 字幕底稿留 MySQL `MEDIUMTEXT` 大字段（旧 `video_content` 方案） | 1. 底稿是流水线产物而非元数据，与媒体流/封面同性质，S3 才是产物归处；<br>2. `MEDIUMTEXT` 走 InnoDB off-page 存储并不省空间，反而拖宽备份与 binlog，且让 `video_content` 沦为"为大字段而存在的副表"；<br>3. 挪走后小字段可直接并入 `video_item`，冷热分离的拆表理由消失 | 流水线产物 JSON 全部迁移 `upseek-perm` 的 `content/{id}/` 前缀——字幕 `cc|asr.{ver}.json` 与导读 `summary.{ver}.json` 对象按产出任务行 id 命名、不可变，翻牌 `cc_ver`/`asr_ver`/`summary_ver` 版本戳即切换版本（指针与状态同列）；仅 `description` 等源站元数据并入 `video_item`，`video_content` 表删除 |
 | Elasticsearch / OpenSearch 独立集群 | 虽然支持 n-gram 与短语查询，但第二档需逐候选文档读取底层词项位置流做极大公共片段聚合，在 ES 中需写自定义插件或跨网络拉回海量位置数据，且额外增加集群运维开销 | 采用 Go 进程内嵌 Bleve v2，直接通过 `TermFieldReader` 读取 `TermFieldDoc.Vectors` |
 | Meilisearch | 中文切分底层由 `charabia` 调用 `jieba` 完成 `[官方文档]`，本质仍是词典分词，无法替换为纯字符 n-gram；且其桶式排序规则固定（`words → typo → proximity → …`）`[官方文档]`，无法实现片段 IDF 自定义打分 | 放弃 Meilisearch |
 | Qdrant 内置全文索引 | 定位于向量检索时的 Payload 过滤，缺乏暴露底层字符位置流与自定义片段打分的接口 | Qdrant 仅存视觉代表帧向量，不承担字幕倒排检索 |
@@ -615,7 +621,8 @@
 | 本地开发期将 Python AI 推理服务强行封装在 Docker 容器内运行 | 本地调试需频繁处理宿主机 GPU/CUDA 驱动直通、`FFmpeg`/`yt-dlp` 调用及数 GB 的 HuggingFace/ModelScope 权重缓存挂载，容器内热重载与排障效率低 | 状态与对象存储中间件（MySQL/Redis/Qdrant/SeaweedFS）用 `Docker Compose`；Python 推理在开发期用宿主机 **`uv`** 直接运行，交付期再通过多阶段 `Dockerfile` 打包 |
 | 让 Python 推理进程直接消费 RocketMQ 任务并同时引入 `UPSEEK_AI_CALLBACK` 回执队列 | 若让 Python 消费 MQ 却又不让其直连数据库，会导致每个 Batch 都需要在两个 MQ Topic 与临时结果文件之间来回倒手；而若让 Python 直连数据库又会导致表结构与业务状态机在 Go/Python 两端撕裂 | **由 Go 独占 RocketMQ 生产与消费编排**，Python 退化为 100% 纯粹的无状态 HTTP/gRPC 模型推理服务（仅暴露 `Embed` 与 `Transcribe` 算子接口） |
 | 断点续跑检查点独立建分片明细表 / 阶段产物表、存 Redis、或存入 SeaweedFS | 1. 分片明细拆表要么 EAV 要么多张表，且单视频产生上百行碎片；<br>2. Redis 违反自身"不双写 MySQL 业务状态"分层，不能充当重启后断点续传的权威进度；<br>3. 检查点整体存入 SeaweedFS 使"关于产物的元数据"依赖产物存储本身形成循环依赖，且每次进度推进多一次远端读写 | 检查点随工单存 **`video_task.payload_json`**（每任务一行，异构形状自然落在各自 JSON 列）；**分片明细与完成集不入检查点**，以 S3 服务端状态为权威（`ListParts` / `ListObjectsV2` / `HeadObject`），负载仅留 `upload_id` 句柄、产物 key 与计划级参数 |
-| 在 `video_item` 上以 5 列过程状态机（`PENDING/PROCESSING/READY/FAILED`）+ 单体 `checkpoint_json` 承载执行态（旧方案） | 1. **资产可用性与作业执行态混为一谈**：重跑已 `READY` 的 ASR 必须把状态打回 `PROCESSING`，期间线上可用资产被误标为不可用，重跑失败还会连累旧资产亮 `FAILED`；<br>2. 多条并行分支挤在同一 `checkpoint_json` 列靠 `JSON_SET` 局部更新互避，读改进度与错误要解析整块 JSON；<br>3. "同一 video_item 仅一个同型任务"只能靠纪律约束而非唯一键强制；<br>4. 停滞扫描（`UPLOADING + updated_at`）挂在宽表上 | **`video_item` 收窄为纯资产表**（`*_ver` 版本戳：`>0`=READY 且值即产出工单 id/对象名版本号、`0`=NONE，指针与状态同列；另有 `norm_version`/`visual_model` 版本戳）；执行态与断点负载剥离为 **`video_task` 工单表**（`uk(video_item_id, task_type)` 唯一键即并发互斥锁，成功销单、`FAILED` 留存等重试；`payload_json` 收编原 `checkpoint_json` 各分块）；重跑期间旧资产持续可读，新产物按 `task_id` 命名独立对象、完成时原子翻牌 |
+| 在 `video_item` 上以 5 列过程状态机（`PENDING/PROCESSING/READY/FAILED`）+ 单体 `checkpoint_json` 承载执行态（旧方案） | 1. **资产可用性与作业执行态混为一谈**：重跑已 `READY` 的 ASR 必须把状态打回 `PROCESSING`，期间线上可用资产被误标为不可用，重跑失败还会连累旧资产亮 `FAILED`；<br>2. 多条并行分支挤在同一 `checkpoint_json` 列靠 `JSON_SET` 局部更新互避，读改进度与错误要解析整块 JSON；<br>3. "同一 video_item 仅一个同型任务"只能靠纪律约束而非唯一键强制；<br>4. 停滞扫描（`UPLOADING + updated_at`）挂在宽表上 | **`video_item` 收窄为纯事实表**（`*_ver` 三值事实：`NULL`=未判定、`0`=终态NONE、`>0`=存在且值=产出任务行 id；另有 `norm_version`/`visual_model`）；执行态与断点负载剥离为 **`video_task` 派发履历表**（行=一次派发、行 `id` 即版本戳；`payload_json` 收编原 `checkpoint_json` 各分块）；重跑期间旧资产持续可读，新产物按新派发行 id 命名独立对象、完成时原子翻牌 |
+| 工单行"成功即删、收尾建行"的运行期建图模型 + worker 侧收尾（v0.12 形态） | 1. **完成证据随删行销毁**：join 前驱只能从"行不存在"推断，与"从未建行"不可分辨，无 `*_ver` 落戳的 markless 节点（`FRAMES`）连旁证都没有；<br>2. **DAG 实例从未建行**："该有哪些节点"靠收尾时逐段推导，重跑中间节点时下游行已删、牵连范围与依赖次序无据可查；<br>3. **`*_ver` 二值语义不闭合**：`0` 同时压了"未定/在途"与"终态无"两种事实，`video_item` 必须 JOIN 工单才能区分，违反资产表自足；<br>4. worker 各自收尾使图迁移分布式散落，join 须"后到者点火"分布式推理；`done_at` 标记+`SKIP LOCKED` 轮询编排属过渡补丁（产物存在性即持久完成证明，标记列冗余；进程内 Go channel 只在单进程内存内有效，worker 与编排组件可能分属不同进程/机器，完工通知必须走 MQ） | **`video_task` 升级为派发履历**（行=一次派发：建档事务一次建全、六态 `WAITING|PENDING|RUNNING|FAILED|DONE|CANCELLED`（回退两处：记录重试 `FAILED` 成员按输入定论重落位、`init` 同文件续传 `FAILED→RUNNING`）、`DONE`/历史行常驻留证、行 `id` 自增天然充当版本戳、新派发追加新行）+ **`CG_GO_ORCH` 编排消费者收 `TASK_DONE` 统一收尾**（翻 `*_ver`+置 `DONE`+`WAITING→PENDING` 提拔，零建行零删行；`video_item` 行锁串行化全部收尾使 join 恰由后到者点火一次）；`PENDING` 恢复严格"就绪待跑"语义，重跑作用域按派生闭包确定 |
 
 ---
 
@@ -627,7 +634,7 @@
 
 ### 7.1 MySQL 8.0 完整建表 DDL 与索引设计（5 张表，资产/工单分离）
 
-统一使用 `InnoDB` 引擎与 `utf8mb4` 字符集，普通文本默认 `utf8mb4_0900_ai_ci`；**`platform_uid / external_id / part_id` 使用 `utf8mb4_0900_bin` 精确比较**，不能把大小写不同的 YouTube ID 判为同一标识。**全库不声明 `FOREIGN KEY` 约束**：`creator_id / video_item_id / created_by` 均为裸关联列，引用完整性由应用层保证——下架删除时须在同一事务边界内删 `video_item` + `video_task` 行并清理 S3 对象。全库共 **5 张表**：`sys_user`（用户与角色）、`creator`（创作者账号）、`video_item`（**纯资产表**：分 P 元数据 + 资产版本戳 `*_ver`——`>0`=READY 且值即对象名版本号、`0`=NONE，在途/失败由工单行表达）、`video_task`（**工单表**：在途/失败任务与断点负载 `payload_json`，成功即删行）、`sys_config`（**运行期配置 KV 表**：AI provider、平台凭据与限流旋钮）：
+统一使用 `InnoDB` 引擎与 `utf8mb4` 字符集，普通文本默认 `utf8mb4_0900_ai_ci`；**`platform_uid / external_id / part_id` 使用 `utf8mb4_0900_bin` 精确比较**，不能把大小写不同的 YouTube ID 判为同一标识。**全库不声明 `FOREIGN KEY` 约束**：`creator_id / video_item_id / created_by` 均为裸关联列，引用完整性由应用层保证——下架删除时须在同一事务边界内删 `video_item` + `video_task` 行并清理 S3 对象。全库共 **5 张表**：`sys_user`（用户与角色）、`creator`（创作者账号）、`video_item`（**纯事实表**：分 P 元数据 + 资产事实 `*_ver` 三值——`NULL`=未判定、`0`=终态NONE、`>0`=存在且值=产出任务行 id）、`video_task`（**派发履历表**：行=一次派发任务，含断点负载 `payload_json`）、`sys_config`（**运行期配置 KV 表**：AI provider、平台凭据与限流旋钮）：
 
 ```sql
 -- 0. 系统用户表（配合 Redis Session 实现轻量 RBAC 鉴权）
@@ -649,7 +656,7 @@ CREATE TABLE creator (
     platform     VARCHAR(32)     NOT NULL DEFAULT 'other' COMMENT '开放平台标识(非死枚举): bilibili / youtube / douyin / other 等',
     platform_uid VARCHAR(128) COLLATE utf8mb4_0900_bin NOT NULL COMMENT '平台侧账号标识(区分大小写): B站mid / YouTube channel_id / 自定义标识',
     name         VARCHAR(128)    NOT NULL COMMENT '创作者昵称',
-    avatar_key   VARCHAR(255)    NOT NULL DEFAULT '' COMMENT 'upseek-perm中的头像对象key(无Lifecycle，解决B站防盗链与YouTube外网不可达)',
+    avatar_key   VARCHAR(255)    NOT NULL DEFAULT '' COMMENT 'upseek-perm中的头像对象key(无Lifecycle，解决B站防盗链与YouTube外网不可达;由FETCH_MEDIA经closeTask回填)',
     space_url    VARCHAR(512)    NOT NULL DEFAULT '' COMMENT '主页链接',
     created_at   DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at   DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
@@ -663,7 +670,7 @@ CREATE TABLE video_item (
     id              BIGINT UNSIGNED  NOT NULL AUTO_INCREMENT COMMENT '分P内部唯一主键(全局 video_item_id)',
     creator_id      BIGINT UNSIGNED  NOT NULL COMMENT '关联 creator.id (所属平台由 creator.platform 唯一决定)',
     external_id     VARCHAR(128) COLLATE utf8mb4_0900_bin NOT NULL COMMENT '外部视频标识(区分大小写): BV号 / YouTube ID / 上传生成标识',
-    part_id         VARCHAR(64) COLLATE utf8mb4_0900_bin NOT NULL DEFAULT '1' COMMENT '分P标识(区分大小写): B站cid，单P默认 "1"',
+    part_id         VARCHAR(64) COLLATE utf8mb4_0900_bin NOT NULL COMMENT '平台原生分P标识(区分大小写): B站恒取真实cid(单P=pages[0].cid,CC接口与iframe播放器均消费)；无分P概念的平台(YouTube/无外链上传)取external_id本身(整视频即唯一分P,保证uk非空可判重)',
     page_no         INT UNSIGNED     NOT NULL DEFAULT 1 COMMENT '分P序号(从1开始)',
     ingest_mode     VARCHAR(16)      NOT NULL DEFAULT 'URL_FETCH' COMMENT '当前媒体来源: URL_FETCH(源站拉取) | FILE_UPLOAD(用户上传)，补传时更新',
     created_by      BIGINT UNSIGNED  NOT NULL DEFAULT 0 COMMENT '发起归档的用户 ID (关联 sys_user.id)',
@@ -671,41 +678,44 @@ CREATE TABLE video_item (
     part_title      VARCHAR(256)     NOT NULL DEFAULT '' COMMENT '当前分P子标题',
     description     TEXT             NULL     COMMENT '视频简介原文(详情页展示，GENERATE_SUMMARY时提供给LLM作摘要背景与说话人身份推断依据；由Extractor拉取写入)',
     tags_json       JSON             NULL     COMMENT '视频标签数组，如 ["Redis","分布式锁"]',
-    duration_sec        INT UNSIGNED     NOT NULL DEFAULT 0 COMMENT '当前分P时长(秒)',
+    duration_sec        INT UNSIGNED     NOT NULL DEFAULT 0 COMMENT '当前分P时长(秒): URL条目由Extractor建档时填;上传条目初值0(未知)由FRAMES探测经closeTask回填',
     pub_time            DATETIME         NULL     COMMENT '视频发布时间',
-    cover_key           VARCHAR(255)     NOT NULL DEFAULT '' COMMENT 'upseek-perm中的封面图对象key(无Lifecycle，由Extractor拉取转存或抽帧首帧生成)',
-    source_url          VARCHAR(512)     NOT NULL DEFAULT '' COMMENT '绑定的外部原视频跳转URL(存规范化链接，去掉追踪参数；可由external_id重生成)',
+    cover_key           VARCHAR(255)     NOT NULL DEFAULT '' COMMENT 'upseek-perm中的封面图对象key(无Lifecycle，由Extractor拉取转存或FRAMES首帧生成,键经closeTask回填)',
+    source_url          VARCHAR(512)     NOT NULL DEFAULT '' COMMENT '绑定的外部原视频跳转URL(建档时规范化的既定事实,去追踪参数；url_/other类external_id为单向哈希无法反解,原链仅存于此列;up_无外链为"")',
     extractor_meta_json JSON             NULL     COMMENT '特定平台Extractor私有元数据(供Extractor渲染跳转链接/内嵌播放器)',
-    -- 资产版本戳区: >0=READY(值为产出该资产的video_task.id,即对象名版本号/向量gen), 0=NONE(在途/失败由video_task行存在性表达,见7.1规范)
-    media_ver           BIGINT UNSIGNED  NOT NULL DEFAULT 0 COMMENT '>0=READY,0=NONE；媒体路径为固定约定 media/{id}/{audio,video}.m4s不随ver变,重传媒体翻为新MEDIA工单id',
-    cc_ver              BIGINT UNSIGNED  NOT NULL DEFAULT 0 COMMENT '>0=READY→content/{id}/cc.{ver}.json; 0=NONE(含确认无CC/未拉取,区分看CC工单有无)',
-    asr_ver             BIGINT UNSIGNED  NOT NULL DEFAULT 0 COMMENT '>0=READY→content/{id}/asr.{ver}.json; 0=NONE(含无音轨/无语音的合法空轨,空产物不落盘)',
-    visual_ver          BIGINT UNSIGNED  NOT NULL DEFAULT 0 COMMENT '>0=READY(即Qdrant点payload的gen),0=NONE；构建模型空间见 visual_model',
-    summary_ver         BIGINT UNSIGNED  NOT NULL DEFAULT 0 COMMENT '>0=READY→content/{id}/summary.{ver}.json(内含overall_summary/chapters/speaker_map); 0=NONE未生成',
-    norm_version        INT UNSIGNED     NOT NULL DEFAULT 0 COMMENT '当前已建字幕索引的归一化与n-gram规则版本号(未建索引为0，用于字幕索引失效与自愈判定)',
+    -- 资产事实区(三值事实: NULL=未判定(管线未给出答案,含在途/待重试/未触发一切未定情形),0=终态NONE(该次产出确认无,供消费方当"确定没有"读,不阻重做翻成>0),>0=存在(值=产出它的任务行 id)。事实自足,video_item 对 video_task 零依赖)
+    media_ver           BIGINT UNSIGNED     NULL COMMENT '三值: NULL=未判定;0=终态NONE;>0=READY,值为产出任务行id；媒体路径固定 media/{id}/{audio,video}.m4s 不随派发改名(CompleteMultipartUpload 原子换对象)',
+    cc_ver              BIGINT UNSIGNED     NULL COMMENT '三值: NULL=未判定;0=终态NONE(确认无CC/无登录态可得);>0=READY→content/{id}/cc.{ver}.json(ver=产出任务行id)',
+    asr_ver             BIGINT UNSIGNED     NULL COMMENT '三值: NULL=未判定;0=终态NONE(无音轨/无语音合法空轨,空产物不落盘);>0=READY→content/{id}/asr.{ver}.json(ver=产出任务行id)',
+    visual_ver          BIGINT UNSIGNED     NULL COMMENT '三值: NULL=未判定;0=终态NONE;>0=READY(值=产出任务行id,Qdrant点payload落此戳)；构建模型空间见 visual_model',
+    summary_ver         BIGINT UNSIGNED     NULL COMMENT '三值: NULL=未生成(未判定);0=终态NONE;>0=READY→content/{id}/summary.{ver}.json(ver=产出任务行id;内含overall_summary/chapters/speaker_map)',
+    norm_version        INT UNSIGNED     NOT NULL DEFAULT 0 COMMENT '当前已建字幕索引的归一化与n-gram规则版本号(未建索引为0，用于字幕索引失效与自愈检查)',
     visual_model        VARCHAR(64)      NOT NULL DEFAULT '' COMMENT '当前已建视觉向量的产出空间标识(ai.visual.config的models key,如 wemm_2b_256d；与激活条目不一致时对外派生OUTDATED)',
     created_at      DATETIME(3)      NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at      DATETIME(3)      NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     PRIMARY KEY (id),
     UNIQUE KEY uk_creator_ext_part (creator_id, external_id, part_id),
-    KEY idx_creator_pub (creator_id, pub_time DESC)
+    KEY idx_creator_pub (creator_id, pub_time DESC),
+    KEY idx_created_by (created_by) COMMENT '我的归档按用户过滤'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='视频分P归档主表(纯资产:元数据+资产版本戳;执行态在video_task)';
 
--- 3. 在途与失败任务工单表（资产/作业分离：执行态与断点负载；成功即删行，仅存 PENDING/RUNNING/FAILED）
+-- 3. 任务派发记录表（行=一次派发：建档一次建全管线节点，新派发按作用域追加新行；记录级动词=重试(FAILED 成员按输入定论重落位、同 id 续跑)/取消(全部非终态行原子置 CANCELLED)/清除(删终态记录)；行常驻作履历、全终态记录可整体清理，条目下架级联清。行 id 即该次产物的版本戳）
 CREATE TABLE video_task (
-    id            BIGINT UNSIGNED  NOT NULL AUTO_INCREMENT COMMENT '工单主键(产物对象名与video_item.*_ver中的ver即此值)',
+    id            BIGINT UNSIGNED  NOT NULL AUTO_INCREMENT COMMENT '派发记录主键=产物版本戳(*_ver 存此值,产物键按此命名)',
     video_item_id BIGINT UNSIGNED  NOT NULL COMMENT '关联 video_item.id',
-    task_type     VARCHAR(16)      NOT NULL COMMENT '任务类型: MEDIA(上传/拉流) | CC(字幕拉取，FETCH_MEDIA消费者代管) | FRAMES | ASR | VISUAL | SUMMARY',
-    status        VARCHAR(16)      NOT NULL DEFAULT 'PENDING' COMMENT 'PENDING(待消费/待上传) | RUNNING | FAILED(留存待手动重试)',
-    retry_count   TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '应用层重投次数(对应消息attempt)',
-    error_msg     VARCHAR(1024)    NULL     COMMENT '最近一次失败原因(含 dead_letter / UPLOAD_ABORT 等；详情页展示)',
-    payload_json  JSON             NULL     COMMENT '该任务断点句柄与计划参数(见7.1规范): MEDIA={part_size, audio/video:{upload_id,total_size,state}, file_sha256}; FRAMES={manifest_key,expire_at}; VISUAL={provider快照+batch_size,total_batches,expire_at}; ASR={segment_ms,overlap_ms,total_segments}',
-    created_at    DATETIME(3)      NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    task_type     VARCHAR(16)      NOT NULL COMMENT '节点类型: MEDIA(上传/拉流) | CC(字幕拉取，仅URL来源) | FRAMES | ASR | INDEX(双轨字幕索引) | VISUAL | SUMMARY(懒建行)',
+    group_id      BIGINT UNSIGNED  NOT NULL COMMENT '派发组标识=组内首行(入口行)id,首行自指(建行事务内插首行后回填);一次派发事件聚合为一条任务记录(后台任务列表=id=group_id的行)',
+    status        VARCHAR(16)      NOT NULL COMMENT 'WAITING(等输入定论:建行/重试落位) | PENDING(依赖已清=就绪待跑,对账只读此态) | RUNNING | FAILED | DONE(完成证据留存) | CANCELLED(撤销终态:非失败非完成,记录级原子标死)',
+    retry_count   TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本行内重投次数(对应消息attempt与用户重试;MQ at-least-once 重投不产生新行)',
+    error_msg     VARCHAR(1024)    NULL     COMMENT '本行最近失败原因(含 dead_letter / UPLOAD_ABORT 等；详情页展示,重试时清除)',
+    payload_json  JSON             NULL     COMMENT '该任务断点句柄与计划参数(见7.1规范): MEDIA={part_size, audio/video:{upload_id,total_size,state}, file_sha256}; FRAMES={manifest_key,expire_at}; VISUAL={provider快照+batch_size,total_batches,expire_at}; ASR={segment_ms,overlap_ms,total_segments}; INDEX/CC/SUMMARY 无断点负载(建行时NULL,单发操作;SUMMARY 认领后负载=provider快照,同§754认领快照规则)',
+    created_at    DATETIME(3)      NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT '派发时刻(后台任务历史按此展示)',
     updated_at    DATETIME(3)      NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) COMMENT '分片落盘/进度推进时刷新，传输停滞判定依据',
     PRIMARY KEY (id),
-    UNIQUE KEY uk_video_task (video_item_id, task_type) COMMENT '同一视频同型任务仅一活跃工单=单资源并发互斥锁(撞键即409)',
-    KEY idx_stall (status, task_type, updated_at) COMMENT '停滞扫描: RUNNING且updated_at超1h阈值'
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='任务工单表(执行态+断点负载；成功即删，表体恒小)';
+    KEY idx_item_type (video_item_id, task_type, id) COMMENT '槽位当前行=max(id)查询;同槽位至多一行非终态(不变量由建行/取消的条目行锁事务保证——被新派发超越的旧行恒终态)',
+    KEY idx_group (group_id) COMMENT '组内成员行查询(任务记录展开阶段明细)',
+    KEY idx_stall (status, task_type, updated_at) COMMENT '停滞扫描仅MEDIA: RUNNING且updated_at超1h阈值(传输停滞;计算型阶段死活由MQ租约接管兜,worker零DB提交运行期不刷新本列,WAITING为合法等待不扫描)'
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='任务节点表(执行态+断点负载;行=DAG节点常驻作履历,全终态记录可整体清理)';
 
 -- 4. 运行期配置 KV 表（AI provider、平台凭据与限流旋钮；单行原子更新+短TTL缓存热生效，不重启）
 CREATE TABLE sys_config (
@@ -718,13 +728,13 @@ CREATE TABLE sys_config (
 
 * **`video_task.payload_json` 具体结构规范（每条工单独立持有自己阶段的句柄/参数——原 `video_item.checkpoint_json` 单体分块已按任务行拆散，异构形状各归各列，并行分支不再靠 `JSON_SET` 在同一列上互避）。总原则不变：分片明细与完成集一律不入负载——以 S3 服务端状态为权威（Multipart 的 `ListParts`、按前缀的 `ListObjectsV2`、单对象的 `HeadObject`/`GetObject`），负载只留恢复所需的句柄与计划级参数；错误文案入 `error_msg` 列，不再内嵌 `errors` 映射**：
   * **`MEDIA` 工单（媒体传输共用结构）**：两种来源都记录 `part_size = 8388608`（S3 Multipart 要求非末段 ≥5MiB）与每个流的 `{upload_id, total_size, state}` 三要素——对象 key 按 `media/{video_item_id}/{audio|video}.m4s` 约定式生成不落负载，**已完成 part 不落本地映射**（`ListParts` 为服务端权威）。源站通常是分离音视频流，用户上传最初只有视频文件；这些输入差异不改变续传规则，无需独立 Redis 上传会话。
-  * **断点写入与恢复**：`init` 时 `CreateMultipartUpload` 登记 `upload_id`；每个 `UploadPart` 成功仅刷新工单 `updated_at`（停滞检测），不写负载；恢复时以 `ListParts(upload_id)` 恢复已完成 part，仅传输缺失 part。全部 part 齐备、大小核对通过后 `CompleteMultipartUpload` 合成对象并置 `media_ver`；`upload_id` 已失效（`AbortIncompleteMultipartUpload` 回收）时整体按缺失重建新上传。
+  * **断点写入与恢复**：`init` 时 `CreateMultipartUpload` 登记 `upload_id`；每个 `UploadPart` 成功仅刷新工单 `updated_at`（停滞检测），不写负载；恢复时以 `ListParts(upload_id)` 恢复已完成 part，仅传输缺失 part。全部 part 齐备、大小核对通过后 `CompleteMultipartUpload` 合成对象并经 `closeTask` 翻 `media_ver`；`upload_id` 已失效（`AbortIncompleteMultipartUpload` 回收）时整体按缺失重建新上传。
   * **Lifecycle 与 `expire_at` 语义**：媒体流永久保存于 `upseek-perm`，`MEDIA` 负载**无 `expire_at`**；唯一时限是未完成 Multipart 上传的 `AbortIncompleteMultipartUpload=1d` 会话回收期（由 `weed admin` 调度器每日驱动 `weed worker` 执行，上传停滞判定 `1h` 阈值须远小于它；此外应用层在停滞/换源/删除时主动 `AbortMultipartUpload` 兜底确定时序）。`FRAMES` 负载的 `expire_at` 取最早关键帧对象落盘时间 + `3d`（`upseek-tmp` 内各帧独立 `PutObject` 独立过期；媒体永久后过期只是再生成本，不再是不可恢复损失）。
   * **Lifecycle 定位为泄漏兜底，不参与业务时限**：系统**不定义端到端处理 deadline**——排队与推理时长本身是弹性的（长视频 CPU 推理可数小时），定死会误杀正常任务；现有时限均为**异常检测**而非业务截止：`1h` 传输停滞判定、MQ `attempt` 重试上限与 `invisibleDuration` 租约。`upseek-tmp` 的 Lifecycle 取值（演示默认 `3d`，可配置）仅是经验参照而非硬约束。各阶段消费上游产物前按 `key` 做 `HeadObject` 存在性校验，`upseek-tmp` 产物缺失一律按过期处理从 `upseek-perm` 永久媒体重新生成；`expire_at` 只是免探测的快速估算。
   * **整文件 hash**：用户上传初始化时另记录 `file_sha256`，续传须匹配同一文件的 hash 与大小，`complete` 时由 Go 校验实际整文件内容；更换文件才重置相应上传负载，不能混用旧分片。
-  * **`ASR` 工单（分段检查点）**：仅当音频超过 600s 服务上限、走 TBD-10 分段合并时存在。**分段参数与段结果均不落明细**——定长硬切是确定性函数，负载只记 `{"segment_ms": 600000, "overlap_ms": 10000, "total_segments": N}`（段界由参数现算，无需计划文件；工单 `status` 本身即进度态）；每段完成的转写结果 `PutObject` 至 `items/{id}/asr/{idx}.json`，恢复时 `ListObjectsV2(items/{id}/asr/)` 枚举已完成段，缺失 idx 即待办；全部完成后拉齐段结果合并写入 `content/{id}/asr.{task_id}.json` 并翻牌 `asr_ver`、销单。硬前提：同一 `video_item` 仅一个 ASR 消费者串行推进（`uk_video_task` 唯一键保证）。
-  * **`VISUAL` 工单（批次进度同理）**：`done_batch_keys` 映射废弃——已完成 batch 由 `ListObjectsV2(items/{id}/vec/)` 枚举 `{batch}.bin` 存在性恢复（`PutObject` 原子可见，不存在半写对象）；负载只留 `batch_size`/`total_batches` 计划参数、`expire_at` 估算与**认领时的 provider 快照** `{space, driver, endpoint, dim}`（取自 `ai.visual.config` 的 `active_model` 条目，防任务中途切活跃导致批间混入不同空间）。
-  * **错误文案**：入工单 `error_msg` 列（含 `dead_letter` / `UPLOAD_ABORT` 标记），**每任务单行天然不存在并发互踩**（原 `errors` 阶段名映射废弃）；销单即随之清除，`READY` 资产永不携带旧错误文案；列表页只读资产终态徽章，错误文本供详情页展示。
+  * **`ASR` 工单（分段检查点）**：仅当音频超过 600s 服务上限、走 TBD-10 分段合并时存在。**分段参数与段结果均不落明细**——定长硬切是确定性函数，负载只记 `{"segment_ms": 600000, "overlap_ms": 10000, "total_segments": N}`（段界由参数现算，无需计划文件；工单 `status` 本身即进度态）；每段完成的转写结果 `PutObject` 至 `items/{id}/asr/t{task_id}/{idx}.json`，恢复时 `ListObjectsV2(items/{id}/asr/t{task_id}/)` 枚举本派发的已完成段，缺失 idx 即待办（**tmp 产物键全部带 `t{task_id}` 前缀**：重试同行同 id 天然续跑已写分片，重跑追加新行即换前缀、枚举为空天然清场，旧派发残留由 `3d` Lifecycle 兜底回收）；全部完成后拉齐段结果合并写入 `content/{id}/asr.{ver}.json` 并投 `TASK_DONE`，编排消费者翻牌 `asr_ver`、置 `DONE`。硬前提：同一 `video_item` 仅一个 ASR 消费者串行推进（同槽位至多一行非终态的不变量保证——claim 只命中当前派发行）。
+  * **`VISUAL` 工单（批次进度同理）**：`done_batch_keys` 映射废弃——已完成 batch 由 `ListObjectsV2(items/{id}/vec/t{task_id}/)` 枚举本派发 `{batch}.bin` 存在性恢复（`PutObject` 原子可见，不存在半写对象；task_id 前缀防重跑后误认旧派发 batch 为已完成）；负载只留 `batch_size`/`total_batches` 计划参数、`expire_at` 估算与**认领时的 provider 快照** `{space, driver, endpoint, dim}`（取自 `ai.visual.config` 的 `active_model` 条目，防任务中途切活跃导致批间混入不同空间）。
+  * **错误文案**：入工单 `error_msg` 列（含 `dead_letter` / `UPLOAD_ABORT` 标记），**每任务单行天然不存在并发互踩**（原 `errors` 阶段名映射废弃）；行常驻，`error_msg` 留存至下次重试/重跑时清除，`READY` 资产永不携带旧错误文案；列表页只读资产终态徽章，错误文本供详情页展示。
   ```jsonc
   // MEDIA 工单 payload_json（媒体传输续传句柄）
   {"part_size": 8388608,
@@ -732,7 +742,7 @@ CREATE TABLE sys_config (
    "video": {"upload_id": "4~vB2nQ", "total_size": 18450200, "state": "UPLOADING"},
    "file_sha256": "b94d27b9..."}
   // FRAMES 工单 payload_json
-  {"manifest_key": "items/101/frames.json", "expire_at": 1730086400}
+  {"manifest_key": "items/101/frames/t123/manifest.json", "expire_at": 1730086400}
   // VISUAL 工单 payload_json（provider 为认领时 ai.visual.config active 条目快照）
   {"space": "wemm_2b_256d", "driver": "local_python", "endpoint": "http://gpu:8001", "dim": 256,
    "batch_size": 32, "total_batches": 2, "expire_at": 1730086400}
@@ -751,7 +761,7 @@ CREATE TABLE sys_config (
 ### 7.2 Bleve v2 纯派生倒排索引结构（以 S3 字幕对象为唯一事实源）
 
 * **设计准则（Pure Derived Index）**：`upseek-perm` 中 `cc_ver`/`asr_ver` 所指字幕对象是字幕文本的唯一事实源（Single Source of Truth）。Bleve 仅承担 **`g1 / g2 / g3` 词项位置倒排索引与检索过滤**，**不开启任何 `Store: true` 字段**（不在 Bleve 中重复存储 `raw_text`、`norm_seq`、`anchors_bin` 或 `case_mask`）；词边界校验、极大公共片段提取与 `Anchors`（含 `spk`、`start_ms`、`end_ms`）二分查找均由 Go 按对象键 `GetObject` 解析并缓存于 `otter` L1 内存中完成（S3 不可用时退化——L1 未命中的条目无法解析底稿，仅命中已缓存视频，与媒体/封面可用性同命运）。
-* **底层存储引擎与索引目录**：`scorch`（基于 `zapx` 不可变段文件 + `boltdb` 元数据），单一索引目录 `./data/bleve/subtitles_v{norm_version}.bleve`（双轨文档共存于同一索引以共享全库 IDF 统计基数，通过 `track` 字段过滤）。
+* **底层存储引擎与索引目录**：`scorch`（基于 `zapx` 不可变段文件 + `boltdb` 元数据），单一索引目录 `./data/bleve/subtitles_v{norm_version}.bleve`（双轨文档共存于同一索引以共享全库 IDF 统计基数，通过 `track` 字段过滤）。**`CurrentNormVersion` 为 Go 代码级常量**——归一化规则与 n-gram 参数编在源码里，规则变更=bump 常量发新版（索引目录随版本换新），启动自愈扫描 `norm_version != CurrentNormVersion` 的 `INDEX`-DONE 条目重跑 `INDEX`（追加新派发行）重建。
 * **Document ID**：`fmt.Sprintf("%d:%s", videoItemID, track)`（如 `"101:asr"` 或 `"101:cc"`，与 Go 内存 `otter` L1 缓存的 Key 一一对应）。
 * **文档结构与字段映射（`IndexMapping`，全部 `Store: false`）**：
 
@@ -771,13 +781,14 @@ CREATE TABLE sys_config (
 
 * **Collection 名称**：`visual_frames_{modelSpaceId}`（`modelSpaceId` = `ai.visual.config` 的 `models` key，如 `visual_frames_wemm_2b_256d`，按模型空间物理隔离）。
 * **Vector 参数**：`size = 256`（或 `512`），`distance = Cosine`，开启磁盘 WAL 与 HNSW 索引（可选开启 Qdrant 原生 `TurboQuant 4-bit` 量化）。
-* **Point ID 与重跑幂等覆盖（先按 `video_item_id` 清理再写入）**：
+* **Point ID 与重跑换代（先写新点、再按 `task_id` 删旧点——旧向量重跑全程可检索）**：
   * `point_id = uuid.NewSHA1(uuid.NameSpaceOID, []byte(fmt.Sprintf("%d:%d", videoItemID, clusterIdx)))`；
-  * 当某视频重跑 `EMBED_VISUAL` 写入 Qdrant 时，先按 `Filter(video_item_id == X)` 删除该视频旧代表帧点集（防止重跑后簇数量减少导致尾部旧 `cluster_idx` 残留为孤儿点），再批量 `Upsert` 新点集。
+  * 重跑 `EMBED_VISUAL` 时先批量 `Upsert` 新点集（payload 附 `task_id` = 该次派发行 id），全部完成后按 `Filter(video_item_id ∧ task_id < 当前)` 删除旧点——换代窗口仅为收尾删旧动作，与字幕路"新对象+版本戳翻牌"同语义（见 4.1）；`point_id` 确定性使同 `{item}:{idx}` 幂等覆盖，簇数量减少时尾部旧 `cluster_idx` 点也由 `task_id` 删除兜底，不成孤儿。
 * **Payload JSON 结构**：
   ```json
   {
     "video_item_id": 101,
+    "task_id": 23,
     "creator_id": 12,
     "platform": "bilibili",
     "pub_ts": 1728000000,
@@ -790,11 +801,12 @@ CREATE TABLE sys_config (
     ]
   }
   ```
-* **必须创建的 4 个 Qdrant Payload Index（过滤加速索引）**：
-  1. `video_item_id` (`Integer`)：用于重跑覆盖或视频下架时按 `Filter(video_item_id == X)` 毫秒级删除该视频全部代表帧向量；
-  2. `creator_id` (`Integer`)：按创作者过滤；
-  3. `platform` (`Keyword`)：按创作者所属平台过滤；
-  4. `pub_ts` (`Integer`)：按发布时间区间过滤。
+* **必须创建的 5 个 Qdrant Payload Index（过滤加速索引）**：
+  1. `video_item_id` (`Integer`)：用于换代删除或视频下架时按 `Filter(video_item_id == X)` 毫秒级删除该视频全部代表帧向量；
+  2. `task_id` (`Integer`)：换代删除的 `task_id < 当前` 过滤；
+  3. `creator_id` (`Integer`)：按创作者过滤；
+  4. `platform` (`Keyword`)：按创作者所属平台过滤；
+  5. `pub_ts` (`Integer`)：按发布时间区间过滤。
 
 ---
 
@@ -804,19 +816,20 @@ CREATE TABLE sys_config (
 
 | Bucket | Lifecycle 规则 | 装什么 |
 | :--- | :--- | :--- |
-| **`upseek-perm`** | 无过期规则 + `AbortIncompleteMultipartUpload=1d`（回收烂尾上传会话） | 归档视频封面（`covers/{video_item_id}.webp`）、创作者头像（`avatars/{creator_id}.webp`）、**全部音视频流**（`media/{video_item_id}/{audio|video}.m4s`——用户上传与平台拉取同等永久保存）、**字幕底稿对象**（`content/{video_item_id}/{cc|asr}.{task_id}.json`——按产出工单 id 命名的不可变对象，`cc_ver`/`asr_ver` 版本戳翻牌即版本切换，旧对象翻牌后删除） |
-| **`upseek-tmp`** | `Expiration=3d`（按对象 mtime）+ `AbortIncompleteMultipartUpload=1d`（按 upload 创建时间） | 可再生中间产物，key 前缀统一为 `items/{video_item_id}/`：`frames/{seq}.webp` / `frames.json` / `vec/{batch}.bin` / `asr/{idx}.json` |
+| **`upseek-perm`** | 无过期规则 + `AbortIncompleteMultipartUpload=1d`（回收烂尾上传会话） | 归档视频封面（`covers/{video_item_id}.webp`）、创作者头像（`avatars/{creator_id}.webp`）、**全部音视频流**（`media/{video_item_id}/{audio|video}.m4s`——用户上传与平台拉取同等永久保存）、**字幕底稿对象**（`content/{video_item_id}/{cc|asr}.{ver}.json`——按产出任务行 id 命名的不可变对象，`cc_ver`/`asr_ver` 版本戳翻牌即版本切换，旧对象翻牌后删除） |
+| **`upseek-tmp`** | `Expiration=3d`（按对象 mtime）+ `AbortIncompleteMultipartUpload=1d`（按 upload 创建时间） | 可再生中间产物，key 前缀统一为 `items/{video_item_id}/`，各阶段产物再按派发任务 `t{task_id}` 分前缀（重试同行续跑、重跑新行隔离）：`frames/t{task_id}/{seq}.webp` + `frames/t{task_id}/manifest.json` / `vec/t{task_id}/{batch}.bin` / `asr/t{task_id}/{idx}.json` |
 
 | 对象类型 | 生命周期策略 | 存储格式与内容规范 |
 | :--- | :--- | :--- |
 | **归档视频封面 (`cover_key` = `covers/{id}.webp`)** | `PutObject` 入 `upseek-perm` **永久保存** $\to$ 仅在彻底移除视频时主动 `DeleteObject` | 经 `Extractor` 拉取转存的 `.webp/.jpg` 缩略图（单张 `~20KB`）；凡 `cover_key` 为空（手动上传无平台封面、或源站封面缺失）由 `EXTRACT_FRAMES` 取首张非黑屏关键帧兜底生成 |
 | **原始音视频流 (`media/{id}/audio.m4s` / `media/{id}/video.m4s`)** | `FETCH_MEDIA`（或用户手动分片上传关联）按 `8MB` part 经 **S3 Multipart**（`CreateMultipartUpload → UploadPart → ListParts → CompleteMultipartUpload`）写入 **`upseek-perm` 永久保存**（仅在彻底移除视频时主动级联 `DeleteObject`）；烂尾未完成上传由 `AbortIncompleteMultipartUpload` 回收 | 单一大对象（不再是分片+清单组合）：Multipart complete 后即完整对象，`HeadObject`/`GetObject` 直接寻址；手动上传条目的剥离音轨 `audio.m4s` 由 `EXTRACT_FRAMES` Stream Copy 生成，同样入 `upseek-perm` |
-| **像素预筛后的有效关键帧 (`frame_keys` = `items/{id}/frames/{seq}.webp`)** | `EXTRACT_FRAMES` (Go) 逐帧 `PutObject` 入 `upseek-tmp` $\to$ 在 `3d` 有效期内保留，到期自动清理 | 经 `libavcodec` $Y$ 平面 `dHash+SSIM` 过滤掉 70%+ 静帧后留下的 30~80 张 `360p` `.webp/.jpg` 图片（共 `~1MB`），各帧独立对象独立过期 |
-| **抽帧清单 (`manifest_key` = `items/{id}/frames.json`)** | `EXTRACT_FRAMES` (Go) `PutObject` 入 `upseek-tmp` $\to$ 在 `3d` 有效期内保留，到期自动清理 | JSON 文件：`{"video_item_id": 101, "frames": [{"seq": 0, "start_sec": 0.0, "end_sec": 18.4, "key": "items/101/frames/0.webp"}, ...]}` |
-| **字幕底稿对象 (`cc_ver`/`asr_ver` 所指 = `content/{id}/{cc|asr}.{ver}.json`)** | 由各产出工单 `PutObject` 入 `upseek-perm` **永久保存**（CC 在 `FETCH_MEDIA`、ASR 终稿在 `TRANSCRIBE_AUDIO`）$\to$ 仅在彻底移除视频或翻牌后清理旧版对象（崩溃孤儿语义与有界 GC 对账见 1.5 翻牌序列） | 单视频整篇字幕 JSON：CC 形如 `[{"start_ms":1240,"end_ms":3560,"text":"..."}]`、ASR 形如 `[{"start_ms":1240,"end_ms":3560,"spk":"S01","text":"..."}]`（`spk` 为片前缀局部编号 `S03@2`）；对象按产出工单 `task_id` 命名天然版本化——重跑写新对象、索引就绪后原子翻牌 `*_ver` 版本戳、删旧对象，**重跑期间旧版本持续可读** |
-|| **AI 导读产物对象 (`summary_ver` 所指 = `content/{id}/summary.{ver}.json`)** | `GENERATE_SUMMARY` 工单 `PutObject` 入 `upseek-perm`（**仅在用户按需触发后产生**，入库流水线不自动调 LLM）$\to$ 字幕内容更新时失效删除、彻底移除视频时随 `content/{id}/` 前缀清理 | 单一产物 JSON `{"overall_summary": "...", "chapters": [{"start_sec":0,"end_sec":120,"title":"...","summary":"..."}], "speaker_map": {"S01":"UP主(xxx)"}}`（`speaker_map` 可缺省或为 `{}`）；同样按 `task_id` 版本化——重新生成写新对象、翻牌 `summary_ver`、删旧对象 |
-| **视觉编码分片 (`items/{id}/vec/{batch}.bin`)** | `EMBED_VISUAL` (Go 调 `EmbeddingProvider` 后 `PutObject` 入 `upseek-tmp`) $\to$ 在 `3d` 有效期内保留，到期自动清理 | 标准二进制 Float32 矩阵文件，记录该 Batch 内各帧的 L2 归一化向量；**完成集由 `ListObjectsV2` 前缀枚举恢复，不入工单负载** |
-| **ASR 分段结果 (`items/{id}/asr/{idx}.json`)** | `TRANSCRIBE_AUDIO` 每段完成即 `PutObject` 入 `upseek-tmp`（仅 >600s 长音频产生，段界由 `ASR` 工单 `payload_json` 的 `segment_ms/overlap_ms` 确定性现算，无需计划文件）$\to$ `3d` 到期清理 | 该段原始转写响应 JSON；**已完成段由 `ListObjectsV2` 前缀枚举恢复**，全部齐备后 Go 拉齐合并写入 `content/{id}/asr.{task_id}.json` 并翻牌 `asr_ver` |
+| **像素预筛后的有效关键帧 (`frame_keys` = `items/{id}/frames/t{task_id}/{seq}.webp`)** | `EXTRACT_FRAMES` (Go) 逐帧 `PutObject` 入 `upseek-tmp` $\to$ 在 `3d` 有效期内保留，到期自动清理 | 经 `libavcodec` $Y$ 平面 `dHash+SSIM` 过滤掉 70%+ 静帧后留下的 30~80 张 `360p` `.webp/.jpg` 图片（共 `~1MB`），各帧独立对象独立过期 |
+| **抽帧清单 (`manifest_key` = `items/{id}/frames/t{task_id}/manifest.json`)** | `EXTRACT_FRAMES` (Go) `PutObject` 入 `upseek-tmp` $\to$ 在 `3d` 有效期内保留，到期自动清理 | JSON 文件：`{"video_item_id": 101, "task_id": 9, "frames": [{"seq": 0, "start_sec": 0.0, "end_sec": 18.4, "key": "items/101/frames/t9/0.webp"}, ...]}` |
+| **字幕底稿对象 (`cc_ver`/`asr_ver` 所指 = `content/{id}/{cc|asr}.{ver}.json`)** | 由各产出工单 `PutObject` 入 `upseek-perm` **永久保存**（CC 在 `FETCH_MEDIA`、ASR 终稿在 `TRANSCRIBE_AUDIO`）$\to$ 仅在彻底移除视频或翻牌后清理旧版对象（崩溃孤儿语义与有界 GC 对账见 1.5 翻牌序列） | 单视频整篇字幕 JSON：CC 形如 `[{"start_ms":1240,"end_ms":3560,"text":"..."}]`、ASR 形如 `[{"start_ms":1240,"end_ms":3560,"spk":"S01","text":"..."}]`（`spk` 为片前缀局部编号 `S03@2`）；对象按产出任务行 id 命名天然版本化——重跑写新对象、索引就绪后原子翻牌 `*_ver`、删旧对象，**重跑期间旧版本持续可读** |
+|| **AI 导读产物对象 (`summary_ver` 所指 = `content/{id}/summary.{ver}.json`)** | `GENERATE_SUMMARY` 工单 `PutObject` 入 `upseek-perm`（**仅在用户按需触发后产生**，入库流水线不自动调 LLM）$\to$ 字幕更新后不删——对象内嵌 `{src_asr_ver, src_cc_ver}` 快照失配由前端提示重新生成（§485）、彻底移除视频时随 `content/{id}/` 前缀清理 | 单一产物 JSON `{"overall_summary": "...", "chapters": [{"start_sec":0,"end_sec":120,"title":"...","summary":"..."}], "speaker_map": {"S01":"UP主(xxx)"}}`（`speaker_map` 可缺省或为 `{}`）；同样按 `task_id` 版本化——重新生成写新对象、翻牌 `summary_ver`、删旧对象 |
+| **视觉编码分片 (`items/{id}/vec/t{task_id}/{batch}.bin`)** | `EMBED_VISUAL` (Go 调 `EmbeddingProvider` 后 `PutObject` 入 `upseek-tmp`) $\to$ 在 `3d` 有效期内保留，到期自动清理 | 标准二进制 Float32 矩阵文件，记录该 Batch 内各帧的 L2 归一化向量；**完成集由 `ListObjectsV2` 前缀枚举恢复，不入工单负载** |
+| **ASR 分段结果 (`items/{id}/asr/t{task_id}/{idx}.json`)** | `TRANSCRIBE_AUDIO` 每段完成即 `PutObject` 入 `upseek-tmp`（仅 >600s 长音频产生，段界由 `ASR` 工单 `payload_json` 的 `segment_ms/overlap_ms` 确定性现算，无需计划文件）$\to$ `3d` 到期清理 | 该段原始转写响应 JSON；**已完成段由 `ListObjectsV2` 前缀枚举恢复**，全部齐备后 Go 拉齐合并写入 `content/{id}/asr.{ver}.json` 并翻牌 `asr_ver` |
+| **即时解复用音轨 (`items/{id}/audio/t{task_id}/audio.m4s`)** | `TRANSCRIBE_AUDIO` 认领时由 Go 从 `media/{id}/video.m4s` 即时解复用 Stream Copy 落入 `upseek-tmp`（仅手动上传条目——`audio.m4s` 永久件尚未由 `EXTRACT_FRAMES` 剥出时供 `audio_url`，见 §493）$\to$ `3d` 到期清理，缺失重新解复用 | Stream Copy 剥离的轻量单音轨容器；可再生中间产物，与 `FRAMES` 剥出的永久 `audio.m4s` 内容等价、用途不同（本对象为 ASR 输入桥接） |
 
 ---
 
@@ -836,19 +849,23 @@ CREATE TABLE sys_config (
 
 #### 2. RocketMQ 5.x Topic 与消息体契约（Go 端独占生产与消费）
 * **Topic 1：`UPSEEK_INGEST_TASK`（解析与总结任务队列，全部由 Go 进程消费编排）**
-  * **队列数与顺序语义**：Topic 队列数为 Broker 部署参数 `defaultTopicQueueNums`（发行版默认 8，可按需显式配置；**队列属于 Topic 存储分片，与消费组数量无关**——全部消费组共享同一组队列）；**不依赖队列顺序与 FIFO**——阶段先后由 `video_task` 工单链与产物依赖保证（上游销单时同事务插下游工单）；`SimpleConsumer`（POP 模型）无队列绑定，消费者实例数与队列数解耦。
+  * **队列数与顺序语义**：Topic 队列数为 Broker 部署参数 `defaultTopicQueueNums`（发行版默认 8，可按需显式配置；**队列属于 Topic 存储分片，与消费组数量无关**——全部消费组共享同一组队列）；**不依赖队列顺序与 FIFO**——阶段先后由 `video_task` 节点状态机与产物依赖保证（上游 `DONE` 收尾时同事务提拔下游 `WAITING→PENDING`）；`SimpleConsumer`（POP 模型）无队列绑定，消费者实例数与队列数解耦。
   * **Tag 与消费组划分**：
     * `FETCH_MEDIA`（`CG_GO_MEDIA`）：调 `Extractor` 拉取封面、CC 字幕及 `8MB Range` 音视频流；
     * `EXTRACT_FRAMES`（`CG_GO_MEDIA`）：Cgo `libavcodec` 零拷贝抽帧与 $Y$ 平面预筛；
-    * `TRANSCRIBE_AUDIO`（`CG_GO_ASR`，`SimpleConsumer` 控流）：有音频时调用 Python ASR，无音轨/无语音则空轨不落盘；统一 Batch 更新两轨的非空文档、删除空轨旧文档，置 `asr_ver` 与 `norm_version`；
+    * `TRANSCRIBE_AUDIO`（`CG_GO_ASR`，`SimpleConsumer` 控流）：有音频时调用 Python ASR，无音轨/无语音则空轨不落盘；终稿写 `content/{id}/asr.{ver}.json` 后投 `TASK_DONE`（本节点不碰索引）；
     * `EMBED_VISUAL`（`CG_GO_VISUAL`，`SimpleConsumer` `maxMessageNum=1` + 按 Batch 调 `ChangeInvisibleDuration`）：Go 按 Batch 调用 `EmbeddingProvider` 接口，执行 Medoid 折叠并写入 Qdrant；
-    * `GENERATE_SUMMARY`（`CG_GO_SUMMARY`，用户按需触发）：Go 读取双轨字幕调 LLM 生成摘要、章节与角色映射。
+    * `GENERATE_SUMMARY`（`CG_GO_SUMMARY`，用户按需触发）：Go 读取双轨字幕调 LLM 生成摘要、章节与角色映射；
+    * `BUILD_INDEX`（`CG_GO_INDEX`）：双轨字幕索引构建——菱形汇合节点，认领 `INDEX` 工单（输入=`[ASR,CC]` 双路都有定论后由收尾事务提拔 `PENDING` 并投递；本记录内任一输入 `FAILED` 则同 `FAILED`）；统一 Batch 更新两轨的非空文档、删除空轨旧文档，完工投 `TASK_DONE` 由编排消费者置 `norm_version`；
+    * `TASK_DONE`（`CG_GO_ORCH`，编排消费者）：阶段完工事件——载荷 `{video_item_id, task_type, task_id, error?}`（`task_id` 精确指认被认领的派发行；带 `task_type` 而非 `stage`：`FETCH_MEDIA` 消费者持 `MEDIA`/`CC` 两单需子任务级上报）；`error` 字段即 §479⑤ **自报错误通道**——worker 零 DB 提交，失败只能随事件上报：master 按 `task_id` 定位工单，`error` 空→`closeTask` 收尾事务（翻 `*_ver`+置 `DONE`+提拔后继+投递），`error` 非空→置 `FAILED`+`error_msg` 并按⑤传染子节点，见 4.5 编排消费者段。
   * **Message Key**：`fmt.Sprintf("%d:%s", videoItemID, stageTag)`。
-  * **Message Body JSON**（`stage` 即 Tag 值；`stage→task_type` 映射为 `FETCH_MEDIA→MEDIA+CC`、`EXTRACT_FRAMES→FRAMES`、`TRANSCRIBE_AUDIO→ASR`、`EMBED_VISUAL→VISUAL`、`GENERATE_SUMMARY→SUMMARY`，`attempt` 与工单 `retry_count` 同步）：
+  * **Message Body JSON**（`stage` 即 Tag 值；`stage→task_type` 映射为 `FETCH_MEDIA→MEDIA+CC`、`EXTRACT_FRAMES→FRAMES`、`TRANSCRIBE_AUDIO→ASR`、`BUILD_INDEX→INDEX`、`EMBED_VISUAL→VISUAL`、`GENERATE_SUMMARY→SUMMARY`（`TASK_DONE` 载荷直接带 `task_type`+`task_id` 不经映射），`attempt` 与工单 `retry_count` 同步）：
     ```json
     {
       "trace_id": "c4f1a2...",
       "video_item_id": 101,
+      "task_type": "VISUAL",
+      "task_id": 23,
       "creator_id": 12,
       "external_id": "BV1xx411c7mD",
       "part_id": "12345678",
@@ -856,8 +873,9 @@ CREATE TABLE sys_config (
       "attempt": 1
     }
     ```
+    `task_type`+`task_id` 由投递方（建行/收尾提拔）随消息写入，worker 据此 CAS 认领该行（同槽位非终态行至多一行，重复消息自然撞 `status='PENDING'` 条件被吞）。
 * **下架删除同步幂等执行（不走 MQ 消息）**
-  * **删除前置边界**：若目标 `video_item` 存在 `PENDING`/`RUNNING` 工单（媒体传入中或任一处理任务在途），直接拒绝删除请求并返回 `409 Conflict`；`FAILED` 工单随行删除。
+  * **删除前置边界**：若目标 `video_item` 存在非终态工单（`WAITING`/`PENDING`/`RUNNING`——管线在飞，含等输入的节点），直接拒绝删除请求并返回 `409 Conflict`；终态（`FAILED`/`DONE`/`CANCELLED`）工单随行删除（历史派发行一并级联清）。
   * 对处于终态的视频发起 `DELETE /api/v1/videos/{id}` 时，由持有内嵌 Bleve 句柄的 Go 进程直接在请求内同步幂等清理：**先删内嵌 Bleve 索引文档 (`"{id}:asr"` / `"{id}:cc"`) + Qdrant 向量（按 `video_item.visual_model` 对应 Collection 的 `video_item_id` Filter）+ S3 对象（`upseek-perm` 的 `covers/{id}.webp`、`media/{id}/` 与 `content/{id}/` 前缀下全部对象、`upseek-tmp` 的 `items/{id}/` 前缀下全部残留对象，经 `ListObjectsV2`+`DeleteObjects` 幂等清理，另 `AbortMultipartUpload` 未完成的上传），全部成功后再同一事务物理删除 `video_task` 与 `video_item` 记录**。
 
 ---
@@ -866,16 +884,23 @@ CREATE TABLE sys_config (
 
 1. **媒体分片传入与断点续传（两种来源共用检查点，用户上传经 Go 代理）**：
    * **共用处理**：Go 源站下载器与用户上传接口均先读取 `MEDIA` 工单 `payload_json` 取 `upload_id`，再通过相同的 `UploadPart` 落盘、`ListParts` 恢复与 `CompleteMultipartUpload` 合成逻辑写入 `upseek-perm`。差别只是前者用 HTTP Range 取得缺失字节，后者由浏览器按返回的缺失范围发送文件分片；浏览器不直连内网 S3。
-   * **先建档，后传文件**：上传新建由建档接口在一个 MySQL 事务中创建 `video_item + video_task(MEDIA, PENDING)`，返回条目 ID；给已有条目补传直接复用其 ID（重建/复用 `MEDIA` 工单）。以下上传接口由两种场景共用。
-   * `POST /api/v1/videos/{id}/upload/init`：校验 `MEMBER/ADMIN` 权限；前置要求该条目除 `MEDIA` 外无其他在途工单（`PENDING/RUNNING`，否则返回 `409`，避免新旧媒体产物混写）——`init` 本身就是 `MEDIA` 工单的驱动入口，故 `MEDIA` 任意态均可进入：`RUNNING` 且 hash 相同为幂等续传、`RUNNING/PENDING/FAILED` 换文件或接管为上传、缺省为 `READY` 条目换源补传。接收整文件 `file_sha256` 与大小，将 `MEDIA` 工单置 `RUNNING`、当前来源置为 `FILE_UPLOAD`，`CreateMultipartUpload`（`upseek-perm` 的 `media/{id}/video.m4s`）登记 `upload_id` 入负载，记录文件信息并以 `ListParts` 返回仍需上传的 `partNumber[]`。同一文件续传保留工单负载与 `upload_id`；切换来源或更换文件时 `AbortMultipartUpload` 并重置对应负载，保留归档元数据、封面与 `cc_ver` 所指字幕对象。
+   * **先建档，后传文件**：上传新建由建档接口在一个 MySQL 事务中创建 `video_item + video_task` 全套管线节点（`MEDIA` `PENDING` + 下游 `WAITING`），返回条目 ID；给已有条目补传直接复用其 ID（重跑 `MEDIA` 追加新派发行并按派生闭包连带追加下游新行）。以下上传接口由两种场景共用。
+   * `POST /api/v1/videos/{id}/upload/init`：校验 `MEMBER/ADMIN` 权限。`init` 是 `MEDIA` 槽位的驱动入口，按文件身份分流：① **同文件续传**（`file_sha256`+大小与负载匹配、且该行所属记录无 `CANCELLED` 成员——已取消记录不复活，同文件落②新派发）——`PENDING`（就绪等传）/`RUNNING` 行直驱 `RUNNING` 幂等返回剩余 `partNumber[]`、`FAILED` 行 `FAILED→RUNNING` 由客户端直驱复跑（`upload_id` 续用）；② **换文件/换源**——按 `MEDIA` 入口走新派发：范围 `{MEDIA,FRAMES,ASR,VISUAL,INDEX}`，任一槽位当前行非终态即 `409`（任务冲突不新建，旧任务未收尾先取消其记录；`CC`/`SUMMARY` 在飞不涉作用域不阻塞），通过则追加新行组、`AbortMultipartUpload` 旧会话并重置上传负载。接收整文件 `file_sha256` 与大小，建行/复跑后 `CreateMultipartUpload`（`upseek-perm` 的 `media/{id}/video.m4s`）登记 `upload_id` 入负载，记录文件信息并以 `ListParts` 返回仍需上传的 `partNumber[]`；`ingest_mode` 更新为 `FILE_UPLOAD`，保留归档元数据、封面与 `cc_ver` 所指字幕对象。
    * `PUT /api/v1/videos/{id}/upload/chunks/{idx}`：浏览器用 `File.slice()` 只发送未完成分片；Go 接收 $\le 8\text{MB}$ 分片，`UploadPart` 写入 `upseek-perm` 成功后仅刷新工单 `updated_at`（已完成 part 由 `ListParts` 权威记账，不落负载）。
-   * `POST /api/v1/videos/{id}/upload/complete`：确认分片齐备，按顺序流式计算整文件 SHA-256 并核对大小，不匹配则拒绝完成。通过后合成视频流对象，同事务置 `media_ver`、销 `MEDIA` 单、插 `FRAMES`/`ASR` 工单，投递 `EXTRACT_FRAMES`；不新建条目，同一上传的重复完成按幂等方式处理。
+   * `POST /api/v1/videos/{id}/upload/complete`：确认分片齐备，按顺序流式计算整文件 SHA-256 并核对大小，不匹配则拒绝完成。前置要求本 `MEDIA` 行已 `RUNNING`（`init`① 已翻；`PENDING`/`FAILED`/`CANCELLED` 行一律先走 `init` 分流，不由 `complete` 越级驱动）。通过后合成视频流对象，经内联 `closeTask` 同事务置 `media_ver`、`MEDIA` →`DONE` 并按 §479④ 提拔下游（`FRAMES`/`ASR` →`PENDING` 各投其 stage 消息）；不新建条目，同一上传的重复完成按幂等方式处理（`closeTask` 行非 `RUNNING` 即丢弃）。
    * **手动上传 `external_id` 生成规则**：新建条目时，已知平台从 `Extractor.Analyze()` 提取真实标识，并校验所属平台与选定创作者一致；未知平台非空 URL 使用 `"url_" + sha256(source_url)[:16]`；无 URL 时使用 `"up_" + uuid_v4()`。标识在建档时入库，给已有条目补传不改变其外部标识。
 2. **SSE 进度流（MySQL 权威初始态 + Go 进程内 `ProgressHub` 实时广播）**：
    * `GET /api/v1/videos/{id}/events`：先订阅 Go 进程内 `ProgressHub` 的 Channel，再读 `video_item`（`*_ver` 版本戳）+ `video_task`（在途/失败工单）聚合成快照发送；后续通知到来时重读两表聚合发送，断线重连重新发送快照。不引入持久事件日志，不双写 Redis 状态。
+   * **任务记录与产物重做接口（REST，均 `MEMBER/ADMIN`）**：
+     * `GET /api/v1/tasks`：任务记录列表——记录=同 `group_id` 行组（列表行取 `id=group_id` 的入口行，成员明细随行展开），含徽标、`error_msg` 与各动作可用性（谓词见 §479⑥⑦）；
+     * `POST /api/v1/tasks/{group_id}/retry`：记录重试——前置"有 `FAILED` 成员、无 `CANCELLED` 成员且 `FAILED` 成员仍为槽位当前行（未被新派发超越）"，不满足 `409`；通过则 `FAILED` 成员按 §479④ 重落位；
+     * `POST /api/v1/tasks/{group_id}/cancel`：记录取消——全部非终态成员原子置 `CANCELLED`；记录已全终态即 `409`（无活可取消）；
+     * `DELETE /api/v1/tasks/{group_id}`：清除——记录全部成员终态才可删，含非终态成员即 `409`；
+     * `POST /api/v1/videos/{id}/redo`：产物级重做——body `{target: "asr"|"cc"|"index"|"visual"|"summary"|"media"}`，按 §485 派生闭包建行，作用域任一槽位非终态 `409`；
+     * `POST /api/v1/videos/{id}/summary`：导读触发——前置 `asr_ver>0` 或 `cc_ver>0`（§121），懒建行冲突 `409`。
 3. **Go $\leftrightarrow$ Python 无状态推理服务 HTTP 契约**：
    * **视觉 Embedding**：遵循标准 `POST /v1/embeddings`（见 3.1.3 节）；
-   * **语音转写与分离（ASR）**：`POST /v1/asr/transcriptions`（服务地址经 `ai.asr.config` 的 `active_model` 条目供给），请求体为 `{"audio_url": "<Presigned GET URL：upseek-perm/media/{id}/audio.m4s>", "hotwords": ["..."]}`，返回结构化分句 `{"segments": [{"start_ms": 1240, "end_ms": 3560, "spk": "S01", "text": "..."}]}`；无语音返回 `{"segments":[]}`。Go 以 `aws-sdk-go-v2` Presign 生成短时效 URL 传入，Python 侧不持有 S3 凭据、保持无状态；无音轨由 Go 直接使用空结果，不向 Python 发送无效 URL。
+   * **语音转写与分离（ASR）**：`POST /v1/asr/transcriptions`（服务地址经 `ai.asr.config` 的 `active_model` 条目供给），请求体为 `{"audio_url": "<Presigned GET URL：upseek-perm/media/{id}/audio.m4s（上传条目且 audio.m4s 尚未剥出时，为 Go 从 video.m4s 即时解复用落 upseek-tmp 的音轨对象，见 §493）>", "hotwords": ["..."]}`，返回结构化分句 `{"segments": [{"start_ms": 1240, "end_ms": 3560, "spk": "S01", "text": "..."}]}`；无语音返回 `{"segments":[]}`。Go 以 `aws-sdk-go-v2` Presign 生成短时效 URL 传入，Python 侧不持有 S3 凭据、保持无状态；无音轨由 Go 直接使用空结果，不向 Python 发送无效 URL。
 
 ---
 
@@ -883,10 +908,10 @@ CREATE TABLE sys_config (
 在正式固化模型与参数前，通过轻量测试脚本验证以下几项：
 1. **Embedding 延迟与显存/内存实测**：测试单张 360P 视频帧与单条文本/裁剪图 Query 在运行本地 `WeMM-Embedding-2B`（或在线 `Qwen3-VL-Embedding-8B` / 百炼 `qwen3-vl-embedding`）时的耗时。
 2. **MRL 截断、像素预筛与 Medoid 聚簇阈值验证**：在 1 期含 PPT/代码的教程视频上对比 Cgo $Y$ 平面 `dHash+SSIM` 的静帧过滤比例（目标过滤 70%+ 静帧），以及 `256` 维与 `512` 维下“局部裁剪图搜原图（带 Task Prompt）”的 Top-3 召回率。
-3. **B 站 / YouTube `Extractor` 连通性验证**：验证 WBI 签名、带/不带 `SESSDATA` 两种形态下的 CC 字幕获取（未配置登录态按无 CC 终态销单、`need_login_subtitle` 静默空值记 `SESSDATA_STALE` 告警）及 `8MB Range` 分片下载与 S3 Multipart 合成后的 `GetObject` 读取。
+3. **B 站 / YouTube `Extractor` 连通性验证**：验证 WBI 签名、带/不带 `SESSDATA` 两种形态下的 CC 字幕获取（未配置登录态按 `cc_ver=0` 终态置 `DONE`、`need_login_subtitle` 静默空值记 `SESSDATA_STALE` 告警）及 `8MB Range` 分片下载与 S3 Multipart 合成后的 `GetObject` 读取。
 4. **字幕检索验证**：字面召回属性测试、归一化单元测试与排序评测，见 4.3.7。
-5. **核心业务演示验证**：覆盖链接入库、原子建档后媒体传入中（`MEDIA` 工单 `RUNNING`）上传并校验整文件 hash、拉流失败后在原条目补传、仅 CC/空 ASR 与双空字幕、**ASR 重跑期间旧字幕对象持续可读**（新对象按 `task_id` 命名翻牌后才切换）及翻牌后的缓存和导读失效、阶段失败重试（`FAILED` 工单置回 `PENDING`）；以这些可复现流程作为一期验收，不扩展为生产级混沌测试。
-6. **断点续传演示验证**：分别在源站拉取和浏览器上传完成部分 part 后中断，再恢复同一条目；确认经 `ListParts` 恢复后已完成 part 被复用，仅缺失 part 重新传输，`CompleteMultipartUpload` 后对象大小正确，用户上传的整文件 hash 校验通过。两种来源传输期间 `MEDIA` 工单存活（前端显示"传入中"），媒体就绪后销单并置 `media_ver` 接续处理。
+5. **核心业务演示验证**：覆盖链接入库、原子建档后媒体传入中（`MEDIA` 工单 `RUNNING`）上传并校验整文件 hash、拉流失败后在原条目补传、仅 CC/空 ASR 与双空字幕、**ASR 重跑期间旧字幕对象持续可读**（新对象按 `task_id` 命名翻牌后才切换）及翻牌后的缓存失效与导读快照失配提示、记录重试（`FAILED` 成员按定论重落位，输入失败的下游同为 `FAILED` 一并复活）、任务取消（记录级原子标死：等待/排队/在跑一并置 `CANCELLED`，在跑协作早退+迟到结果丢弃）；以这些可复现流程作为一期验收，不扩展为生产级混沌测试。
+6. **断点续传演示验证**：分别在源站拉取和浏览器上传完成部分 part 后中断，再恢复同一条目；确认经 `ListParts` 恢复后已完成 part 被复用，仅缺失 part 重新传输，`CompleteMultipartUpload` 后对象大小正确，用户上传的整文件 hash 校验通过。两种来源传输期间 `MEDIA` 工单存活（前端显示"传入中"），媒体就绪后经 `closeTask`（编排消费者/上传 `complete` 内联）置 `DONE` 并翻 `media_ver` 接续处理。
 7. **TODO：Lifecycle 执行链路端到端验证**：已验证配置面（`PutBucketLifecycleConfiguration`/`Get` 回显 `Expiration=3d`+`AbortIncompleteMultipartUpload=1d`，`weed admin` 调度器 `daily_run` 实际执行），**未验证到期动作**——需用短周期规则建测试桶（或对既有桶耐心观察 3d）确认 ① 对象到点真被删（`HeadObject` 404）、② 烂尾 Multipart 会话到点被 abort。注意已知不对称：Multipart 写路径会按 Lifecycle 推导 needle TTL（落 `ttl=3d` 卷类），普通 PUT 落 `ttl=0` 卷类，后者完全依赖 worker 删除。
 
 ---
@@ -898,7 +923,7 @@ CREATE TABLE sys_config (
    * 即使采用“原视频流仅存内网 S3 不对外分发 + 仅展示短字幕 Snippet + 跳转回原视频”的最小化设计，抓取外部平台音视频流本身仍可能触及平台服务条款（ToS）限制。因此系统仅支持对用户主动提交的少量示例视频进行按需索引，严禁全站自动化爬虫或公开提供原片/完整字幕下载；且预留按 `video_item_id` 一键清理全部索引、向量与媒体对象的下架接口。
 2. **敏感凭据安全（`SESSDATA` 与 API Key）**：
    * Bilibili 的 `SESSDATA` 属于高敏感登录态凭据，严禁硬编码或提交至 Git 仓库。**平台登录态与第三方 API Key 存 `sys_config` 键而非环境变量**——`extractor.bilibili = {"sessdata": "..."}`、provider 凭据内联于 `ai.*.config` 的 `models` 条目 `credential` 字段：凭据会过期（B 站会话约月粒度失效），DB 存储支持**热轮换不重启**且管理面可对凭据做失效标记与脱敏展示（`sk-***`），日志拦截器同步对 Cookie 与 Authorization 头做掩码。
-   * **登录态为可选增强而非门槛**：`extractor.bilibili.sessdata` 可留空——空时以匿名形态抓取（CC 轨缺位，走 `cc_ver=0` 终态），不视为故障；已配置而遇 `need_login_subtitle=true && subtitles=[]` 形态（接口对无效登录态不报错、只回空列表）时按疑似失效处理——`CC` 工单照常按无 CC 销单，仅以 `SESSDATA_STALE` 日志告警提示运维更新凭据，不置 `FAILED` 骚扰用户。
+   * **登录态为可选增强而非门槛**：`extractor.bilibili.sessdata` 可留空——空时以匿名形态抓取（CC 轨缺位，走 `cc_ver=0` 终态），不视为故障；已配置而遇 `need_login_subtitle=true && subtitles=[]` 形态（接口对无效登录态不报错、只回空列表）时按疑似失效处理——`CC` 工单照常按无 CC 置 `DONE`（`cc_ver=0` 终态），仅以 `SESSDATA_STALE` 日志告警提示运维更新凭据，不置 `FAILED` 骚扰用户。
    * 严格遵守请求限流（Rate Limiting），防止测试账号因高频请求触发平台封禁。
    * **TODO：开发期中间件凭据同为明文入库**（`docker-compose.yml` 头部有完整清单）：`deploy/seaweedfs/s3.json` S3 密钥、MySQL root、weed admin 密码；且 S3/管理端口当前绑 `0.0.0.0` 对 LAN 开放。仅可接受为一次性 dev 值，上线前必须按 compose 头部 TODO 完成端口绑定收紧、身份拆分与凭据外置。
 3. **模型开源许可证合规**：

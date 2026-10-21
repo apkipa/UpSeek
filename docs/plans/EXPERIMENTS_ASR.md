@@ -185,12 +185,12 @@ You are a helpful assistant.<|im_end|>
 按架构文档 §7.6.3 契约将上述加速引擎封装为独立 FastAPI 服务（代码：`python/upseek_inference/`），引擎本体与测试脚本同源移植为 `AsrEngine` 类（Triton 内核 + CUDAGraph 逻辑不变，全部 GPU 状态经 `threading.Lock` 串行化）。
 
 - **启动**：`uv run python -m upseek_inference.serve asr --port 8101`；模型在 lifespan 中加载（含权重融合 + 静态 KV + Graph 捕获实测 `9.0s`），`GET /readyz` 在未就绪前返回 `503`。
-- **契约接口**：`POST /v1/asr/transcriptions`（内部契约，非 Whisper 兼容——`spk` 分离/`audio_url` 自取/`hotwords` 在 OpenAI 规范中无对应），请求体 `{"audio_url": "...", "hotwords": [...], "max_new_tokens": 32768}`；`audio_url` 支持 `http(s)://`（SeaweedFS fid）、`file://` 与裸本地路径（开发便利）。**时长契约：≤ 600 秒（10 分钟），超出返回 413**；更长音频由 Go 侧分段多次调用并合并（TBD-10）。返回 `{"segments": [{"start_ms","end_ms","spk","text"}], "stats": {...}}`，无音轨/无语音返回 `{"segments": [], "stats": {"duration_s", "audio_decode_ms"}}`。
+- **契约接口**：`POST /v1/asr/transcriptions`（内部契约，非 Whisper 兼容——`spk` 分离/`audio_url` 自取/`hotwords` 在 OpenAI 规范中无对应），请求体 `{"audio_url": "...", "hotwords": [...], "max_new_tokens": 32768}`；`audio_url` 支持 `http(s)://`（S3 Presigned GET / 任意可读 URL）、`file://` 与裸本地路径（开发便利）。**时长契约：≤ 600 秒（10 分钟），超出返回 413**；更长音频由 Go 侧分段多次调用并合并（TBD-10）。返回 `{"segments": [{"start_ms","end_ms","spk","text"}], "stats": {...}}`，无音轨/无语音返回 `{"segments": [], "stats": {"duration_s", "audio_decode_ms"}}`。
 - **并发与取消**：HTTP 层（uvicorn + 线程池）接受并发；拉流/PyAV 解码在锁外并行，GPU 推理经 `Lock` 串行（CUDAGraph/静态 KV 为单实例状态，串行是正确性前提）。**客户端断连协作式取消已实装**：每请求携带 `threading.Event`，`disconnect_watcher` 探测 `http.disconnect` 后置位——等锁中的 `acquire_with_cancel` 立即放弃、decode/推理阶段边界与解码循环批边界亦查标志（置位时刻已入队的当前批 ≤32 步照常执行完——无法从 stream 撤回，粒度即 `REPLAY_BATCH`），统一抛 `InferenceCancelled` → `499` + 日志。**网络拉流为真异步中断**：`audio_url` 的 http(s) 拉取走 lifespan 级共享 `httpx.AsyncClient` + `with_cancel`，断连时 `task.cancel()` 级联掐断在飞的 socket 读（服务端观测到上游 BrokenPipe 即中止发送），而非等 fetch 自然返回；本地 `file://`/裸路径经 `to_thread` 执行（毫秒级，阶段边界检查足够）。
 - **实测**（`python/testdata/test_api_smoke.py`，两服务同卡共存 `vram_used=8.2 GiB`）：
   - `talk_show`（110.2s 无热词）：HTTP 端到端返回 **`32` 段、说话人 `S01~S08`、时间戳严格单调**，`wall=2.26s`、`e2e=306.7 tok/s`、`RTF=0.021`（`47.7×` 实时），与脚本直跑结果逐段一致；
   - `anime_pv` + 热词 `["碧蓝航线","绊爱","Kizuna AI"]`：`10` 段且转写文本中含 `Kizuna AIです。`（热词注入经 HTTP 层生效）；
-  - 返回字段与 `asr_transcript_json` 存储契约 `[{"start_ms","end_ms","spk","text"}]` 逐字段对齐；
+  - 返回字段与 ASR 字幕对象（`content/{id}/asr.{task_id}.json`）存储契约 `[{"start_ms","end_ms","spk","text"}]` 逐字段对齐；
   - 取消回归（`testdata/test_api_cancel.py`）：等锁中被断连的请求不消耗推理周期（后续请求 `wall≈baseline` 而非 `baseline+一拍`）；解码中被断连在下一检查点释放锁（后续请求 `wall 2.2s vs 基线 2.4s`，被中止者为 `max_sec=400` 长音频）；**拉流中被断连为真 socket 中断**——限速媒体服务器在客户端断开后仅发出 `29%` 载荷即撞上 BrokenPipe（证明 httpx 读被 task-cancel 掐断，而非线程跑完自然返回），服务端日志出现 `transcribe cancelled: client disconnected`。计时用例走长连接以排除 WSL2 localhost 偶发 connect stall（观测 ~1.3s）。
 
 ---
