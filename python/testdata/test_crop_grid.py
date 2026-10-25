@@ -14,7 +14,7 @@ for vi, path in enumerate(VIDEOS):
     fps = vr.get_avg_fps()
     for fi in range(0, len(vr), int(SAMPLE_EVERY_SEC * fps)):
         frames.append(Image.fromarray(vr[fi].asnumpy()))
-        meta.append((vi, fi / fps))
+        meta.append((vi, float(vr.get_frame_timestamp(fi)[0])))
 
 model = SentenceTransformer(MODEL_ID, trust_remote_code=True, device="cuda")
 doc_emb = model.encode_document([{"image": f} for f in frames],

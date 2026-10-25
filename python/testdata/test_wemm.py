@@ -28,7 +28,7 @@ for vi, path in enumerate(VIDEOS):
     for fi in range(0, len(vr), step):
         img = Image.fromarray(vr[fi].asnumpy())
         frames.append(img)
-        meta.append((vi, fi / fps))
+        meta.append((vi, float(vr.get_frame_timestamp(fi)[0])))
     print(f"{path}: sampled {sum(1 for m in meta if m[0] == vi)} frames", flush=True)
 
 # --- 2. load model ---

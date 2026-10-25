@@ -17,7 +17,7 @@
 > - **v0.12**：**运行期配置收敛 `sys_config`**——新增第 5 张表 `sys_config(cfg_key, cfg_value JSON)` 承载运营配置：推理 provider 按 kind 分键 `ai.visual.config / ai.llm.config / ai.asr.config`（各含 `active_model` + `models` 产出方条目 map，条目内联 `driver/endpoint/credential/dim` 等参数，key 即产出方标识）、平台凭据 `extractor.{platform}`、限流旋钮 `ratelimit.{scope}`；Embedding provider 选型从 `config.yaml` 静态绑定改为**运行期热切换**（写走 `active_model`、查同空间、`visual_model ≠ active_model` 派生 OUTDATED、条目删除即空间下线），SESSDATA 等凭据从环境变量迁入可热轮换的 DB 键，且登录态弱化为可选增强——CC 轨尽力而为：未配置/疑似失效/本无 CC 均走 `NONE` 终态销单，`SESSDATA_STALE` 仅日志告警不置 `FAILED`；导读产物同步归位 S3——`overall_summary`/`chapters`/`speaker_map` 合成单一 `content/{id}/summary.{ver}.json` 对象（§1.5、§7.4 同步）；**资产指针/状态合并为版本戳**——`cc_key`/`asr_key`/`summary_key` 与五个 `*_status` 列收敛为 `media_ver`/`cc_ver`/`asr_ver`/`visual_ver`/`summary_ver` 五列 `BIGINT`（`>0`=READY 且值即产出工单 id、对象名版本号/向量版本戳，`0`=NONE），指针与状态同列消除"READY 但指针缺失"类不一致；`cover_key` 保留（固定路径覆盖写无版本语义），ASR/CC/视觉空轨一律不落盘以保证 `ver=0` 无歧义（§1.5、§6.2、§7.1、§7.4 同步）。
 > - **v0.13**：**工单表升级为派发履历 + 资产表升级为纯事实表**——`video_item.*_ver` 改三值事实语义（`NULL`=未判定/`0`=终态NONE/`>0`=存在且值=产出任务行 `id`，`video_item` 对 `video_task` 零依赖）；`video_task` 行语义改为**一次派发记录**（`status` 扩为 `WAITING|PENDING|RUNNING|FAILED|DONE|CANCELLED` 六态（回退两条：记录重试 `FAILED` 成员按输入定论重落位、`init` 同文件续传 `FAILED→RUNNING`；`CANCELLED`=撤销终态、取消为记录级原子操作；含 `CANCELLED` 成员、或 `FAILED` 成员已被新派发超越的记录均不可重试；输入失败在记录内传染下游 `FAILED`）；建档一次建全管线节点，**重跑=追加新行**、行 `id` 自增天然充当版本戳，`group_id`=组内首行 id 将一次派发聚合为一条任务记录，历史行常驻=派发履历、全终态记录可整体清理，同槽位至多一行非终态）；`PENDING` 恢复严格"就绪待跑"语义，输入就绪由上游收尾事务内 `WAITING→PENDING` 提拔承担；执行侧引入 **`TASK_DONE` 事件 + `CG_GO_ORCH` 编排消费者（master）**——worker 只做 claim→干活→投 done→ACK 零 DB 提交，全部图迁移收敛于 master 收尾事务（翻 `*_ver`+置 `DONE`+提拔+投递，零建行零删行）；调度依赖与数据派生依赖分离，新派发作用域按派生闭包确定、**门禁=作用域内无非终态行（任务冲突不新建、派发不触碰旧行；行 status 不绑派发语义，是不是重跑看 `ver` 事实）**；依赖检查按输入类型读当前行——在跑/在排则等，本记录内输入 `FAILED` 则传染 `FAILED`（缺席≠失败：`ver` 已判定没有的输入照常取用），都有定论动工时按 `ver` 事实取用输入（等待恒为本任务成员，跨任务等待不可达）；重试=`FAILED` 成员同行续跑、重试成功与一次成功同态（断点与"产物即完成证明"靠同 `id` 键），重跑换新行隔离，tmp 产物键统一 `t{task_id}` 前缀隔离派发；双轨 Bleve 建索引从 `ASR` 体内拆为独立 `INDEX` 节点（本管线首个菱形 输入=`[ASR,CC]`，`{ASR,CC}→INDEX`），`SUMMARY` 保持唯一懒建行节点、数据派生但调度不入图（§4.5、§7.1、§500、§845 同步）。
 > - **v0.14**：**媒体包合并、`SUMMARY` 入图与重跑语义归位**——`CC` 不再是独立节点，并入媒体包（`FETCH_MEDIA` 一次取回封面/音视频流/字幕，同一行同一成败；建档一次建全 5 行、自动总结开启时 6 行），`INDEX` 降为单输入（`ASR`；`CC` 按 `cc_ver` 事实读）；`SUMMARY` 由建档时的自动总结开关决定是否为入库 DAG 末位节点（边 `{VISUAL,INDEX}→SUMMARY`，手动触发则另建单节点 DAG），任何重跑的派生闭包都不含它；**重跑语义归位到条目面**（对 `video_item` 的产物“再做一份”），任务行只是执行物化、与既有行零结构关联；Bleve 目录改为启动时先删后建（只保留 `subtitles_v{CurrentNormVersion}`），并显式接受“字幕翻牌 → 索引完成”的已知窗口；启动自愈扩为两条触发条件；`TASK_DONE` 载荷加 `result`（`FRAMES` 的 `duration_sec`）、`MEDIA` 负载加行级 `driver`；新增配置键 `summary.auto`（自动总结开关）与 `task.retention`（终态记录 TTL 清理），并补“启动 `RUNNING` 清扫”兜底；聚簇合并阈值定为 `τ = 0.96`；视觉与字幕的时间轴 RRF 融合降为二期 TODO；行号式引用统一改为章节号；本版取代 v0.13 中“`{ASR,CC}→INDEX` 菱形汇合”与“`SUMMARY` 不入图”的表述。
-> - **v0.15**：**检索形态与向量换代定案**——检索收敛为「搜台词 / 搜画面」两个入口，底层四种策略（文搜文档 → Bleve；文搜帧 / 图搜帧 / 图文融合搜帧 → Qdrant），图文融合为同一输入项的一次编码；三条指令自定（候选帧 / 图搜帧 / 文搜帧），不逐字沿用官方模板；Qdrant 点改为随机 UUID + `visual_ver` 代次，删除确定性 `point_id` 与 `cluster_idx`，换代固定为“清本代 → 追加 → 翻牌 → 删非当前代”四步，代次过滤放在检索后的 MySQL join 并过采样；
+> - **v0.15**：**检索形态与向量换代定案**——检索收敛为「搜台词 / 搜画面」两个入口，底层四种策略（文搜文档 → Bleve；文搜帧 / 图搜帧 / 图文融合搜帧 → Qdrant），图文融合为同一输入项的一次编码；三条指令自定（候选帧 / 图搜帧 / 文搜帧），不逐字沿用官方模板；Qdrant 点改为随机 UUID + `visual_ver` 代次，删除确定性 `point_id` 与 `cluster_idx`，换代固定为“清本代 → 追加 → 翻牌 → 删非当前代”四步，代次过滤放在检索后的 MySQL join；编码长边定为 640、向量定为 2048 维 turbo8；分页以视频为单位、一次检索取回（`search.visual.k` / `search.subtitle.m`），视觉与字幕两条路同构、字幕路无代次过滤；
 > **项目定位**：视频内容结构化归档、多模态检索与按需 AI 导读系统（核心业务与编排后端采用 **Golang** 实现，位于 `golang/`；无状态模型推理服务采用 **Python** 实现，位于 `python/`；归档工作台前端采用 **Vue 3** 实现，位于 `frontend/`）  
 > **信息可信度标记说明**：`[官方文档]` 源自官方模型卡/API/库文档；`[源码核实]` 源自第三方库源码直接查证；`[榜单实测]` 源自公开评测集原始分数；`[社区资料]` 源自社区维护的接口文档（如 `bilibili-API-collect` / `yt-dlp`）；`[待本机验证]` 需在目标机器跑 Benchmark 最终确认。
 
@@ -146,7 +146,7 @@
 
 5. **归档视频下架删除规则**：
    * **删除前置校验**：若条目存在非终态（`WAITING`/`PENDING`/`RUNNING`）工单（媒体传入中或任一处理任务在途/等输入），拒绝删除并返回 `409 Conflict`；`FAILED`/`DONE`/`CANCELLED` 工单不阻塞删除，随行级联清理。
-   * **同步幂等清理顺序**：对处于终态的视频，Go 在请求内按 **“先删内嵌 Bleve 文档（`"{id}:asr"` 与 `"{id}:cc"`）$\to$ 再删 Qdrant 向量（按 `visual_model` 对应 Collection 的 `video_item_id` Filter）$\to$ 再删 S3 对象（`upseek-perm` 的 `covers/{id}.webp`、`media/{id}/` 与 `content/{id}/` 前缀下全部对象，及 `upseek-tmp` 的 `items/{id}/` 前缀下全部残留对象）$\to$ 全部成功后在同一事务中物理删除 `video_task` 与 `video_item` 行”** 的顺序同步执行。因前序删除均幂等，若中途报错 MySQL 记录仍在，再次调用即可删净。
+   * **同步幂等清理顺序**：对处于终态的视频，Go 在请求内按 **“先删内嵌 Bleve 文档（`"{id}:asr"` 与 `"{id}:cc"`）$\to$ 再删 Qdrant 向量（按 `ai.visual.config.models` 中每个空间对应 Collection 的 `video_item_id` Filter）$\to$ 再删 S3 对象（`upseek-perm` 的 `covers/{id}.webp`、`media/{id}/` 与 `content/{id}/` 前缀下全部对象，及 `upseek-tmp` 的 `items/{id}/` 前缀下全部残留对象）$\to$ 全部成功后在同一事务中物理删除 `video_task` 与 `video_item` 行”** 的顺序同步执行。因前序删除均幂等，若中途报错 MySQL 记录仍在，再次调用即可删净。
 
 ---
 
@@ -242,9 +242,9 @@
    * **约束是"空间一致性"，不是"禁止运行时切换"**：字幕底稿（`upseek-perm` 中 `cc_ver`/`asr_ver` 所指对象）永久保存在 S3 中，升级 `norm_version` 时可按对象键低成本自动重建 Bleve；视觉向量重建则须全量重跑抽帧编码，代价高——但**换模型本身不等于必须重建**：向量空间不兼容只意味着"新模型编码的 query 打不到旧空间的向量"，约束落在查询路径而非数据。切换改变的是**查询覆盖集**，旧空间向量原地保留、数据无损。真正被否决的是"同一 Collection 无守卫混存 / 空间标签失真"（见 6.2），运行期经配置受控切换是合法操作——写走哪个空间、查哪个空间，是配置决定的路由事实。
    * **`sys_config` 键 `ai.visual.config` 承载 provider 全集（热生效，替代 `config.yaml` 静态绑定）**：
      ```jsonc
-     {"active_model": "wemm_2b_256d",
-      "models": {"wemm_2b_256d":      {"driver": "local_python", "endpoint": "http://gpu:8001", "dim": 256, "batch_size": 32},
-                 "qwen3vl_8b_256d":   {"driver": "openai_compat", "endpoint": "https://api.siliconflow.cn/v1", "dim": 256, "batch_size": 10, "credential": "sk-..."},
+     {"active_model": "wemm_2b_2048d",
+      "models": {"wemm_2b_2048d":      {"driver": "local_python", "endpoint": "http://gpu:8001", "dim": 2048, "batch_size": 32},
+                 "qwen3vl_8b_2048d":   {"driver": "openai_compat", "endpoint": "https://api.siliconflow.cn/v1", "dim": 2048, "batch_size": 10, "credential": "sk-..."},
                  "siglip_so400m_768d":{"driver": "local_python", "endpoint": "http://gpu:8002", "dim": 768, "batch_size": 16}}}
      ```
      * **`models` map 的 key = 产出方标识**：对视觉 provider 即向量空间标识（= Qdrant Collection `visual_frames_{key}` 后缀、`video_item.visual_model` 落戳值；JSON key 天然唯一，一空间一条目）；条目内联 `driver`（`local_python | openai_compat | bailian` 协议分发）、`endpoint`、`dim`、`batch_size`、可选 `credential`（凭据随行，不入 `sys_config` 独立键）；LLM/ASR 的 key 语义相同（产出方标识），只是文本产物不绑空间、不参与兼容性判定；
@@ -287,7 +287,7 @@
 ### 3.3 Python 纯无状态推理服务与容器化分工（`uv` + `Docker Compose`）
 
 为了兼顾本地开发调试效率与职责解耦，系统采用 **“Go 独占业务编排与中间件访问 + Python 仅作 100% 纯粹的无状态模型推理服务（Stateless Inference Server）”** 的架构：
-1. **状态、存储与消息队列中间件（`MySQL 8.0` + `Redis` + `Qdrant` + `SeaweedFS` + `RocketMQ 5.x`）**：统一编写在根目录 `docker-compose.yml` 中，**仅由 Go 核心后端连接与读写**。其中：
+1. **状态、存储与消息队列中间件（`MySQL 8.4` + `Redis` + `Qdrant` + `SeaweedFS` + `RocketMQ 5.x`）**：统一编写在根目录 `docker-compose.yml` 中，**仅由 Go 核心后端连接与读写**。其中：
    * **SeaweedFS**（Apache-2.0，基于 Facebook Haystack 论文的海量小文件合并存储架构）以 `weed server -dir=/data -filer -s3` 单进程部署，对外只暴露 **S3 Gateway（`:8333`）**，Go 经 `aws-sdk-go-v2` 访问：分两个 Bucket——`upseek-perm` 永久保存封面/头像与**全部音视频流**（`covers/`、`avatars/`、`media/{id}/{audio,video}.m4s`，无过期规则、配 `AbortIncompleteMultipartUpload` 回收烂尾上传）与 `upseek-tmp` 各解析阶段可再生中间产物（30~80 张去重关键帧 `.webp`、抽帧清单、Batch 向量分片，Lifecycle `Expiration=3d` + `AbortIncompleteMultipartUpload`，有效期内保留复用，到期自动清理）。Lifecycle 规则由配套的 `weed admin`（调度）+ `weed worker`（执行）运维组件落地；
    * **RocketMQ 5.x**（采用 `namesrv` + `mqbroker --enable-proxy` Local 同进程模式部署）由 **Go 端独占生产与消费**：负责异步入库与总结任务削峰、`SimpleConsumer` 算力背压与按 Batch 动态续期、以及原生定时延迟重试。
 2. **Python 纯模型推理服务（FastAPI，零业务与中间件耦合）**：
@@ -305,9 +305,9 @@
 | :--- | :--- | :--- | :--- |
 | **1. 内嵌字幕全文检索**<br>*(对应 4.3 节 1/2/3-gram 位置索引)* | **`github.com/blevesearch/bleve/v2`**<br>*(最新 `v2.6.1`，Apache-2.0，默认 `scorch` 引擎 + `zapx` 段格式)* | • `blugelabs/bluge`（原作者分支项目，近两年提交停滞）<br>• `go-sqlite3` FTS5 `trigram`（不支持 1~2 字符检索，且无法暴露底层位置流算极大公共片段） | 1. **活跃度**：Bleve v2 由 Couchbase 团队及社区持续维护（LFX 健康度 84/100）`[官方文档]`。<br>2. **⚠️ 源码级避坑（极重要）**：查证 `bleve/v2/analysis/token/ngram/ngram.go` 源码发现，其内置 `NgramFilter` 切出的所有子 n-gram 均复用了父 Token 的同一个 `Position = 1` `[源码核实]`，会导致 `PhraseQuery` 位置连续判定失效！**必须自定义一个 20 行的 `RuneNGramTokenizer`（实现 `analysis.Tokenizer` 接口），按 `[]rune` 下标输出 `Position = i + 1`**。<br>3. **底层位置流读取**：通过 `index.Advanced()` 获取 `index.IndexReader` $\rightarrow$ 调用 `TermFieldReader(ctx, term, field, false, false, true)`，即可直接读取 `reader.Count()`（文档频率 DF）并通过 `Next(preAlloced)` 遍历 `TermFieldDoc.Vectors` 中的 `Pos / Start / End` `[源码核实]`，功能与 Java Lucene `PostingsEnum` 完全等价。 |
 | **2. 字符归一化与繁转简**<br>*(对应 4.3.2 节)* | **`golang.org/x/text/unicode/norm`**<br>+ `//go:embed` 内嵌 OpenCC **`TSCharacters.txt` 单字表（取首候选，`map[rune]rune`）** | • `liuzl/gocc` / `longbridge/opencc` 默认 `t2s`（含 `TSPhrases.txt` 词组表）<br>• 单字等价类并查集坍缩 | **⚠️ 源码与词表实测核查（三难取舍）**：<br>1. **纯单字首候选**：实测 `發/髮→发`、`後→后`、`乾/幹→干`、`復/複→复`、`裏/裡→里`、`臺/檯/颱→台`、`係/繫→系`、`鐘/鍾→钟`、`匯/彙→汇`、`麵→面` 的首候选已收敛到同一简体字 `[源码核实]`，该转换本身保持逐字上下文无关。完整归一化还包含 NFKC 与排版规则，召回保证以 4.3 的归一化序列为准，不承诺任意原始码点切片都保留子串关系。<br>2. **为何否决“单字等价类坍缩”**：`TSCharacters.txt` 中有 71 个多候选字（含 `畫→画 划`、`像→像 象`、`鍊→炼 链`、`哩→哩 里`）`[源码核实]`，坍缩会导致简体高频字 `画=划`、`像=象`、`链=炼`、`哩=里` 合并而产生误命中。<br>3. **为何否决 `TSPhrases.txt` 词组表**：词组匹配依赖上下文边界，截断词组（如从 `今天反覆測試` 截取 `覆測`，或从 `康乾盛世` 截取 `乾盛`）会使入库与查询转换不一致，影响常见截断查询。<br>4. **边界处理**：`反覆/反复`、`計畫/计划`、`沈沒/沉没` 等用词差异自然落入第二档（如 `反复测试` 命中 `反`+`测试`，覆盖 3/4），不增加词组规则。 |
-| **3. 向量数据库与 Go 客户端**<br>*(Qdrant `v1.19.2`)* | **`Qdrant`** (`Rust` 单二进制容器)<br>+ 官方 Go SDK **`github.com/qdrant/go-client`** (`v1.19.4`，Apache-2.0) | • **`Milvus` (`v2.6.14`)**：标准 Compose 需 `standalone + etcd + minio` 3 容器，必须 `LoadCollection` 驻留内存，且旧 `milvus-sdk-go/v2` 已废弃迁入主仓库 `milvus/client/v2`<br>• **`Weaviate` (`v1.37+`)**：Go SDK `v5.7.3` 仍以 GraphQL 为主（gRPC 搜索仅标为 Experimental）<br>• **`pgvector` (`0.8`)**：需额外部署 PostgreSQL，与现有 MySQL 8.0 双栈割裂<br>• **`Chroma`**：不支持嵌套数组 Metadata 且缺官方 gRPC Go SDK | 1. **轻量零依赖**：Rust 单容器空载内存仅 `~80MB`、空载 CPU `0%`，支持 `mmap` 按需读盘与 `v1.18/v1.19` 的 Scalar/Binary/TurboQuant 4-bit 量化 `[官方文档]`。<br>2. **Filterable HNSW**：将 Payload 倒排索引直接织入 HNSW 图遍历过程，按 `creator_id / platform / pub_ts` 过滤时不掉召回率。<br>3. **原生嵌套 JSON Payload**：直接存储多时间段数组 `intervals: [{start_sec, end_sec}]`，由 Go 端通过官方 Protobuf gRPC SDK 独占读写。 |
+| **3. 向量数据库与 Go 客户端**<br>*(Qdrant `v1.20.0`)* | **`Qdrant`** (`Rust` 单二进制容器)<br>+ 官方 Go SDK **`github.com/qdrant/go-client`** (`v1.20.0`，Apache-2.0) | • **`Milvus` (`v2.6.14`)**：标准 Compose 需 `standalone + etcd + minio` 3 容器，必须 `LoadCollection` 驻留内存，且旧 `milvus-sdk-go/v2` 已废弃迁入主仓库 `milvus/client/v2`<br>• **`Weaviate` (`v1.37+`)**：Go SDK `v5.7.3` 仍以 GraphQL 为主（gRPC 搜索仅标为 Experimental）<br>• **`pgvector` (`0.8`)**：需额外部署 PostgreSQL，与现有 MySQL 8.4 双栈割裂<br>• **`Chroma`**：不支持嵌套数组 Metadata 且缺官方 gRPC Go SDK | 1. **轻量零依赖**：Rust 单容器空载内存仅 `~80MB`、空载 CPU `0%`，支持 `mmap` 按需读盘与 `v1.18/v1.19` 的 Scalar/Binary/TurboQuant 4-bit 量化 `[官方文档]`。<br>2. **Filterable HNSW**：将 Payload 倒排索引直接织入 HNSW 图遍历过程，按 `creator_id / platform / pub_ts` 过滤时不掉召回率。<br>3. **原生嵌套 JSON Payload**：直接存储多时间段数组 `intervals: [{start_sec, end_sec}]`，由 Go 端通过官方 Protobuf gRPC SDK 独占读写。 |
 | **4. 对象存储客户端**<br>*(SeaweedFS S3 Gateway)* | **`aws-sdk-go-v2`** 走 S3 网关（`seaweedfs:8333`，Filer+S3 由 `weed server -filer -s3` 单进程提供） | • 标准库 `net/http` 直连 Volume/Master 裸 API（`?cm=true` `ChunkManifest` 与 `/dir/assign?count=N` 均为 SeaweedFS 私有协议，无标准化价值且需自造清单簿记） | 1. **标准化**：S3 是唯一被广泛实现的私有对象存储协议——任意 `aws-sdk` / `mc` / `rclone` 可直接读写与排障；Python 推理端取媒体用 **Presigned GET URL**，与调用云端对象存储完全同构。<br>2. **断点续传协议原生内置**：`CreateMultipartUpload → UploadPart(partNumber) → ListParts → CompleteMultipartUpload`——**分片进度由服务端权威记账**，本地 `MEDIA` 工单 `payload_json` 只留 `upload_id` 句柄与文件身份（`total_size`/`file_sha256`），已完成 part 一律以 `ListParts` 恢复、不落本地簿记；烂尾上传由 `AbortIncompleteMultipartUpload` Lifecycle 规则回收（对比：裸 API 的 `?cm=true` 要自己维护 ChunkManifest JSON）。<br>3. **TTL 声明化**：`?ttl=3d` 逐请求传参改为 Bucket 级 `LifecycleConfiguration`（`upseek-tmp` 配 `Expiration=3d` + `AbortIncompleteMultipartUpload`；`upseek-perm` 封面/头像/媒体仅配 `AbortIncompleteMultipartUpload`）。<br>4. **代价接受**：放弃裸 API 的 `/dir/assign` 批量预分配与 fid 直寻址（对象一律 `bucket+key` 寻址，`PutObject` 单次调用成本同等可忽略）。 |
-| **5. 关系型数据库访问**<br>*(MySQL 8.0)* | **`gorm.io/gorm`** (`v1.31.2`，可选配 `gorm.io/gen` `v0.3.29`) | • `entgo.io/ent`（图模型代码生成过重）<br>• `sqlc`（处理动态可选搜索过滤条件较繁琐） | 全库共 5 张表（`sys_user`、`creator`、`video_item`、`video_task`、`sys_config`——资产/工单分离：字幕大 JSON 已迁 S3 对象，`video_content` 副表取消；工单行=派发记录常驻（建档一次建全 5 行（自动总结开启时 6 行；URL 与上传同构，CC 随媒体包产出），重跑追加新行，完成置 `DONE` 不删）；`sys_config` 承载运行期 AI provider、平台凭据与限流旋钮）。`GORM` 支持 `AutoMigrate` 与动态条件拼接。 |
+| **5. 关系型数据库访问**<br>*(MySQL 8.4)* | **`gorm.io/gorm`** (`v1.31.2`，可选配 `gorm.io/gen` `v0.3.29`) | • `entgo.io/ent`（图模型代码生成过重）<br>• `sqlc`（处理动态可选搜索过滤条件较繁琐） | 全库共 5 张表（`sys_user`、`creator`、`video_item`、`video_task`、`sys_config`——资产/工单分离：字幕大 JSON 已迁 S3 对象，`video_content` 副表取消；工单行=派发记录常驻（建档一次建全 5 行（自动总结开启时 6 行；URL 与上传同构，CC 随媒体包产出），重跑追加新行，完成置 `DONE` 不删）；`sys_config` 承载运行期 AI provider、平台凭据与限流旋钮）。`GORM` 支持 `AutoMigrate` 与动态条件拼接。 |
 | **6. 消息队列与任务编排**<br>*(Go 独占生产与消费)* | **`RocketMQ 5.x`** (`Apache-2.0`)<br>• Go: `github.com/apache/rocketmq-clients/golang/v5` (`v5.1.4`)<br>*(Python 仅作纯 HTTP/gRPC 推理服务，无需接入 MQ)* | • `apache/rocketmq-client-go/v2`（旧 4.x Remoting 协议）<br>• `Kafka`（分区模型不适合作分钟级单条任务流控与任意精度定时延迟重试） | **✅ 已定案（Go 单端闭环编排）**：<br>1. **Go 独占消费与编排**：由 Go 统一拉取 RocketMQ 异步解析任务、按 Batch 调无状态推理接口并直接操作 MySQL/Bleve/Qdrant，省去跨语言 MQ 回执队列。<br>2. **原生任意精度定时/延迟消息**：遇源站 `-352` 或模型 API `429` 限流时一行代码设 `DeliveryTimestamp` 指数退避重试。<br>3. **`SimpleConsumer` 背压与按 Batch 续期**：Go 的视觉/ASR 消费者使用 `Receive(1, invisibleDuration)` 控制对推理端的并发度，每算完一个 Batch 调 `ChangeInvisibleDuration` 动态续期。<br>4. **版本与容器轻量化**：Go 锁定修复了 `Sign` 空指针的 `v5.1.4`；Docker 启用 `sh mqbroker --enable-proxy`（Local 同进程模式）`[官方文档]`。 |
 | **7. 进程内 L1 缓存与并发原语** | • L1 缓存：**`github.com/maypok86/otter`**（或 `hashicorp/golang-lru/v2/expirable`）<br>• 并发：**`golang.org/x/sync/errgroup`** + **`singleflight`** + **`x/time/rate`** | **`github.com/dgraph-io/ristretto/v2`** | 实测基准表明 `ristretto` 在混合读写争用下因缓冲通道丢弃写入（drop writes），在小容量缓存（$< 10,000$ 条）上命中率显著退化；`otter`（无锁/低争用 `W-TinyLFU`）或带 TTL 的 `golang-lru/v2/expirable` 在吞吐与命中率上更稳定。并发编排与请求合并直接使用 Go 官方 `x/sync` 原语；`x/time/rate` 用于 `Extractor` 平台级与 LLM/Embedding API 客户端的出口限速（见 1.4）。 |
 | **8. Web 框架与 LLM 总结 SDK** | • Web + SSE：**`github.com/gin-gonic/gin`**<br>• LLM SDK：**`github.com/openai/openai-go/v3`** (`v3.79.0`) | `gofiber/fiber`（底层基于 `fasthttp`，不兼容标准库 `net/http` 接口与上下文） | `Gin` 兼容标准 `net/http`，写 SSE 实时进度流极简；`openai-go/v3` 原生兼容 Go 1.27，支持自定义 `BaseURL`（无缝切换通义千问 / DeepSeek API）与 `ResponseFormatJSONSchema` 结构化输出。 |
@@ -333,7 +333,7 @@
      * **有效关键帧零转换编码**：仅对通过预筛的 15%~30% 有效关键帧（一部 30 分钟视频通常仅剩 **30 ~ 80 张**），将 `frame->data[0..2]` 原位包装为 Go 标准库 `image.YCbCr` 结构体直接编码为 `.jpg / .webp`（总共仅 `~1MB`），逐个 `PutObject` 写入 `upseek-tmp`（抽帧产物在 Lifecycle `3d` 有效期内保留供重跑复用，到期自动清理）。
    * **单帧时间跨度（避免单帧簇退化为 0 秒单点）**：第 $i$ 张候选帧代表的时间区间定义为 **$[t_i, \min(t_{i+1}, t_i + \Delta_{\max}))$**（其中 $\Delta_{\max}$ 为最大保底抽帧间隔，如 $5\text{s}$），连续静帧折叠时直接将该区间并入前序保留帧，确保哪怕某个簇仅含 1 张关键帧，也具备非零的有效持续时间段。
 2. **第二级（Go 调 `EmbeddingProvider` 批量编码 + Go 内存高阈值 Medoid 代表帧聚簇）**：
-   * 对第一级预筛留下的 $n$ 张有效关键帧（常规视频 $n \in [30, 80]$），由 Go 按 `active_model` 条目 `batch_size`（本地 GPU 为 `32` 张/批，百炼 API 为 `10` 张/批）调用 `EmbeddingProvider` 计算视觉向量 $\{v_0, v_1, \dots, v_{n-1}\}$（统一按选定 MRL 维度截断并做 L2 归一化，使 $\|v_i\|_2 = 1$）。
+   * 对第一级预筛留下的 $n$ 张有效关键帧（静态录屏 30–80；实拍/直播可达 $10^4$），由 Go 按 `active_model` 条目 `batch_size`（本地 GPU 为 `32` 张/批，百炼 API 为 `10` 张/批）调用 `EmbeddingProvider` 计算视觉向量 $\{v_0, v_1, \dots, v_{n-1}\}$（统一按选定 MRL 维度截断并做 L2 归一化，使 $\|v_i\|_2 = 1$）。编码前按**长边上限 640** 等比缩放（只缩不放）；像素级折叠判据为 64×64 灰度、MAD ≤ 3.0、MAX_GAP = 10s。
    * 在 Go 进程内使用**高余弦相似度阈值的近重复聚簇**（余弦相似度阈值 **$\tau = 0.96$**，专门合并“像素略微晃动但语义相同的重复机位或局部小动画 PPT”，避免固定 $K$ 的 K-Means 强行合并不同镜头）：由于第一级已将帧数压缩至数十张，Go 内存中计算 $n \times n$ 余弦点积矩阵仅需不到 `0.1ms`（若遇数小时超长录像导致保留帧 $n > 2000$，则自动切换为增量在线阈值聚簇）。
    * **Medoid（中心代表帧）提取（摒弃算术均值质心 Mean Centroid）**：对每个簇 $C_k$，**不计算算术平均向量**（避免多帧平均造成局部小图表/文字特征被平滑稀释、以及产生现实中不存在的合成向量），而是直接选取**与簇内所有帧平均余弦相似度最高的那一张真实帧 $i^*$（即 Medoid）**：
      $$i^* = \arg\max_{i \in C_k} \sum_{j \in C_k} (v_i \cdot v_j), \qquad \mu_k = v_{i^*}, \qquad \text{rep\_sec}_k = t_{i^*}$$
@@ -471,24 +471,39 @@
 * **图文融合搜帧**：`Find the video frame that looks similar to this image and matches this description: {text}`
 
 #### 4.4.1 图搜帧（以图 / 裁剪子图搜画面）
-1. Go 端对上传图片（或前端 `<canvas>` 框选裁剪出的局部子图）做尺寸规整与 SHA-256 哈希，先查缓存；未命中则经 `ai.visual.config` 的 `active_model` 条目调用 `EmbeddingProvider`，将图搜帧指令与图片一起编码为查询向量 $q_{\text{img}}$。
-2. 在 Qdrant `visual_frames_{active_model}` 中检索 Top-$K$ 视觉代表帧（Medoid）；对每个命中代表帧取其代表时刻所在的区间（其余出现时段即 `intervals` 的其余项，由前端折叠展示为“另有 N 处”），并对同一视频内的命中做 **Per-Video Cap** 截断后返回。
+1. Go 端读取请求体时**流式计算 SHA-256**（若请求体为 base64，先解码为图像字节，再对该字节取哈希；不做图像解码与缩放。前端传入的哈希只作提示，必须服务端重算覆盖），以 `upseek:emb:q:{modelSpaceId}:{digest}` 查缓存；未命中才解码、按长边 640 缩放，再经 `ai.visual.config` 的 `active_model` 条目调用 `EmbeddingProvider`，将图搜帧指令与图片一起编码为查询向量 $q_{\text{img}}$。
+2. 在 Qdrant `visual_frames_{active_model}` 中检索 Top-$K$ 视觉代表帧（Medoid）；对每个命中代表帧取其代表时刻所在的区间（其余出现时段即 `intervals` 的其余项，由前端折叠展示为“另有 N 处”），同一视频的命中在归组后按 **Per-Video Cap** 截断；Cap 取值待定，**一期不截断（保留全部）**。
 
 #### 4.4.2 文搜帧
 
-经 `ai.visual.config` 的 `active_model` 条目调用 `EmbeddingProvider`，将「文搜帧指令 + 文本」编码为查询向量 $q_{\text{text}}$（带 L1 `otter` + L2 `Redis` 缓存与 `singleflight` 合并），去 Qdrant 检索 Top-$K$，后处理与 4.4.1 相同（时间区间、Per-Video Cap）。
+经 `ai.visual.config` 的 `active_model` 条目调用 `EmbeddingProvider`，将「文搜帧指令 + 文本」编码为查询向量 $q_{\text{text}}$（缓存键 `upseek:emb:q:{modelSpaceId}:{digest}`，`digest = SHA-256(trim 后的原始文本（UTF-8 字节）)`；带 L1 `otter` + L2 `Redis` 缓存与 `singleflight` 合并），去 Qdrant 检索 Top-$K$，后处理与 4.4.1 相同（时间区间；Cap 一期不截断）。
 
 #### 4.4.3 图文融合搜帧
 
-图片与文本作为**同一个输入项**一次编码（`{"image": <图>, "text": "<融合指令> {text}"}`），产出**单个查询向量**；不做两路检索、不做分数合并。语义是“视觉相似”与“语义匹配”两个意图的融合。其余同 4.4.2；缓存键为 `(图片 SHA-256, 文本)` 的组合键（4.4.1 的图片缓存键扩一维），任一变化即 miss。
+图片与文本作为**同一个输入项**一次编码（`{"image": <图>, "text": "<融合指令> {text}"}`），产出**单个查询向量**；不做两路检索、不做分数合并。语义是“视觉相似”与“语义匹配”两个意图的融合。其余同 4.4.2；缓存键同为 `upseek:emb:q:{modelSpaceId}:{digest}`，其中 `digest = SHA-256(图片原始字节 ‖ 文本)`——纯图、纯文、图文三种输入共用一套键，任一变化即 miss。
 
 #### 4.4.4 文搜文档
 
-仅走 Bleve（见 4.3），不进入 Qdrant：文本 Query 归一化后按“第一档字面命中 → 第二档部分命中”返回 Top-$M$ 个字幕轨文档命中，每条带时间区间、轨标识 `track`、档位 `tier`、覆盖率 $\text{cov}$ 与 Snippet，按 4.3.4 的档位顺序排列。
+仅走 Bleve（见 4.3），不进入 Qdrant：文本 Query 归一化后按“第一档字面命中 → 第二档部分命中”返回 Top-$M$ 个字幕轨文档命中（`M` 读 `sys_config` 键 `search.subtitle.m`，默认 2,000）；归组与排序同 4.4.5、分页与缓存同 4.4.6（字幕路无代次过滤：Bleve 索引只含当前 `norm_version` 的文档），每条带时间区间、轨标识 `track`、档位 `tier`、覆盖率 $\text{cov}$ 与 Snippet，按 4.3.4 的档位顺序排列。
 
-#### 4.4.5 结果组装与代次过滤
+#### 4.4.5 结果组装、归组与代次过滤
 
-三条 Qdrant 策略（4.4.1–4.4.3）取回 Top-$K$ 后，Go 用去重后的 `video_item_id` 批量查 `video_item` 与 `creator`（标题、封面、跳转信息），**只保留 `payload.visual_ver == video_item.visual_ver` 的点**——这是“翻牌前旧代可见、翻牌后只认新代”的唯一落点；缺这一步，重跑窗口内会混入未发布的向量。过滤发生在取回之后，因此 Top-$K$ 需**按倍数过采样**（$2K$ 起，过滤后不足 $K$ 时迭代续取），否则翻牌前后结果条数会抖动。代次不下推到 Qdrant filter（跨条目各代不同，见 §6.4）。
+* **取回**：三条 Qdrant 策略（4.4.1–4.4.3）均为一次普通检索（`/points/query`），`limit = K`，`K` 读 `sys_config` 键 `search.visual.k`（默认 4,000）；不使用分组检索，也不做多轮扩查。
+* **代次过滤**：按去重后的 `video_item_id` 批量查 `video_item`，**只保留 `payload.visual_ver == video_item.visual_ver` 的点**——这是“翻牌前旧代可见、翻牌后只认新代”的唯一落点；缺这一步，重跑窗口内会混入未发布的向量。代次不下推到 Qdrant filter（跨条目各代不同，见 §6.4）。
+* **归组与排序**：应用层按 `video_item_id` 归组，组内按分数降序；视频按组内最高分降序排列；每组保留全部命中片段（Per-Video Cap 一期不截断，取值待定）。
+* **结果集**：视觉与字幕相同——最多前 1,000 条视频，不足时以实际数量为准。
+* **字幕路**：Bleve 命中按 `video_item_id` 归组，组内按档位与分数降序；无代次过滤（索引只含当前 `norm_version` 文档）。
+
+#### 4.4.6 分页与结果缓存（以视频为单位、一次检索）
+
+分页单位是**视频**：一页 $S_v = 20$ 条，每条视频下挂其命中时间段；页数上限 $P = 50$。
+
+* **分页**：第 $n$ 页取视频区间 $[(n-1)S_v, nS_v)$；$n > 50$ 或已到列表末尾时返回空列表。
+* **缓存**：Redis，TTL 5 分钟。视觉模式键为 `upseek:search:visual:{modelSpaceId}:{digest}:{filters_digest}`，字幕模式键为 `upseek:search:subtitle:{digest}:{filters_digest}`（Bleve 无模型空间，键少一段）；`digest` 与 emb 缓存同算法（服务端计算），`filters_digest = SHA-256(canonical_json(filters))`（键排序固定、时间戳为整数、缺省与空值区分）；翻页不再访问 Qdrant，元数据每页按 20 个 `video_item_id` 批量查 MySQL。
+* **失效语义**：缓存不做失效校验——翻牌、重跑、删除条目、切换模型或重建索引后，最长 5 分钟内可能返回过期结果；视觉模式的键包含 `modelSpaceId`，切模型不会串空间。
+  * 视觉模式：`[{video_item_id, score, hits:[{rep_sec, intervals, score}]}]`——字段与 Qdrant payload 同名同义（`score` 为检索期分数），代表区间与“其余出现时段”由 API 层按 §4.4.1 的规则现算
+  * 字幕模式：`[{video_item_id, score, hits:[{track, start_sec, end_sec, tier, cov, snippet}]}]`
+* 不使用 Qdrant 的 `offset`（数值跳过，数据变动即不稳定）与 `scroll`（按 id 顺序，无相关性排序）。
 
 一期「搜台词」与「搜画面」的结果**不混排**、不产出「音画双命中」；把视觉命中与字幕命中按时间轴合并（原 Unrolled Temporal RRF）保留为二期方案，见本节末 TODO。
 
@@ -535,12 +550,12 @@
    * **Python 推理端 (`python/`)**：**不连接 RocketMQ、不连接 MySQL / Redis / Bleve / Qdrant**，不包含任何业务状态机逻辑。仅对外暴露无状态的 **Embedding 推理接口**与 **ASR 转写接口**（与云端在线模型 API 完全同构）。
    * **Go 核心后端 (`golang/`)**：作为**唯一的 RocketMQ 生产者与消费者**，独占全部业务编排与持久化存储访问：
      * 消费 `FETCH_MEDIA`：认领该条目 `MEDIA` 一行；调 `Extractor` 拉取封面（`PutObject` 入 `upseek-perm`；创作者 `avatar_key` 为空时一并拉取转存头像；封面/头像键挂本行负载经 `closeTask` 回填 `video_item.cover_key`/`creator.avatar_key`——worker 零 DB 提交不直写）、拉取原生 CC 字幕（登录态读 `sys_config` `extractor.bilibili.sessdata`，**可空**——为空则跳过字幕拉取，`cc_ver` 保持 `NULL`（未判定），属预期形态；CC 是媒体包的一部分，不单独上报）、按 `8MB Range` 逐 part 拉流经 S3 Multipart 写入 `upseek-perm`（`upload_id` 等句柄记 `MEDIA` 单 `payload_json`）；完工投 `TASK_DONE`，编排消费者同事务一并翻 `media_ver` 与 `cc_ver`；
-     * 消费 `EXTRACT_FRAMES`：认领 `FRAMES` 工单；Cgo `libavcodec` 零拷贝映射 $Y$ 亮度平面预筛，将留下的 30~80 张关键帧 `PutObject` 写入 `upseek-tmp`（`cover_key == ''` 时统一取首张非黑屏关键帧生成永久封面入 `upseek-perm`——含源站封面缺失的兜底；若为手动上传的音画合成文件，另将 `AVMEDIA_TYPE_AUDIO` 音轨包 Stream Copy 剥离为独立的轻量音频流对象）；探测的容器元数据与封面键挂本行负载，由 `closeTask` 回填上传条目建档时为 `0` 的 `duration_sec` 与 `cover_key`（worker 零 DB 提交，不直写 `video_item`）；完工投 `TASK_DONE`，由编排消费者置 `DONE` 并提拔 `VISUAL` 为 `PENDING`（上传条目 `ASR` 等 `MEDIA` 即可动工、与 `FRAMES` 并行——`ASR` 依赖在 `taskGraph` 仅 `MEDIA`：`audio.m4s` 永久件已存在则直接取用，尚未存在（上传条目 `ASR` 先于 `FRAMES` 开工）则由 Go 从 `video.m4s` 即时解复用音轨落 `upseek-tmp` 供 `audio_url`；`FRAMES` 剥出的 `audio.m4s` 属永久媒体件对称产物、非 `ASR` 依赖）；
+     * 消费 `EXTRACT_FRAMES`：认领 `FRAMES` 工单；Cgo `libavcodec` 零拷贝映射 $Y$ 亮度平面预筛（帧时刻取解码帧的 `best_effort_timestamp × av_q2d(stream.time_base)`，并按容器 `start_time` 归一化到 0 起点；不使用帧序号 / fps），将留下的 30~80 张关键帧 `PutObject` 写入 `upseek-tmp`（`cover_key == ''` 时统一取首张非黑屏关键帧生成永久封面入 `upseek-perm`——含源站封面缺失的兜底；若为手动上传的音画合成文件，另将 `AVMEDIA_TYPE_AUDIO` 音轨包 Stream Copy 剥离为独立的轻量音频流对象）；探测的容器元数据与封面键挂本行负载，由 `closeTask` 回填上传条目建档时为 `0` 的 `duration_sec` 与 `cover_key`（worker 零 DB 提交，不直写 `video_item`）；完工投 `TASK_DONE`，由编排消费者置 `DONE` 并提拔 `VISUAL` 为 `PENDING`（上传条目 `ASR` 等 `MEDIA` 即可动工、与 `FRAMES` 并行——`ASR` 依赖在 `taskGraph` 仅 `MEDIA`：`audio.m4s` 永久件已存在则直接取用，尚未存在（上传条目 `ASR` 先于 `FRAMES` 开工）则由 Go 从 `video.m4s` 即时解复用音轨落 `upseek-tmp` 供 `audio_url`；`FRAMES` 剥出的 `audio.m4s` 属永久媒体件对称产物、非 `ASR` 依赖）；
      * 消费 `TRANSCRIBE_AUDIO`：认领 `ASR` 工单；有音频时提取热词调用 Python ASR（>600s 按 TBD-10 分段，段结果落 `items/{id}/asr/t{task_id}/{idx}.json`），无音轨/无语音则空轨不落盘；非空终稿 `PutObject` 至 `content/{id}/asr.{ver}.json`，完工投 `TASK_DONE`；编排消费者置 `asr_ver` 并置 `DONE`（**本节点只产对象，不碰索引**）；
      * 消费 `BUILD_INDEX`：认领 `INDEX` 工单（输入=`[ASR]`；`CC` 按 `cc_ver` 事实读取，媒体包失败已使 `ASR` 连带 `FAILED`）；按 `cc_ver`/`asr_ver` 派生键读两轨对象，归一化后在一个 `bleve.Batch` 中更新两轨的非空文档、删除空轨旧文档，完工投 `TASK_DONE`；编排消费者置 `norm_version` 并置 `DONE`，同时同步失效两轨字幕缓存与导读提示（见 1.5）；
      * 消费 `EMBED_VISUAL`：认领 `VISUAL` 工单；读 `sys_config` `ai.visual.config` 取 `active_model` 条目并**快照进 `payload_json`**（`{space, driver, endpoint, dim, batch_size}`，防任务中途切活跃导致批间混入不同空间）；Go 按条目 `batch_size`（本地 GPU 为 32 张/批，百炼 API 为 10 张/批）经 `driver` 分发的 `EmbeddingProvider` 拿到向量，在 Go 进程内保存 Batch 分片、调 `ChangeInvisibleDuration` 续期、推 SSE 进度，全部 Batch 完成后**直接在 Go 内存中执行高阈值 Medoid 代表帧折叠与 `intervals` 合并（几十个向量算余弦点积耗时 `< 0.1ms`）**并批量 `Upsert` 到该空间 Collection、按 `task_id` 换代删旧点；完工投 `TASK_DONE`，编排消费者置 `visual_ver = 该派发行 id` 与 `visual_model` 并置 `VISUAL` 行 `DONE`；
      * 消费 `GENERATE_SUMMARY`（认领 `SUMMARY` 工单；自动总结开启时由末位提拔、否则由用户手动建 DAG）：按 `cc_ver`/`asr_ver` 派生对象键从 S3 读取双轨字幕，连同 `creator.name + title + description` 调 `ai.llm.config` 的 `active_model` 条目（driver/endpoint/credential）生成 `{"overall_summary","chapters","speaker_map"}` 单一产物，`PutObject` 至 `content/{id}/summary.{ver}.json` 后投 `TASK_DONE`；编排消费者同事务置 `summary_ver` 并置 `SUMMARY` 单 `DONE`。
-   * **同步幂等下架删除（无需绕行 MQ）**：删除归档视频（仅允许删除无非终态工单的条目——`WAITING`/`PENDING`/`RUNNING` 在飞即拒，否则返回 `409 Conflict`）由 Go 在 HTTP 接口内直接同步幂等执行：**先依次删除内嵌 Bleve 索引文档（`"{id}:asr"` 与 `"{id}:cc"`）、Qdrant 向量（按 `video_item.visual_model` 对应 Collection 的 `video_item_id` Filter 删除）及 S3 对象（`covers/{id}.webp`、`media/{id}/`、`content/{id}/` 与 `upseek-tmp` 的 `items/{id}/` 前缀下全部残留对象），全部成功后再同一事务物理删除 `video_task` 与 `video_item` 记录**（因前序删除均幂等，若中途报错 MySQL 记录仍在，再次请求即可完整清理）。
+   * **同步幂等下架删除（无需绕行 MQ）**：删除归档视频（仅允许删除无非终态工单的条目——`WAITING`/`PENDING`/`RUNNING` 在飞即拒，否则返回 `409 Conflict`）由 Go 在 HTTP 接口内直接同步幂等执行：**先依次删除内嵌 Bleve 索引文档（`"{id}:asr"` 与 `"{id}:cc"`）、Qdrant 向量（按 `ai.visual.config.models` 中每个空间对应 Collection 的 `video_item_id` Filter 删除）及 S3 对象（`covers/{id}.webp`、`media/{id}/`、`content/{id}/` 与 `upseek-tmp` 的 `items/{id}/` 前缀下全部残留对象），全部成功后再同一事务物理删除 `video_task` 与 `video_item` 记录**（因前序删除均幂等，若中途报错 MySQL 记录仍在，再次请求即可完整清理）。
 2. **`SimpleConsumer` 算力背压与续期**：Go 的 `EMBED_VISUAL` 和 `TRANSCRIBE_AUDIO` 消费者使用 `SimpleConsumer` 控制并发度；处理期间定期调用 `ChangeInvisibleDuration`，不要求等待一次长 ASR 或视觉 Batch 完成后才续期。阶段产物落盘、`TASK_DONE` 事件发送成功后 ACK；重投时按产物探测复用已完成产物，不重复计算，仅补发完工事件由编排消费者幂等收尾（工单行已销即跳过）。
 3. **定时退避与重试上限**：遇到源站 `-352` 或模型 API `429` 时，可投递带 `DeliveryTimestamp` 的延迟消息。应用按 `attempt` 控制重试上限，超限由消费者投 `TASK_DONE{error}` 经 master 置 `FAILED`+`error_msg`（worker 零 DB 提交不变），由用户手动重试或补传；应用新发消息的次数不等于 Broker 原生重投次数，不声称自动进入 DLQ 就会自动修改工单状态。
 4. **DLQ 兜底接管**：Go 为各消费组订阅 `%DLQ%` 死信 Topic；对 Broker 重投超限（如消费者反复死在同一条消息处理中途，`attempt` 来不及自增）的死信，按死信消息体 `task_id` 精确定位该行（不经 `stage` 猜型），仍非终态（`PENDING`/`RUNNING`）即置 `FAILED` 并记 `error_msg = 'dead_letter'`——`PENDING` 行同样置 `FAILED`：消息毒化到无法被认领时必须断循环显形，否则该行永远卡在就绪态被对账反复重投（`PENDING→FAILED` 仅此一条 DLQ 边）；行已终态则跳过（`DONE` 行不被死信回头打）。之后走正常手动重试——避免工单永久停在 `RUNNING` 且条目无法删除。**边界**：DLQ 只覆盖“消费者拿到了但处理失败”；“根本没有消费者取、消息到期被删”不会进 DLQ，由启动 `RUNNING` 清扫兜底。
@@ -571,10 +586,10 @@
 | :--- | :--- | :--- | :--- |
 | **TBD-01** | **多模态与语音模型选型** | **视觉 Embedding**：`EmbeddingProvider` 按 `driver` 分发的协议驱动接口，provider 实例参数由 `sys_config` `ai.visual.config`（`active_model` + `models` map）运行期供给（本地 GPU 部署 **`tencent/WeMM-Embedding-2B`**，无本地 GPU 环境可登记硅基流动 **`Qwen/Qwen3-VL-Embedding-8B`** 或百炼 **`qwen3-vl-embedding`** API 条目，写/查均只走 `active_model`，`video_item.visual_model` 落空间戳做失效标记）；**不引入独立 OCR 模型**。<br>**语音 ASR/分离**：不论有无 CC 字幕默认均跑 **`MOSS-Transcribe-Diarize 0.9B`**（三数据集实测主力，§3.2 选型；FunASR 级联 `SenseVoice/SeACo-Paraformer + CAM++` 存档为备选引擎）并与平台 CC 字幕双轨独立存储、按 `track` 独立建档。 | **✅ 已拍板（Decided）** |
 | **TBD-02** | **字幕检索（倒排索引）方案** | Go 内嵌 **`blevesearch/bleve/v2`**，自定义 20 行 `RuneNGramTokenizer` 构建字符 1/2/3-gram 位置索引（不分词、不用词典）；单索引 `subtitles_v{CurrentNormVersion}.bleve` 内以 `docID = "{video_item_id}:{track}"` 及 `track` 字段（`cc \| asr`）标记双轨独立文档，共享全库 IDF 基数且绝不跨轨时间重叠缝合。详见 4.3 及第 6.5 节。 | **✅ 已拍板（Decided）**；参数待实测（见 4.3.6） |
-| **TBD-03** | **存储与消息队列中间件选型** | **关系库**：`MySQL 8.0` (`GORM v1.31.2`)；**向量库**：`Qdrant` (`qdrant/go-client v1.19.4`)；**对象存储**：`SeaweedFS`（S3 Gateway 统一对外，`upseek-perm` 永久保存封面 `cover_key`、全部音视频流与 CC/ASR 字幕对象 `content/{id}/`，抽帧与向量分片等可再生中间产物入 `upseek-tmp` 按 Lifecycle `3d` 保留复用、到期自动清理）；**消息队列**：`RocketMQ 5.x`（由 Go 端独占生产与消费，Python 仅作无状态推理服务）。MySQL 5 表：`sys_user` / `creator` / `video_item`（纯资产）/ `video_task`（工单）/ `sys_config`（运行期配置 KV）。 | **✅ 已拍板（Decided）** |
+| **TBD-03** | **存储与消息队列中间件选型** | **关系库**：`MySQL 8.4` (`GORM v1.31.2`)；**向量库**：`Qdrant` (`qdrant/go-client v1.20.0`)；**对象存储**：`SeaweedFS`（S3 Gateway 统一对外，`upseek-perm` 永久保存封面 `cover_key`、全部音视频流与 CC/ASR 字幕对象 `content/{id}/`，抽帧与向量分片等可再生中间产物入 `upseek-tmp` 按 Lifecycle `3d` 保留复用、到期自动清理）；**消息队列**：`RocketMQ 5.x`（由 Go 端独占生产与消费，Python 仅作无状态推理服务）。MySQL 5 表：`sys_user` / `creator` / `video_item`（纯资产）/ `video_task`（工单）/ `sys_config`（运行期配置 KV）。 | **✅ 已拍板（Decided）** |
 | **TBD-04** | **视频归档入库方式与配额** | 支持 **① 外部链接自动抓取**（通过平台 `Extractor` 分析/拉取/渲染，手动勾选上限 N 期）与 **② 用户手动分片上传视频并绑定外部链接/创作者（含新建条目与对已有条目补传关联）** 双模式。 | **✅ 已拍板（Decided）** |
 | **TBD-05** | **AI 总结与说话人角色实名推断（按需触发）** | 默认从自动入库流水线剥离，改为**用户在详情页按需触发（On-Demand，另建单节点 DAG）**；可选开启自动总结（入库 DAG 末位追加 `SUMMARY` 节点，前驱 `{VISUAL,INDEX}`）：Go 端按 `asr_ver`/`cc_ver` 派生对象键从 S3 同时读取双轨字幕互补参考，采用 `openai-go/v3` 调 OpenAI 兼容接口一次性生成全文摘要、章节提纲及 `speaker_map`。 | **✅ 已拍板（Decided）** |
-| **TBD-06** | **关键帧抽样与聚类超参数** | 1. Cgo `libavcodec` $Y$ 平面 `dHash` 汉明距离与 `SSIM` 静帧折叠阈值；<br>2. Medoid 代表帧聚簇的余弦相似度合并阈值 $\tau = 0.96$。 | **✅ 已定**：`τ = 0.96`（`EXPERIMENTS_VISUAL.md` §1.3 的 0.88~0.96 扫描覆盖该档）。 |
+| **TBD-06** | **关键帧抽样与聚类超参数** | 1. Cgo `libavcodec` $Y$ 平面 `dHash` 汉明距离与 `SSIM` 静帧折叠阈值；<br>2. Medoid 代表帧聚簇的余弦相似度合并阈值 $\tau = 0.96$。 | **✅ 已定**：`τ = 0.96`。 |
 | **TBD-07** | **前端技术栈与核心交互实现** | **`Vue 3 + TypeScript + Vite + Tailwind CSS`**，以“创作者与视频归档库”为主体视图，手写原生 `<canvas>` 鼠标矩形框选裁剪、`File.slice()` `8MB` 分片断点续传及原生 `EventSource` SSE 进度监听（砍掉鸡肋的 `videoshot` 雪碧图预览）。 | **✅ 已拍板（Decided）** |
 | **TBD-08** | **是否支持纯音频（无视频流）文件上传** | 若开放：`EXTRACT_FRAMES` 产出 0 帧，空视觉轨不落点、`visual_ver` 保持 `0`（终态 NONE）；无帧可取封面，`cover_key` 留空由前端占位图兜底；仅字幕轨参与索引与检索。 | **⏳ 待讨论**：当前需求仅承诺视频上传；若开放需同步定义空视觉轨语义与封面兜底 |
 | **TBD-09** | **双推理服务同卡 GPU 资源争用治理** | ASR 与 Visual 为两个独立进程（设计允许 `TRANSCRIBE_AUDIO` 与 `EMBED_VISUAL` 双分支并行，各服务内部 `Lock` 串行化），当前实测双峰叠加约 `10 GiB / 15.9 GiB`（~63%）。待治理项：① per-process `set_per_process_memory_fraction` 显存硬顶 + `expandable_segments`，把跨进程挤占 OOM 变成本进程明确报错；② ASR `MAX_SEQ` 扩容已随 10 分钟时长契约落地（8192→32768，KV 由 `896 MiB` 增至 `3,584 MiB`，ASR 常驻约 `5.3 GiB`；档位被 flash-decode kernel 的 `NUM_SPLITS` 2 的幂约束钉在 2 的幂阶梯）——双峰包络需在下次双服务压测时对账；③ API 层忙时准入语义（semaphore 排队上限或显式 `503 busy`；**已实装**：客户端断连协作式取消——等锁/解码中检查点放弃并释放锁，http(s) 媒体拉取经共享 `httpx.AsyncClient` + `task.cancel()` 真中断在飞 socket 读；缺口是存活请求的排队深度仍无上限，且 `to_thread` 中的 CPU/GPU 工作只能协作式早退、不能强杀）；④ 若用户查询路径尾延迟被索引批处理拖长，再考虑 MPS / CUDA green context SM 隔离。 | **⏳ 暂缓**：当前有界并行（Go 各消费者 `prefetch=1`）下安全，触发条件为消费者并发放开、`MAX_SEQ` 扩容或第三模型上卡 |
@@ -666,7 +681,7 @@
 | 对字幕文本也构建稠密 Embedding 向量库 | 双倍向量编码与内存开销；且用户搜字幕的核心诉求是精确台词、梗、报错码与专有名词，字符位置索引在字面召回与精确时间戳定位上远比稠密向量可靠（同义改写由视觉跨模态路及 AI 摘要补充） | 仅对画面建向量库、仅对字幕建 Bleve 位置倒排索引 |
 | 引入重型多模态 Cross-Encoder Reranker 二次重排 | 对召回的数十个视频片段实时抽帧送入多模态大模型做 Cross-Attention 重排，单次查询延迟高达数秒，无法满足实时检索体验 | （二期）采用轻量的“时间轴展开 RRF（Unrolled Temporal RRF）”在毫秒级完成音画双路融合；一期先做路径分离，见 §4.4 TODO |
 | 传统文档级（视频级）RRF 融合 | 传统 RRF 仅按 `doc_id`（整期视频）合并名次，会丢失视频内部的时间轴信息，无法区分“画面在 01:20 命中、台词在 45:00 命中”与“01:20 音画同时命中” | （二期）先将视觉代表帧（Medoid）挂载的不连续时间段展开为候选窗口，再与同一 `video_item_id` 下的字幕命中区间按时间重叠（$\le \Delta t$）碰撞合并并叠加 RRF 分数；一期不融合 |
-| 向量数据库选用 Milvus Standalone、Weaviate、Chroma 或 PostgreSQL `pgvector` | 1. `Milvus (v2.6)` 标准部署依赖 `etcd + MinIO` 共 3 个容器、要求显式 `LoadCollection` 常驻内存且空载有常驻 CPU 轮询开销，旧版 `milvus-sdk-go/v2` 也已废弃；<br>2. `Weaviate` 的 Go SDK (`v5.7`) 仍以 GraphQL 为主，gRPC 搜索仅处于 Experimental 阶段；<br>3. `Chroma` 不支持嵌套数组型 Metadata（无法存 `intervals`）且无官方 gRPC Go SDK；<br>4. 关系库已选定 MySQL 8.0，若为 `pgvector` 再引入 PostgreSQL 会造成关系库双栈割裂 | 选用 Rust 单二进制容器、支持 `mmap` 按需读盘、Filterable HNSW 与原生嵌套 JSON Payload 的 **`Qdrant` (`v1.19.2` + `qdrant/go-client v1.19.4`)** |
+| 向量数据库选用 Milvus Standalone、Weaviate、Chroma 或 PostgreSQL `pgvector` | 1. `Milvus (v2.6)` 标准部署依赖 `etcd + MinIO` 共 3 个容器、要求显式 `LoadCollection` 常驻内存且空载有常驻 CPU 轮询开销，旧版 `milvus-sdk-go/v2` 也已废弃；<br>2. `Weaviate` 的 Go SDK (`v5.7`) 仍以 GraphQL 为主，gRPC 搜索仅处于 Experimental 阶段；<br>3. `Chroma` 不支持嵌套数组型 Metadata（无法存 `intervals`）且无官方 gRPC Go SDK；<br>4. 关系库已选定 MySQL 8.4，若为 `pgvector` 再引入 PostgreSQL 会造成关系库双栈割裂 | 选用 Rust 单二进制容器、支持 `mmap` 按需读盘、Filterable HNSW 与原生嵌套 JSON Payload 的 **`Qdrant` (`v1.20.0` + `qdrant/go-client v1.20.0`)** |
 | 提供原片在线播放/下载、抽帧原图永久保存或完整逐字稿导出 | 触碰版权与平台服务条款（ToS）红线 | 原片仅作内部处理素材永久存入 `upseek-perm`（`media/{id}/`，不暴露对外访问接口）；抽帧原图与向量分片属可再生产物入 `upseek-tmp` 按 Lifecycle `3d` 自动清理；字幕接口仅返回 $\le 80$ 字 Snippet，点击直接跳转原视频归还流量 |
 | 用裸本地临时目录 `/tmp` 无检查点跑完全链路，或选用 MinIO 作为对象存储 | 裸 `/tmp` 在中途报错或跨机部署时无法断点续传，重跑会反复请求 B 站/YouTube 触发 `-352` 风控，且失败孤儿文件需手写定时任务清理；MinIO 已改为强传染性的 **AGPLv3** 协议且社区版阉割了管理功能 | 选用 **Apache-2.0** 协议的 **SeaweedFS**（Haystack 小文件合并存储 + S3 Gateway 标准协议 + Bucket Lifecycle `3d` 自动过期）配合四步入库流水线与 Batch 级断点续算 |
 | 本地开发期将 Python AI 推理服务强行封装在 Docker 容器内运行 | 本地调试需频繁处理宿主机 GPU/CUDA 驱动直通、`FFmpeg`/`yt-dlp` 调用及数 GB 的 HuggingFace/ModelScope 权重缓存挂载，容器内热重载与排障效率低 | 状态与对象存储中间件（MySQL/Redis/Qdrant/SeaweedFS）用 `Docker Compose`；Python 推理在开发期用宿主机 **`uv`** 直接运行，交付期再通过多阶段 `Dockerfile` 打包 |
@@ -680,11 +695,11 @@
 
 ## 7. 全链路持久化存储模型与索引结构规范（DDL & Schemas）
 
-系统中所有会落盘（含临时暂存与消息持久化）的数据分布在 5 个组件中：**MySQL 8.0**、**Bleve v2 倒排索引**、**Qdrant 向量库**、**SeaweedFS 对象存储** 以及 **Redis / RocketMQ 5.x**。以下为完整落盘规范。
+系统中所有会落盘（含临时暂存与消息持久化）的数据分布在 5 个组件中：**MySQL 8.4**、**Bleve v2 倒排索引**、**Qdrant 向量库**、**SeaweedFS 对象存储** 以及 **Redis / RocketMQ 5.x**。以下为完整落盘规范。
 
 ---
 
-### 7.1 MySQL 8.0 完整建表 DDL 与索引设计（5 张表，资产/工单分离）
+### 7.1 MySQL 8.4 完整建表 DDL 与索引设计（5 张表，资产/工单分离）
 
 统一使用 `InnoDB` 引擎与 `utf8mb4` 字符集，普通文本默认 `utf8mb4_0900_ai_ci`；**`platform_uid / external_id / part_id` 使用 `utf8mb4_0900_bin` 精确比较**，不能把大小写不同的 YouTube ID 判为同一标识。**全库不声明 `FOREIGN KEY` 约束**：`creator_id / video_item_id / created_by` 均为裸关联列，引用完整性由应用层保证——下架删除时须在同一事务边界内删 `video_item` + `video_task` 行并清理 S3 对象。全库共 **5 张表**：`sys_user`（用户与角色）、`creator`（创作者账号）、`video_item`（**纯事实表**：分 P 元数据 + 资产事实 `*_ver` 三值——`NULL`=未判定、`0`=终态NONE、`>0`=存在且值=产出任务行 id）、`video_task`（**派发履历表**：行=一次派发任务，含断点负载 `payload_json`）、`sys_config`（**运行期配置 KV 表**：AI provider、平台凭据与限流旋钮）：
 
@@ -742,7 +757,7 @@ CREATE TABLE video_item (
     visual_ver          BIGINT UNSIGNED     NULL COMMENT '三值: NULL=未判定;0=终态NONE;>0=READY(值=产出任务行id,Qdrant点payload落此戳)；构建模型空间见 visual_model',
     summary_ver         BIGINT UNSIGNED     NULL COMMENT 'NULL=未生成;>0=READY→content/{id}/summary.{ver}.json(ver=产出任务行id;内含overall_summary/chapters/speaker_map);0 保留未用——导读一旦触发必产出一份产物，不存在“确认没有”的终态',
     norm_version        INT UNSIGNED     NOT NULL DEFAULT 0 COMMENT '当前已建字幕索引的归一化与n-gram规则版本号(未建索引为0，用于字幕索引失效与自愈检查)',
-    visual_model        VARCHAR(64)      NOT NULL DEFAULT '' COMMENT '当前已建视觉向量的产出空间标识(ai.visual.config的models key,如 wemm_2b_256d；与激活条目不一致时对外派生OUTDATED)',
+    visual_model        VARCHAR(64)      NOT NULL DEFAULT '' COMMENT '当前已建视觉向量的产出空间标识(ai.visual.config的models key,如 wemm_2b_2048d；与激活条目不一致时对外派生OUTDATED)',
     created_at      DATETIME(3)      NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at      DATETIME(3)      NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     PRIMARY KEY (id),
@@ -796,7 +811,7 @@ CREATE TABLE sys_config (
   // FRAMES 工单 payload_json
   {"manifest_key": "items/101/frames/t123/manifest.json", "expire_at": 1730086400}
   // VISUAL 工单 payload_json（provider 为认领时 ai.visual.config active 条目快照）
-  {"space": "wemm_2b_256d", "driver": "local_python", "endpoint": "http://gpu:8001", "dim": 256,
+  {"space": "wemm_2b_2048d", "driver": "local_python", "endpoint": "http://gpu:8001", "dim": 2048,
    "batch_size": 32, "total_batches": 2, "expire_at": 1730086400}
   // ASR 工单 payload_json（仅长音频分段时）
   {"segment_ms": 600000, "overlap_ms": 10000, "total_segments": 3}
@@ -807,7 +822,9 @@ CREATE TABLE sys_config (
   * **`extractor.{platform}`（按平台分键）**：平台提取器私有凭据与开关，如 `extractor.bilibili = {"sessdata": "..."}`——登录态热轮换不重启且**可留空**（匿名抓取，CC 轨相应缺位）；已配置而遇 `need_login_subtitle=true && subtitles=[]` 形态时仅记 `SESSDATA_STALE` 日志告警，不落 `FAILED` 工单（详见 8.2）。
   * **`task.retention`（任务履历清理 TTL）**：`{"done_days": 30, "failed_days": 90}`（**经验值，非实测**）——全终态记录超过对应天数即整组删除；起算点 = 记录内最后一行 `updated_at`；每次清扫都读当前值（走 `otter` 短 TTL 缓存，热生效，最迟下一次清扫应用）。清扫在启动与每 24h 各一次（见 §4.5）。
   * **`summary.auto`（自动总结开关）**：`{"enabled": false}`——默认关。**建档事务内读取当前值**（同样经 `otter` 缓存、热生效）并据此决定本轮 DAG 是否烘焙 `SUMMARY` 末位节点；改开关只影响之后新开始的建档，已烘焙的 DAG 形状不变（要补跑走手动触发）。
-  * **`ratelimit.{scope}`（每 scope 一键）**：`{"limit": N, "window_sec": W}`——中间件按 scope 各取所需（`login | search | ingest | summary`，语义见 1.4），Redis 计数器与此限额配置分属状态与参数两层。
+  * **`search.subtitle.m`（字幕检索取回命中数）**：`{"m": 2000}`——Bleve 单次返回的命中数上限，归组前的候选量。
+* **`search.visual.k`（视觉检索取回点数）**：`{"k": 4000}`——Qdrant 单次检索的 `limit`，即归组前的候选点数；调大能归出更多视频，调小降低延迟与网络传输。
+* **`ratelimit.{scope}`（每 scope 一键）**：`{"limit": N, "window_sec": W}`——中间件按 scope 各取所需（`login | search | ingest | summary`，语义见 1.4），Redis 计数器与此限额配置分属状态与参数两层。
   * **边界**：禁止把凭据硬编码或塞环境变量；禁止一坨大 `ai.config`（三 kind 无一致性需求，拆开才能单行原子改）；禁止每 provider 一键（会拆散 `active_model`↔`models` 的原子单元）。条目删除只摘除编码器，对应 Qdrant collection 数据留孤儿、手工清理，加回条目即恢复。
 
 ---
@@ -835,11 +852,8 @@ CREATE TABLE sys_config (
 
 ### 7.3 Qdrant 向量数据库落盘结构
 
-* **Collection 名称**：`visual_frames_{modelSpaceId}`（`modelSpaceId` = `ai.visual.config` 的 `models` key，如 `visual_frames_wemm_2b_256d`，按模型空间物理隔离）。
-* **Vector 参数**：`size = 256`（或 `512`），`distance = Cosine`，开启磁盘 WAL 与 HNSW 索引（可选开启 Qdrant 原生 `TurboQuant 4-bit` 量化）。
-* **Point ID 与重跑换代（随机 UUID 追加写 + 按代清理）**：
-  * `point_id` 由 Go 侧生成随机 UUID（`uuid.New()`），不编码任何业务含义；簇不编号，payload 中也不存簇序号。
-  * 换代四步同 4.1：① `delete(Filter(video_item_id ∧ visual_ver == 本代))` 清本代残留 → ② `upsert` 新点（payload 附 `visual_ver` = 该次派发行 id）→ ③ MySQL 事务翻 `visual_ver`、`VISUAL` 行 `DONE` → ④ `delete(Filter(video_item_id ∧ visual_ver != 当前))` 清旧代与失败代。翻牌前旧代完整可查；翻牌后旧代点不再命中，删除仅回收空间。
+* **Collection 名称**：`visual_frames_{modelSpaceId}`（`modelSpaceId` = `ai.visual.config` 的 `models` key，如 `visual_frames_wemm_2b_2048d`，按模型空间物理隔离）。
+* **Vector 参数**：`size = 2048`、`datatype = turbo8`（1 字节/维，2 KB/点）、`distance = Cosine`，开启磁盘 WAL 与 HNSW 索引。不叠加 `quantization_config`：turbo8 已是最终存储、无原向量可 rescore。
 * **Payload JSON 结构**：
   ```json
   {
@@ -895,7 +909,8 @@ CREATE TABLE sys_config (
 | :--- | :--- | :---: | :--- |
 | `upseek:sess:{session_id}` | `HASH` / `JSON` | `7d` | 用户登录会话信息（`user_id`, `username`, `role`, `issued_at`），配合浏览器 `HttpOnly; SameSite=Lax` Cookie 实现原生 `EventSource` (SSE) 与接口统一鉴权及主动注销 |
 | `upseek:ratelimit:{scope}:{id}` | `STRING` | `60s` | Gin 中间件入口固定窗计数（限额值读 `sys_config` `ratelimit.{scope}`，分层规则见 1.4）：`scope ∈ {login(按IP), search, ingest, summary(按user_id)}`，超限返回 `429` |
-| `upseek:emb:q:{modelSpaceId}:{taskMode}:{sha256}` | `STRING` (Bytes) | `24h` | 文本（`TEXT_TO_FRAME`）或图片（`IMAGE_TO_FRAME`）Query 编码后的 Little-Endian `float32[]` 向量缓存 |
+| `upseek:emb:q:{modelSpaceId}:{digest}` | `STRING` (Bytes) | `24h` | Query 编码后的 Little-Endian `float32[]` 向量缓存（2048 维，请求较小 `dimensions` 时截断返回）。`digest`：文本 = `SHA-256(trim 后的原始文本（UTF-8 字节）)`；图片 = `SHA-256(原始字节)`；图文 = `SHA-256(图片字节 ‖ 文本)`；服务端计算，`dimensions` 不进键。**指令或图像预处理变更时，部署流程须清空 `upseek:emb:q:*` 前缀**（或直接重建 `redis-cache`），否则会命中按旧指令编出的向量 |
+| 视觉 `upseek:search:visual:{modelSpaceId}:{digest}:{filters_digest}`；字幕 `upseek:search:subtitle:{digest}:{filters_digest}` | `STRING`（JSON） | `5m` | 检索结果缓存：按视频归组的 `video_item_id`、排序分与命中片段；字幕路走 Bleve、无模型空间段；翻页只读缓存 |
 | `upseek:lock:ingest:{creator_id}:{external_id}:{part_id}` | `STRING` | `30s` | 防止同一分 P 被并发重复提交解析的短期互斥锁 |
 
 > *注：特定平台的私有协议状态（如 B 站的 WBI `mixin_key`）严禁混入全局 Redis Key 规范，一律由对应的 `Extractor` 在进程内内存中自管理。*
@@ -931,7 +946,7 @@ CREATE TABLE sys_config (
     `task_type`+`task_id` 由投递方（建行/收尾提拔）随消息写入，worker 据此 CAS 认领该行（同槽位非终态行至多一行，重复消息自然撞 `status='PENDING'` 条件被吞）。
 * **下架删除同步幂等执行（不走 MQ 消息）**
   * **删除前置边界**：若目标 `video_item` 存在非终态工单（`WAITING`/`PENDING`/`RUNNING`——管线在飞，含等输入的节点），直接拒绝删除请求并返回 `409 Conflict`；终态（`FAILED`/`DONE`/`CANCELLED`）工单随行删除（历史派发行一并级联清）。
-  * 对处于终态的视频发起 `DELETE /api/v1/videos/{id}` 时，由持有内嵌 Bleve 句柄的 Go 进程直接在请求内同步幂等清理：**先删内嵌 Bleve 索引文档 (`"{id}:asr"` / `"{id}:cc"`) + Qdrant 向量（按 `video_item.visual_model` 对应 Collection 的 `video_item_id` Filter）+ S3 对象（`upseek-perm` 的 `covers/{id}.webp`、`media/{id}/` 与 `content/{id}/` 前缀下全部对象、`upseek-tmp` 的 `items/{id}/` 前缀下全部残留对象，经 `ListObjectsV2`+`DeleteObjects` 幂等清理，另 `AbortMultipartUpload` 未完成的上传），全部成功后再同一事务物理删除 `video_task` 与 `video_item` 记录**。
+  * 对处于终态的视频发起 `DELETE /api/v1/videos/{id}` 时，由持有内嵌 Bleve 句柄的 Go 进程直接在请求内同步幂等清理：**先删内嵌 Bleve 索引文档 (`"{id}:asr"` / `"{id}:cc"`) + Qdrant 向量（按 `ai.visual.config.models` 中每个空间对应 Collection 的 `video_item_id` Filter）+ S3 对象（`upseek-perm` 的 `covers/{id}.webp`、`media/{id}/` 与 `content/{id}/` 前缀下全部对象、`upseek-tmp` 的 `items/{id}/` 前缀下全部残留对象，经 `ListObjectsV2`+`DeleteObjects` 幂等清理，另 `AbortMultipartUpload` 未完成的上传），全部成功后再同一事务物理删除 `video_task` 与 `video_item` 记录**。
 
 ---
 
