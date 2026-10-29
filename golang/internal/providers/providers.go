@@ -1,0 +1,309 @@
+// Package providers resolves the ai.visual.config / ai.asr.config /
+// ai.llm.config rows from sys_config into the clients the pipeline and search
+// use. DESIGN_v2 2.3 puts every hot-swappable model parameter there; the
+// process environment only carries deployment wiring.
+package providers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+
+	"upseek/internal/db"
+	"upseek/internal/infer"
+)
+
+// sys_config keys and driver names from DESIGN_v2 2.3.
+const (
+	KeyVisual = "ai.visual.config"
+	KeyASR    = "ai.asr.config"
+	KeyLLM    = "ai.llm.config"
+
+	DriverLocalPython  = "local_python"
+	DriverOpenAICompat = "openai_compat"
+	DriverBailian      = "bailian"
+	// DriverStub keeps a stage runnable without a model. It is a recorded
+	// deployment choice, not an implicit fallback.
+	DriverStub = "stub"
+
+	defaultDim       = 2048
+	defaultBatchSize = 32
+)
+
+// Model is one entry of a config's models map.
+type Model struct {
+	Driver     string `json:"driver"`
+	Endpoint   string `json:"endpoint,omitempty"`
+	Credential string `json:"credential,omitempty"`
+	Model      string `json:"model,omitempty"`
+	Dim        int    `json:"dim,omitempty"`
+	BatchSize  int    `json:"batch_size,omitempty"`
+	Vision     bool   `json:"vision,omitempty"`
+}
+
+type config struct {
+	ActiveModel string           `json:"active_model"`
+	Models      map[string]Model `json:"models"`
+}
+
+// Visual is a resolved encoding target: the Qdrant space identifier plus the
+// encoder bound to it.
+type Visual struct {
+	Space    string
+	Model    Model
+	Embedder infer.Embedder
+}
+
+// BatchSize returns the encode batch size for this model entry.
+func (v Visual) BatchSize() int {
+	if v.Model.Driver == DriverBailian {
+		// The hosted API rejects batches above ten items (§4.1).
+		if v.Model.BatchSize <= 0 || v.Model.BatchSize > 10 {
+			return 10
+		}
+		return v.Model.BatchSize
+	}
+	if v.Model.BatchSize > 0 {
+		return v.Model.BatchSize
+	}
+	return defaultBatchSize
+}
+
+// VisualSnapshot is pinned into a VISUAL task payload on first claim so a
+// mid-run config change cannot mix model spaces.
+type VisualSnapshot struct {
+	Space      string `json:"space"`
+	Driver     string `json:"driver"`
+	Endpoint   string `json:"endpoint,omitempty"`
+	Credential string `json:"credential,omitempty"`
+	Model      string `json:"model,omitempty"`
+	Dim        int    `json:"dim,omitempty"`
+	BatchSize  int    `json:"batch_size,omitempty"`
+	Vision     bool   `json:"vision,omitempty"`
+}
+
+// Snapshot flattens the resolution for storage in payload_json.
+func (v Visual) Snapshot() VisualSnapshot {
+	return VisualSnapshot{
+		Space:      v.Space,
+		Driver:     v.Model.Driver,
+		Endpoint:   v.Model.Endpoint,
+		Credential: v.Model.Credential,
+		Model:      v.Model.Model,
+		Dim:        v.Model.Dim,
+		BatchSize:  v.Model.BatchSize,
+		Vision:     v.Model.Vision,
+	}
+}
+
+// FromSnapshot rebuilds a visual target from a pinned payload.
+func FromSnapshot(s VisualSnapshot) (Visual, error) {
+	if s.Space == "" {
+		return Visual{}, errors.New("providers: snapshot without space")
+	}
+	m := Model{
+		Driver:     s.Driver,
+		Endpoint:   s.Endpoint,
+		Credential: s.Credential,
+		Model:      s.Model,
+		Dim:        s.Dim,
+		BatchSize:  s.BatchSize,
+		Vision:     s.Vision,
+	}
+	emb, err := visualEmbedder(s.Space, m)
+	if err != nil {
+		return Visual{}, err
+	}
+	return Visual{Space: s.Space, Model: m, Embedder: emb}, nil
+}
+
+// LoadVisual reads the active visual model.
+func LoadVisual(ctx context.Context, store *db.SysConfig) (Visual, error) {
+	active, entry, err := loadActive(ctx, store, KeyVisual)
+	if err != nil {
+		return Visual{}, err
+	}
+	emb, err := visualEmbedder(active, entry)
+	if err != nil {
+		return Visual{}, err
+	}
+	return Visual{Space: active, Model: entry, Embedder: emb}, nil
+}
+
+// VisualSpaces lists every registered vector space, active first.
+func VisualSpaces(ctx context.Context, store *db.SysConfig) []string {
+	raw, err := store.Get(ctx, KeyVisual)
+	if err != nil {
+		return nil
+	}
+	cfg, err := parse(raw)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(cfg.Models))
+	if cfg.ActiveModel != "" {
+		out = append(out, cfg.ActiveModel)
+	}
+	rest := make([]string, 0, len(cfg.Models))
+	for key := range cfg.Models {
+		if key != cfg.ActiveModel {
+			rest = append(rest, key)
+		}
+	}
+	sort.Strings(rest)
+	return append(out, rest...)
+}
+
+// HasSpace reports whether a model key is still registered.
+func HasSpace(ctx context.Context, store *db.SysConfig, space string) bool {
+	raw, err := store.Get(ctx, KeyVisual)
+	if err != nil {
+		return false
+	}
+	cfg, err := parse(raw)
+	if err != nil {
+		return false
+	}
+	_, ok := cfg.Models[space]
+	return ok
+}
+
+// LoadASR resolves the active transcription client. Phase one implements the
+// local contract (audio_url + hotwords) only.
+func LoadASR(ctx context.Context, store *db.SysConfig) (*infer.ASRClient, error) {
+	active, entry, err := loadActive(ctx, store, KeyASR)
+	if err != nil {
+		return nil, err
+	}
+	// Phase one only speaks the local contract (audio_url + hotwords).
+	switch entry.Driver {
+	case DriverLocalPython:
+	default:
+		return nil, fmt.Errorf("providers: asr driver %q is not supported yet (want %s)", entry.Driver, DriverLocalPython)
+	}
+	if entry.Endpoint == "" {
+		return nil, fmt.Errorf("providers: asr model %q needs an endpoint", active)
+	}
+	return infer.NewASR(entry.Endpoint), nil
+}
+
+// LoadLLM resolves the active summary model.
+func LoadLLM(ctx context.Context, store *db.SysConfig) (infer.LLMClient, error) {
+	active, entry, err := loadActive(ctx, store, KeyLLM)
+	if err != nil {
+		return nil, err
+	}
+	switch entry.Driver {
+	case DriverStub:
+		return infer.NewStubLLM(0), nil
+	case DriverOpenAICompat, DriverBailian, DriverLocalPython:
+		if entry.Endpoint == "" {
+			return nil, fmt.Errorf("providers: llm model %q needs an endpoint", active)
+		}
+		model := entry.Model
+		if model == "" {
+			model = active
+		}
+		return infer.NewHTTPLLM(entry.Endpoint, entry.Credential, model), nil
+	default:
+		return nil, fmt.Errorf("providers: unsupported llm driver %q for %s", entry.Driver, active)
+	}
+}
+
+// LLMVision reports whether the active LLM entry accepts an image alongside
+// the text prompt (`4.3).
+func LLMVision(ctx context.Context, store *db.SysConfig) bool {
+	_, entry, err := loadActive(ctx, store, KeyLLM)
+	return err == nil && entry.Vision
+}
+
+// LLMName returns the configured model name for task payloads; an unresolvable
+// config yields an empty name rather than blocking dispatch.
+func LLMName(ctx context.Context, store *db.SysConfig) string {
+	_, entry, err := loadActive(ctx, store, KeyLLM)
+	if err != nil {
+		return ""
+	}
+	if entry.Model != "" {
+		return entry.Model
+	}
+	return entry.Driver
+}
+
+func visualEmbedder(space string, m Model) (infer.Embedder, error) {
+	dim := m.Dim
+	if dim <= 0 {
+		dim = defaultDim
+	}
+	switch m.Driver {
+	case DriverStub:
+		return infer.NewStubEmbedder(dim), nil
+	case DriverLocalPython, DriverOpenAICompat, DriverBailian:
+		if m.Endpoint == "" {
+			return nil, fmt.Errorf("providers: visual model %q needs an endpoint", space)
+		}
+		model := m.Model
+		if model == "" {
+			model = space
+		}
+		return infer.NewHTTPEmbedder(m.Endpoint, model, dim, m.Credential, m.Driver), nil
+	default:
+		return nil, fmt.Errorf("providers: unsupported visual driver %q for %s", m.Driver, space)
+	}
+}
+
+func loadActive(ctx context.Context, store *db.SysConfig, key string) (string, Model, error) {
+	raw, err := store.Get(ctx, key)
+	if err != nil {
+		return "", Model{}, fmt.Errorf("providers: read %s: %w", key, err)
+	}
+	cfg, err := parse(raw)
+	if err != nil {
+		return "", Model{}, fmt.Errorf("providers: %s: %w", key, err)
+	}
+	entry, ok := cfg.Models[cfg.ActiveModel]
+	if !ok {
+		return "", Model{}, fmt.Errorf("providers: %s active_model %q is not in models", key, cfg.ActiveModel)
+	}
+	return cfg.ActiveModel, entry, nil
+}
+
+func parse(raw []byte) (config, error) {
+	var cfg config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return config{}, err
+	}
+	if cfg.ActiveModel == "" {
+		return config{}, errors.New("active_model is empty")
+	}
+	return cfg, nil
+}
+
+// Deployment defaults for the provider configs, written only when a key is
+// absent. ai.llm.config defaults to the stub driver because no LLM endpoint is
+// bundled; production replaces it with openai_compat or bailian.
+var defaults = map[string]string{
+	KeyVisual: `{"active_model":"wemm_2b_2048d","models":{"wemm_2b_2048d":{"driver":"local_python","endpoint":"http://127.0.0.1:8102","model":"tencent/WeMM-Embedding-2B","dim":2048,"batch_size":32}}}`,
+	KeyASR:    `{"active_model":"moss_transcribe","models":{"moss_transcribe":{"driver":"local_python","endpoint":"http://127.0.0.1:8101"}}}`,
+	KeyLLM:    `{"active_model":"stub","models":{"stub":{"driver":"stub"}}}`,
+}
+
+// SeedDefaults installs the defaults above for missing keys and reports which
+// keys it wrote.
+func SeedDefaults(ctx context.Context, store *db.SysConfig) ([]string, error) {
+	var seeded []string
+	for _, key := range []string{KeyVisual, KeyASR, KeyLLM} {
+		if _, err := store.Get(ctx, key); err == nil {
+			continue
+		} else if !errors.Is(err, db.ErrConfigNotFound) {
+			return seeded, err
+		}
+		if err := store.Set(ctx, key, json.RawMessage(defaults[key])); err != nil {
+			return seeded, err
+		}
+		seeded = append(seeded, key)
+	}
+	return seeded, nil
+}

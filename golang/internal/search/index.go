@@ -1,0 +1,165 @@
+package search
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/blevesearch/bleve/v2"
+	"github.com/blevesearch/bleve/v2/analysis"
+	"github.com/blevesearch/bleve/v2/mapping"
+	"github.com/blevesearch/bleve/v2/registry"
+)
+
+// runeAnalyzer adapts the tokenizer to Bleve's Analyzer interface.
+type runeAnalyzer struct{ tok analysis.Tokenizer }
+
+func (a *runeAnalyzer) Analyze(input []byte) analysis.TokenStream {
+	return a.tok.Tokenize(input)
+}
+
+// RuneNGramTokenizer emits one token per codepoint offset so Bleve stores the
+// absolute position of every n-gram. The built-in NgramFilter copies the parent
+// token's position instead, which collapses every n-gram of the field to one.
+type RuneNGramTokenizer struct{ N int }
+
+func (t *RuneNGramTokenizer) Tokenize(input []byte) analysis.TokenStream {
+	runes := bytes.Runes(input)
+	stream := make(analysis.TokenStream, 0, len(runes))
+	for i := 0; i+t.N <= len(runes); i++ {
+		stream = append(stream, &analysis.Token{
+			Term:     []byte(string(runes[i : i+t.N])),
+			Start:    i,
+			End:      i + t.N,
+			Position: i + 1,
+			Type:     analysis.Ideographic,
+		})
+	}
+	return stream
+}
+
+func init() {
+	for n := 1; n <= 3; n++ {
+		nn := n
+		_ = registry.RegisterTokenizer(fmt.Sprintf("rune_ngram_%d", nn),
+			func(_ map[string]interface{}, _ *registry.Cache) (analysis.Tokenizer, error) {
+				return &RuneNGramTokenizer{N: nn}, nil
+			})
+		_ = registry.RegisterAnalyzer(fmt.Sprintf("rune%d", nn),
+			func(_ map[string]interface{}, cache *registry.Cache) (analysis.Analyzer, error) {
+				tok, err := cache.TokenizerNamed(fmt.Sprintf("rune_ngram_%d", nn))
+				if err != nil {
+					return nil, err
+				}
+				return &runeAnalyzer{tok: tok}, nil
+			})
+	}
+}
+
+func buildMapping() *mapping.IndexMappingImpl {
+	im := bleve.NewIndexMapping()
+
+	kw := bleve.NewKeywordFieldMapping()
+	kw.Store = false
+	kw.IncludeInAll = false
+
+	num := bleve.NewNumericFieldMapping()
+	num.Store = false
+	num.IncludeInAll = false
+
+	dm := bleve.NewDocumentMapping()
+	dm.AddFieldMappingsAt("track", kw)
+	dm.AddFieldMappingsAt("platform", kw)
+	dm.AddFieldMappingsAt("creator_id", num)
+	dm.AddFieldMappingsAt("pub_ts", num)
+
+	for n := 1; n <= 3; n++ {
+		f := bleve.NewTextFieldMapping()
+		f.Analyzer = fmt.Sprintf("rune%d", n)
+		f.Store = false
+		f.IncludeTermVectors = true
+		f.IncludeInAll = false
+		dm.AddFieldMappingsAt(fmt.Sprintf("g%d", n), f)
+	}
+	im.DefaultMapping = dm
+	return im
+}
+
+// OpenIndex opens (or creates) subtitles_v{version}.bleve and drops stale
+// version directories, per DESIGN_v2 §6.2.
+func OpenIndex(root string, version int) (bleve.Index, error) {
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return nil, err
+	}
+	name := fmt.Sprintf("subtitles_v%d.bleve", version)
+	path := filepath.Join(root, name)
+
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "subtitles_v") && e.Name() != name {
+			if err := os.RemoveAll(filepath.Join(root, e.Name())); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if _, err := os.Stat(path); err == nil {
+		return bleve.Open(path)
+	}
+	return bleve.New(path, buildMapping())
+}
+
+// Meta carries the filter dimensions stored next to the n-grams.
+type Meta struct {
+	CreatorID uint64
+	Platform  string
+	PubTS     int64
+}
+
+// Upsert writes one track document. Field names match §6.2's table; each g{n}
+// receives the whole normalized sequence and the per-field analyzer produces
+// the n-grams at their absolute codepoint positions.
+func Upsert(index bleve.Index, doc Doc, meta Meta) error {
+	return index.Index(DocumentID(doc.VideoItemID, doc.Track), docFields(doc, meta))
+}
+
+func docFields(doc Doc, meta Meta) map[string]interface{} {
+	return map[string]interface{}{
+		"track":      doc.Track,
+		"platform":   meta.Platform,
+		"creator_id": float64(meta.CreatorID),
+		"pub_ts":     float64(meta.PubTS),
+		"g1":         doc.NormSeq,
+		"g2":         doc.NormSeq,
+		"g3":         doc.NormSeq,
+	}
+}
+
+// BatchUpdate applies the whole video's track documents and removals in one
+// Bleve batch, so INDEX never exposes a half-updated pair (§3.3).
+func BatchUpdate(index bleve.Index, videoID uint64, docs []Doc, removeTracks []string, meta Meta) error {
+	b := index.NewBatch()
+	for _, doc := range docs {
+		b.Index(DocumentID(doc.VideoItemID, doc.Track), docFields(doc, meta))
+	}
+	for _, track := range removeTracks {
+		b.Delete(DocumentID(videoID, track))
+	}
+	if b.Size() == 0 {
+		return nil
+	}
+	return index.Batch(b)
+}
+
+func DocumentID(videoID uint64, track string) string {
+	return fmt.Sprintf("%d:%s", videoID, track)
+}
+
+func Remove(index bleve.Index, videoID uint64, track string) error {
+	return index.Delete(DocumentID(videoID, track))
+}

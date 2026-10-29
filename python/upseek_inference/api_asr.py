@@ -1,6 +1,6 @@
 """ASR stateless inference API (MOSS-Transcribe-Diarize).
 
-Contract (DESIGN_AND_RESEARCH.md §7.6.3):
+Contract (DESIGN_v2 §6.4):
   POST /v1/asr/transcriptions
     req:  {"audio_url": "http://seaweedfs:8080/{audio_fid}", "hotwords": ["..."]}
     resp: {"segments": [{"start_ms": 1240, "end_ms": 3560, "spk": "S01", "text": "..."}]}

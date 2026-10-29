@@ -1,0 +1,36 @@
+// Package retry marks upstream rejections that deserve a delayed retry.
+package retry
+
+import (
+	"errors"
+	"time"
+)
+
+// Error wraps an upstream rejection and the delay before the next attempt.
+type Error struct {
+	Err   error
+	After time.Duration
+}
+
+func (e *Error) Error() string { return e.Err.Error() }
+func (e *Error) Unwrap() error { return e.Err }
+
+// After marks err as retryable after d (30s when d <= 0).
+func After(err error, d time.Duration) error {
+	if err == nil {
+		return nil
+	}
+	if d <= 0 {
+		d = 30 * time.Second
+	}
+	return &Error{Err: err, After: d}
+}
+
+// Delay reports whether err asks for a delayed retry and how long to wait.
+func Delay(err error) (time.Duration, bool) {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.After, true
+	}
+	return 0, false
+}

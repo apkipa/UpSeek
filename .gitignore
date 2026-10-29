@@ -13,3 +13,23 @@ python/testdata/*.flv
 python/testdata/*.jpg
 python/testdata/*.png
 python/testdata/*.webp
+
+# Go build/test artifacts
+/golang/upseek
+/golang/*.test
+/golang/coverage.out
+/golang/data/
+
+# Frontend dependencies/build output
+/frontend/node_modules/
+/frontend/dist/
+
+# Runtime data (Bleve indexes, local state)
+/data/
+
+# Local env / logs / OS
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store

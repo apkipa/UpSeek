@@ -1,6 +1,6 @@
 """Multimodal embedding API (WeMM-Embedding-2B), OpenAI/SiliconFlow-shaped.
 
-Contract (DESIGN_AND_RESEARCH.md §3.1.3 / §7.6.3):
+Contract (DESIGN_v2 §6.4):
   POST /v1/embeddings
     req:  {"input": string | {"image"|"text", ...} | [mixed items],
            "dimensions": 256, "encoding_format": "float"|"base64"}
@@ -104,6 +104,7 @@ def readyz(request: Request):
         "ready": True,
         "model": eng.model_id,
         "mrl_dims": list(MRL_DIMS),
+        "max_seq": getattr(eng, "MAX_SEQ", 32768),
         "max_batch_size": 32,
         "load": eng.load_stats,
         "vram_used_mib": vram_used_mib(),

@@ -174,6 +174,9 @@ class VisualEngine:
         self._txt = _inner.language_model
         self._ip = _m0.processor.image_processor
         self._txt.config.use_cache = False
+        # /readyz exposes the model's token sequence ceiling alongside the MRL
+        # dimensions (§6.4); text and image tokens share this position budget.
+        self.MAX_SEQ = int(getattr(self._txt.config, "max_position_embeddings", 32768))
 
         # 1. Fuse Qwen3_5RMSNorm -> Triton kernel preserving float32 (1 + weight)
         for _mod in _inner.modules():

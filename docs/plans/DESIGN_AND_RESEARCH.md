@@ -1,5 +1,7 @@
 # UpSeek 系统设计与技术深度调研文档
 
+> **已被 [`docs/plans/DESIGN_v2.md`](DESIGN_v2.md) 取代（历史调研存档）。** 实现一律以 DESIGN_v2 为准；本文件仅保留选型调研与被否决方案的过程记录，与 v2 冲突之处同样以 v2 为准。
+
 > **文档状态**：Draft v0.15
 >
 > **版本史**：
@@ -17,7 +19,7 @@
 > - **v0.12**：**运行期配置收敛 `sys_config`**——新增第 5 张表 `sys_config(cfg_key, cfg_value JSON)` 承载运营配置：推理 provider 按 kind 分键 `ai.visual.config / ai.llm.config / ai.asr.config`（各含 `active_model` + `models` 产出方条目 map，条目内联 `driver/endpoint/credential/dim` 等参数，key 即产出方标识）、平台凭据 `extractor.{platform}`、限流旋钮 `ratelimit.{scope}`；Embedding provider 选型从 `config.yaml` 静态绑定改为**运行期热切换**（写走 `active_model`、查同空间、`visual_model ≠ active_model` 派生 OUTDATED、条目删除即空间下线），SESSDATA 等凭据从环境变量迁入可热轮换的 DB 键，且登录态弱化为可选增强——CC 轨尽力而为：未配置/疑似失效/本无 CC 均走 `NONE` 终态销单，`SESSDATA_STALE` 仅日志告警不置 `FAILED`；导读产物同步归位 S3——`overall_summary`/`chapters`/`speaker_map` 合成单一 `content/{id}/summary.{ver}.json` 对象（§1.5、§7.4 同步）；**资产指针/状态合并为版本戳**——`cc_key`/`asr_key`/`summary_key` 与五个 `*_status` 列收敛为 `media_ver`/`cc_ver`/`asr_ver`/`visual_ver`/`summary_ver` 五列 `BIGINT`（`>0`=READY 且值即产出工单 id、对象名版本号/向量版本戳，`0`=NONE），指针与状态同列消除"READY 但指针缺失"类不一致；`cover_key` 保留（固定路径覆盖写无版本语义），ASR/CC/视觉空轨一律不落盘以保证 `ver=0` 无歧义（§1.5、§6.2、§7.1、§7.4 同步）。
 > - **v0.13**：**工单表升级为派发履历 + 资产表升级为纯事实表**——`video_item.*_ver` 改三值事实语义（`NULL`=未判定/`0`=终态NONE/`>0`=存在且值=产出任务行 `id`，`video_item` 对 `video_task` 零依赖）；`video_task` 行语义改为**一次派发记录**（`status` 扩为 `WAITING|PENDING|RUNNING|FAILED|DONE|CANCELLED` 六态（回退两条：记录重试 `FAILED` 成员按输入定论重落位、`init` 同文件续传 `FAILED→RUNNING`；`CANCELLED`=撤销终态、取消为记录级原子操作；含 `CANCELLED` 成员、或 `FAILED` 成员已被新派发超越的记录均不可重试；输入失败在记录内传染下游 `FAILED`）；建档一次建全管线节点，**重跑=追加新行**、行 `id` 自增天然充当版本戳，`group_id`=组内首行 id 将一次派发聚合为一条任务记录，历史行常驻=派发履历、全终态记录可整体清理，同槽位至多一行非终态）；`PENDING` 恢复严格"就绪待跑"语义，输入就绪由上游收尾事务内 `WAITING→PENDING` 提拔承担；执行侧引入 **`TASK_DONE` 事件 + `CG_GO_ORCH` 编排消费者（master）**——worker 只做 claim→干活→投 done→ACK 零 DB 提交，全部图迁移收敛于 master 收尾事务（翻 `*_ver`+置 `DONE`+提拔+投递，零建行零删行）；调度依赖与数据派生依赖分离，新派发作用域按派生闭包确定、**门禁=作用域内无非终态行（任务冲突不新建、派发不触碰旧行；行 status 不绑派发语义，是不是重跑看 `ver` 事实）**；依赖检查按输入类型读当前行——在跑/在排则等，本记录内输入 `FAILED` 则传染 `FAILED`（缺席≠失败：`ver` 已判定没有的输入照常取用），都有定论动工时按 `ver` 事实取用输入（等待恒为本任务成员，跨任务等待不可达）；重试=`FAILED` 成员同行续跑、重试成功与一次成功同态（断点与"产物即完成证明"靠同 `id` 键），重跑换新行隔离，tmp 产物键统一 `t{task_id}` 前缀隔离派发；双轨 Bleve 建索引从 `ASR` 体内拆为独立 `INDEX` 节点（本管线首个菱形 输入=`[ASR,CC]`，`{ASR,CC}→INDEX`），`SUMMARY` 保持唯一懒建行节点、数据派生但调度不入图（§4.5、§7.1、§500、§845 同步）。
 > - **v0.14**：**媒体包合并、`SUMMARY` 入图与重跑语义归位**——`CC` 不再是独立节点，并入媒体包（`FETCH_MEDIA` 一次取回封面/音视频流/字幕，同一行同一成败；建档一次建全 5 行、自动总结开启时 6 行），`INDEX` 降为单输入（`ASR`；`CC` 按 `cc_ver` 事实读）；`SUMMARY` 由建档时的自动总结开关决定是否为入库 DAG 末位节点（边 `{VISUAL,INDEX}→SUMMARY`，手动触发则另建单节点 DAG），任何重跑的派生闭包都不含它；**重跑语义归位到条目面**（对 `video_item` 的产物“再做一份”），任务行只是执行物化、与既有行零结构关联；Bleve 目录改为启动时先删后建（只保留 `subtitles_v{CurrentNormVersion}`），并显式接受“字幕翻牌 → 索引完成”的已知窗口；启动自愈扩为两条触发条件；`TASK_DONE` 载荷加 `result`（`FRAMES` 的 `duration_sec`）、`MEDIA` 负载加行级 `driver`；新增配置键 `summary.auto`（自动总结开关）与 `task.retention`（终态记录 TTL 清理），并补“启动 `RUNNING` 清扫”兜底；聚簇合并阈值定为 `τ = 0.96`；视觉与字幕的时间轴 RRF 融合降为二期 TODO；行号式引用统一改为章节号；本版取代 v0.13 中“`{ASR,CC}→INDEX` 菱形汇合”与“`SUMMARY` 不入图”的表述。
-> - **v0.15**：**检索形态与向量换代定案**——检索收敛为「搜台词 / 搜画面」两个入口，底层四种策略（文搜文档 → Bleve；文搜帧 / 图搜帧 / 图文融合搜帧 → Qdrant），图文融合为同一输入项的一次编码；三条指令自定（候选帧 / 图搜帧 / 文搜帧），不逐字沿用官方模板；Qdrant 点改为随机 UUID + `visual_ver` 代次，删除确定性 `point_id` 与 `cluster_idx`，换代固定为“清本代 → 追加 → 翻牌 → 删非当前代”四步，代次过滤放在检索后的 MySQL join；编码长边定为 640、向量定为 2048 维 turbo8；分页以视频为单位、一次检索取回（`search.visual.k` / `search.subtitle.m`），视觉与字幕两条路同构、字幕路无代次过滤；
+> - **v0.15**：**检索形态与向量换代定案**——检索收敛为「搜台词 / 搜画面」两个入口，底层四种策略（文搜文档 → Bleve；文搜帧 / 图搜帧 / 图文融合搜帧 → Qdrant），图文融合为同一输入项的一次编码；三条指令自定（候选帧 / 图搜帧 / 文搜帧），不逐字沿用官方模板；Qdrant 点改为随机 UUID + `visual_ver` 代次，删除确定性 `point_id` 与 `cluster_idx`，换代固定为“清本代 → 追加 → 翻牌 → 删非当前代”四步，代次过滤放在检索后的 MySQL join；编码长边定为 640、向量定为 2048 维 turbo8；分页以视频为单位、一次检索取回（`search.visual.k` / `search.subtitle.m`），字幕检索废除“第一档 / 第二档”分治及 `tier`/`cov` 字段，改为按空白切分词项 + 极大连续公共子串统一打分（`hit.score` $\in (0, 1]$，视频分取 $\max(\text{hit.score})$），视觉与字幕两条路结构完全同构；
 > **项目定位**：视频内容结构化归档、多模态检索与按需 AI 导读系统（核心业务与编排后端采用 **Golang** 实现，位于 `golang/`；无状态模型推理服务采用 **Python** 实现，位于 `python/`；归档工作台前端采用 **Vue 3** 实现，位于 `frontend/`）  
 > **信息可信度标记说明**：`[官方文档]` 源自官方模型卡/API/库文档；`[源码核实]` 源自第三方库源码直接查证；`[榜单实测]` 源自公开评测集原始分数；`[社区资料]` 源自社区维护的接口文档（如 `bilibili-API-collect` / `yt-dlp`）；`[待本机验证]` 需在目标机器跑 Benchmark 最终确认。
 
@@ -131,7 +133,7 @@
      * Go 读取 **`creator.name` + `video_item.title / part_title / description`（视频简介）+ `asr_ver` 所指 ASR 字幕对象（带 `[S01]/[S02]` 的对话文本）+ `cc_ver` 所指 CC 字幕对象（若有，提供准确专有名词写法参照）** 一并送入 LLM；另**可选**附带 `cover_key` 所指封面图（来源是 `MEDIA` 阶段从源站转存的那张，或 `FRAMES` 在缺失时用首帧生成的那张；上传条目通常只有后者）——由 `ai.llm.config` 的 `active_model` 条目决定是否支持图像输入，不支持则自动省略该输入；
      * 通过 `ResponseFormatJSONSchema` 一次性生成单一产物对象 `{"overall_summary": "...", "chapters": [...], "speaker_map": {...}}`：`speaker_map` 若能从简介、片头自我介绍或互相称呼中推断出具体身份，则输出如 `{"S01": "UP主(xxx)", "S02": "嘉宾(yyy)"}`；若上下文无姓名线索，则兜底输出角色描述（如 `{"S01": "主讲人"}`）；若仅有无声纹的 CC 字幕而无 ASR，则输出 `{}`。产物 `PutObject` 至 `content/{id}/summary.{ver}.json`（内嵌 `{src_asr_ver, src_cc_ver}` 输入快照供前端判定"字幕已更新"）后投 `TASK_DONE`；编排消费者同事务置 `summary_ver = SUMMARY 工单行 id` 并置 `SUMMARY` 行 `DONE`。
    * **展示层降级与原始数据不可变性**：ASR 字幕对象内的 `"S01"` / `"S02"` 不被姓名改写；映射仅对当前转写稿有效，不假定重新 ASR 后编号仍对应同一人。`speaker_map` 缺位或为空时展示原始编号，存在映射时仅在展示层替换。
-   * **重跑后的失效规则**：重新 ASR 或替换媒体导致字幕内容更新时，必须 invalidate 两轨的 `SubtitleDoc` L1 缓存及相关查询结果缓存；导读对象不删——其内嵌 `{src_asr_ver, src_cc_ver}` 快照与当前 `ver` 失配后由前端提示"可重新生成"，重生成=用户再触发 `SUMMARY`（见 §4.5）。仅从同一份字幕重建 Bleve 不影响导读；索引内容变化时失效缓存的片段 IDF，避免沿用旧统计。
+   * **重跑后的失效规则**：重新 ASR 或替换媒体导致字幕内容更新时，必须 invalidate 两轨的 `SubtitleDoc` L1 缓存及相关查询结果缓存；导读对象不删——其内嵌 `{src_asr_ver, src_cc_ver}` 快照与当前 `ver` 失配后由前端提示"可重新生成"，重生成=用户再触发 `SUMMARY`（见 §4.5）。仅从同一份字幕重建 Bleve 不影响导读。
 
 4. **记录级重试（Retry）与 `3d` 过期回退规则**：
    * **媒体尚未传完时恢复**：记录重试把 `FAILED` 的 `MEDIA` 成员重落位 `PENDING` 重投（同文件也可在 `init` 接口续走 `FAILED→RUNNING`），读取其 `payload_json` 中的 `upload_id`，以 `ListParts` 恢复各流已完成 part（服务端权威，不在本地记 part 映射），按前述共用规则补齐缺失分片；不要求对象已合成才能续传，也不因重试从零开始。来源决定是重投 `FETCH_MEDIA` 由 Go 继续拉取，还是由浏览器继续上传。
@@ -304,7 +306,7 @@
 | 模块职责 | 最终选定库 / 方案 | 被淘汰的同领域的备选库 | 选型依据与源码级避坑要点 |
 | :--- | :--- | :--- | :--- |
 | **1. 内嵌字幕全文检索**<br>*(对应 4.3 节 1/2/3-gram 位置索引)* | **`github.com/blevesearch/bleve/v2`**<br>*(最新 `v2.6.1`，Apache-2.0，默认 `scorch` 引擎 + `zapx` 段格式)* | • `blugelabs/bluge`（原作者分支项目，近两年提交停滞）<br>• `go-sqlite3` FTS5 `trigram`（不支持 1~2 字符检索，且无法暴露底层位置流算极大公共片段） | 1. **活跃度**：Bleve v2 由 Couchbase 团队及社区持续维护（LFX 健康度 84/100）`[官方文档]`。<br>2. **⚠️ 源码级避坑（极重要）**：查证 `bleve/v2/analysis/token/ngram/ngram.go` 源码发现，其内置 `NgramFilter` 切出的所有子 n-gram 均复用了父 Token 的同一个 `Position = 1` `[源码核实]`，会导致 `PhraseQuery` 位置连续判定失效！**必须自定义一个 20 行的 `RuneNGramTokenizer`（实现 `analysis.Tokenizer` 接口），按 `[]rune` 下标输出 `Position = i + 1`**。<br>3. **底层位置流读取**：通过 `index.Advanced()` 获取 `index.IndexReader` $\rightarrow$ 调用 `TermFieldReader(ctx, term, field, false, false, true)`，即可直接读取 `reader.Count()`（文档频率 DF）并通过 `Next(preAlloced)` 遍历 `TermFieldDoc.Vectors` 中的 `Pos / Start / End` `[源码核实]`，功能与 Java Lucene `PostingsEnum` 完全等价。 |
-| **2. 字符归一化与繁转简**<br>*(对应 4.3.2 节)* | **`golang.org/x/text/unicode/norm`**<br>+ `//go:embed` 内嵌 OpenCC **`TSCharacters.txt` 单字表（取首候选，`map[rune]rune`）** | • `liuzl/gocc` / `longbridge/opencc` 默认 `t2s`（含 `TSPhrases.txt` 词组表）<br>• 单字等价类并查集坍缩 | **⚠️ 源码与词表实测核查（三难取舍）**：<br>1. **纯单字首候选**：实测 `發/髮→发`、`後→后`、`乾/幹→干`、`復/複→复`、`裏/裡→里`、`臺/檯/颱→台`、`係/繫→系`、`鐘/鍾→钟`、`匯/彙→汇`、`麵→面` 的首候选已收敛到同一简体字 `[源码核实]`，该转换本身保持逐字上下文无关。完整归一化还包含 NFKC 与排版规则，召回保证以 4.3 的归一化序列为准，不承诺任意原始码点切片都保留子串关系。<br>2. **为何否决“单字等价类坍缩”**：`TSCharacters.txt` 中有 71 个多候选字（含 `畫→画 划`、`像→像 象`、`鍊→炼 链`、`哩→哩 里`）`[源码核实]`，坍缩会导致简体高频字 `画=划`、`像=象`、`链=炼`、`哩=里` 合并而产生误命中。<br>3. **为何否决 `TSPhrases.txt` 词组表**：词组匹配依赖上下文边界，截断词组（如从 `今天反覆測試` 截取 `覆測`，或从 `康乾盛世` 截取 `乾盛`）会使入库与查询转换不一致，影响常见截断查询。<br>4. **边界处理**：`反覆/反复`、`計畫/计划`、`沈沒/沉没` 等用词差异自然落入第二档（如 `反复测试` 命中 `反`+`测试`，覆盖 3/4），不增加词组规则。 |
+| **2. 字符归一化与繁转简**<br>*(对应 4.3.2 节)* | **`golang.org/x/text/unicode/norm`**<br>+ `//go:embed` 内嵌 OpenCC **`TSCharacters.txt` 单字表（取首候选，`map[rune]rune`）** | • `liuzl/gocc` / `longbridge/opencc` 默认 `t2s`（含 `TSPhrases.txt` 词组表）<br>• 单字等价类并查集坍缩 | **⚠️ 源码与词表实测核查（三难取舍）**：<br>1. **纯单字首候选**：实测 `發/髮→发`、`後→后`、`乾/幹→干`、`復/複→复`、`裏/裡→里`、`臺/檯/颱→台`、`係/繫→系`、`鐘/鍾→钟`、`匯/彙→汇`、`麵→面` 的首候选已收敛到同一简体字 `[源码核实]`，该转换本身保持逐字上下文无关。完整归一化还包含 NFKC 与排版规则，召回保证以 4.3 的归一化序列为准，不承诺任意原始码点切片都保留子串关系。<br>2. **为何否决“单字等价类坍缩”**：`TSCharacters.txt` 中有 71 个多候选字（含 `畫→画 划`、`像→像 象`、`鍊→炼 链`、`哩→哩 里`）`[源码核实]`，坍缩会导致简体高频字 `画=划`、`像=象`、`链=炼`、`哩=里` 合并而产生误命中。<br>3. **为何否决 `TSPhrases.txt` 词组表**：词组匹配依赖上下文边界，截断词组（如从 `今天反覆測試` 截取 `覆測`，或从 `康乾盛世` 截取 `乾盛`）会使入库与查询转换不一致，影响常见截断查询。<br>4. **边界处理**：`反覆/反复`、`計畫/计划`、`沈沒/沉没` 等用词差异自然由连续子串部分匹配承接（如 `反复测试` 命中 `反`+`测试`，覆盖 3/4），不增加词组规则。 |
 | **3. 向量数据库与 Go 客户端**<br>*(Qdrant `v1.20.0`)* | **`Qdrant`** (`Rust` 单二进制容器)<br>+ 官方 Go SDK **`github.com/qdrant/go-client`** (`v1.20.0`，Apache-2.0) | • **`Milvus` (`v2.6.14`)**：标准 Compose 需 `standalone + etcd + minio` 3 容器，必须 `LoadCollection` 驻留内存，且旧 `milvus-sdk-go/v2` 已废弃迁入主仓库 `milvus/client/v2`<br>• **`Weaviate` (`v1.37+`)**：Go SDK `v5.7.3` 仍以 GraphQL 为主（gRPC 搜索仅标为 Experimental）<br>• **`pgvector` (`0.8`)**：需额外部署 PostgreSQL，与现有 MySQL 8.4 双栈割裂<br>• **`Chroma`**：不支持嵌套数组 Metadata 且缺官方 gRPC Go SDK | 1. **轻量零依赖**：Rust 单容器空载内存仅 `~80MB`、空载 CPU `0%`，支持 `mmap` 按需读盘与 `v1.18/v1.19` 的 Scalar/Binary/TurboQuant 4-bit 量化 `[官方文档]`。<br>2. **Filterable HNSW**：将 Payload 倒排索引直接织入 HNSW 图遍历过程，按 `creator_id / platform / pub_ts` 过滤时不掉召回率。<br>3. **原生嵌套 JSON Payload**：直接存储多时间段数组 `intervals: [{start_sec, end_sec}]`，由 Go 端通过官方 Protobuf gRPC SDK 独占读写。 |
 | **4. 对象存储客户端**<br>*(SeaweedFS S3 Gateway)* | **`aws-sdk-go-v2`** 走 S3 网关（`seaweedfs:8333`，Filer+S3 由 `weed server -filer -s3` 单进程提供） | • 标准库 `net/http` 直连 Volume/Master 裸 API（`?cm=true` `ChunkManifest` 与 `/dir/assign?count=N` 均为 SeaweedFS 私有协议，无标准化价值且需自造清单簿记） | 1. **标准化**：S3 是唯一被广泛实现的私有对象存储协议——任意 `aws-sdk` / `mc` / `rclone` 可直接读写与排障；Python 推理端取媒体用 **Presigned GET URL**，与调用云端对象存储完全同构。<br>2. **断点续传协议原生内置**：`CreateMultipartUpload → UploadPart(partNumber) → ListParts → CompleteMultipartUpload`——**分片进度由服务端权威记账**，本地 `MEDIA` 工单 `payload_json` 只留 `upload_id` 句柄与文件身份（`total_size`/`file_sha256`），已完成 part 一律以 `ListParts` 恢复、不落本地簿记；烂尾上传由 `AbortIncompleteMultipartUpload` Lifecycle 规则回收（对比：裸 API 的 `?cm=true` 要自己维护 ChunkManifest JSON）。<br>3. **TTL 声明化**：`?ttl=3d` 逐请求传参改为 Bucket 级 `LifecycleConfiguration`（`upseek-tmp` 配 `Expiration=3d` + `AbortIncompleteMultipartUpload`；`upseek-perm` 封面/头像/媒体仅配 `AbortIncompleteMultipartUpload`）。<br>4. **代价接受**：放弃裸 API 的 `/dir/assign` 批量预分配与 fid 直寻址（对象一律 `bucket+key` 寻址，`PutObject` 单次调用成本同等可忽略）。 |
 | **5. 关系型数据库访问**<br>*(MySQL 8.4)* | **`gorm.io/gorm`** (`v1.31.2`，可选配 `gorm.io/gen` `v0.3.29`) | • `entgo.io/ent`（图模型代码生成过重）<br>• `sqlc`（处理动态可选搜索过滤条件较繁琐） | 全库共 5 张表（`sys_user`、`creator`、`video_item`、`video_task`、`sys_config`——资产/工单分离：字幕大 JSON 已迁 S3 对象，`video_content` 副表取消；工单行=派发记录常驻（建档一次建全 5 行（自动总结开启时 6 行；URL 与上传同构，CC 随媒体包产出），重跑追加新行，完成置 `DONE` 不删）；`sys_config` 承载运行期 AI provider、平台凭据与限流旋钮）。`GORM` 支持 `AutoMigrate` 与动态条件拼接。 |
@@ -367,23 +369,24 @@
 ### 4.3 字幕检索：不分词的字符 n-gram 位置索引（TBD-02 定案）
 
 #### 4.3.1 设计目标
-1. **字面命中必召回**：归一化后的 query 只要作为连续子串出现在所查字幕轨的归一化序列中，就必须返回，并在**字幕检索结果**中排在所有非字面命中之前；与「搜画面」结果是否混排见 4.4（一期不混排）。
-2. **整串未出现时仍可排序**：query 只有部分出现（片段换序、中间插字、多字少字）时，按片段稀缺度、覆盖率与距离排序。
+1. **字面命中必拿满分**：查询词项只要完整、连续出现在所查字幕轨的归一化序列中，必得满分 $1.0$ 并排在所有部分命中之前；与「搜画面」结果是否混排见 4.4（一期不混排）。
+2. **整串未出现时统一连续打分**：查询词项只有部分出现（词内拆块、中间插字、多词共现）时，按同一套连续打分公式（片段稀缺度、长度覆盖与间距衰减）排序，不拆分人为档位。
 3. **零语言资源维护**：不使用分词词典、词干规则、同义词表；新词新梗无需任何更新即可检索。
-4. **中英文同一套规则**：汉字、字母、数字、符号、空格都按字符平等处理。与文字类型有关的只有两处：排版字符处理（4.3.2）与第一档的词边界特征（4.3.4）。原因是只有英文等文字在原文中用空格写出了词边界。
+4. **中英文同一套规则**：汉字、字母、数字、符号都按字符平等处理；用户输入的空格作为词项（`word1 word2 ...`）切分边界。
 
 #### 4.3.2 索引文档与序列构造
 * **文档单位**：在统一的内嵌 Bleve 索引（`subtitles_v{CurrentNormVersion}.bleve`）中，**一个 Bleve 文档 = 一个分 P 的单条字幕轨（`docID = "{video_item_id}:{track}"`，`track` 取 `"asr"` 或 `"cc"`）**。不切时间窗口，"一处命中"的范围由匹配本身决定（见 4.3.4）。
 * **字幕来源**：`asr_ver` 所指 ASR 对象写入 `"{video_item_id}:asr"` 文档，`cc_ver` 所指 CC 对象（若有）写入 `"{video_item_id}:cc"` 文档；说话人标签等元数据不进入 `norm_seq` 匹配序列。
 * **拼接**：字幕段按时间顺序拼接，段与段之间插入一个空白，再统一执行下面的归一化（中文段之间的空白会被删除，英文单词之间保留一个空格）。
-* **归一化**（索引与 query 调用同一个函数）：
-  1. NFKC（统一全角/半角）、大小写折叠、逐字繁转简（仅使用 OpenCC `TSCharacters.txt` 单字表首候选，不用任何词组表；已覆盖 `發/髮→发`、`復/複→复`、`後→后`、`乾/幹→干`、`裏/裡→里`、`臺/檯/颱→台` 等全部多对一繁简字，且严格保持逐字上下文无关与简体零误命中）、弯引号转直引号。
-  2. 排版字符：
+* **查询切分与归一化**：
+  1. **查询按空白切分 Word**：用户输入的 query 先按空白字符切分为词项列表 $Q = [w_1, w_2, \dots, w_K]$（如 `"第3大世界未解之谜 科学家"` 切为 `["第3大世界未解之谜", "科学家"]`），词间空白作为独立词项边界保留，每个 $w_k$ 内部再调用与索引相同的归一化函数。
+  2. NFKC（统一全角/半角）、大小写折叠、逐字繁转简（仅使用 OpenCC `TSCharacters.txt` 单字表首候选，不用任何词组表；已覆盖 `發/髮→发`、`復/複→复`、`後→后`、`乾/幹→干`、`裏/裡→里`、`臺/檯/颱→台` 等全部多对一繁简字，且严格保持逐字上下文无关与简体零误命中）、弯引号转直引号。
+  3. 排版字符：
      * 中文标点（`。、「」《》…` 等），以及紧邻汉字的英文停顿标点（`, . ; : ! ?`、引号、括号），视为空白；
-     * 空白：两侧最近的内容字符都不是汉字/假名时，压缩为一个空格；否则删除；
+     * 索引侧空白：两侧最近的内容字符都不是汉字/假名时，压缩为一个空格；否则删除；Query 侧已在步骤 1 按空白切分为 $w_k$，$w_k$ 内部空白删除；
      * 其余符号一律是普通字符，原样保留：`C++`、`C#`、`Node.js`、`3.14` 不受影响；
-     * 理由：字幕中的停顿标点和空格是字幕作者或 ASR 加上的排版，不是说出来的内容；若不统一，同一句话会因字幕排版不同而落入不同档位。
-  3. query 额外去掉首尾的空白与停顿标点；召回保证以归一化后的序列为准，不承诺任意原始 Unicode 码点切片在 NFKC 后仍保留子串关系，不为这一边界另建复杂归一化机制。
+     * 理由：字幕中的停顿标点和空格是字幕作者或 ASR 加上的排版，不是说出来的内容。
+  4. 召回保证以归一化后的序列为准，不承诺任意原始 Unicode 码点切片在 NFKC 后仍保留子串关系，不为这一边界另建复杂归一化机制。
 * **位置与时间锚点映射（Go 内存 `otter` L1 缓存二分，Bleve 仅作纯倒排索引）**：位置单位为归一化序列 `norm_seq` 的码点下标。拼接各时间段字幕时，**仅对归一化后非空（`seq_end > seq_start`，即过滤掉纯标点或纯空白行）的语段生成时间锚点** `{seq_start, seq_end, seg_idx, start_ms, end_ms, spk}`，从而保证 `anchors` 数组在 `[0, len(norm_seq))` 上严格单调递增且互不重叠。Bleve 仅索引 `g1/g2/g3`，而 `norm_seq`、`case_mask` 与 `anchors` 由 Go 从唯一事实源 `upseek-perm` 字幕对象（`cc_ver`/`asr_ver` 所指）解析后驻留于 `otter` L1 内存缓存（单分 P 仅 `~15KB`），命中位置 `[pos_start, pos_end)` 在 Go 内存中对 `anchors` 做一次二分查找即得精确毫秒区间、说话人 `spk` 与原文 Snippet（$\le 80$ 字）。
 
 #### 4.3.3 索引结构
@@ -392,61 +395,55 @@
 * **分词器实现（`blevesearch/bleve/v2`）**：
   * 自定义 20 行的 `RuneNGramTokenizer{N: n}`（实现 `analysis.Tokenizer` 接口），将归一化字符串转为 `[]rune`，对每个下标 $i \in [0, L-n]$ 输出 `Position = i + 1` 的 Token，并在字段映射上开启 `IncludeTermVectors = true` `[源码核实]`。（注：**严禁**使用 Bleve 内置的 `single` + `analysis/token/ngram` TokenFilter，因内置 Filter 会将所有子 n-gram 的 `Position` 全部赋为父 Token 的 `1` `[源码核实]`）。
 
-#### 4.3.4 查询：两档排序
-**第一档：字面命中**（归一化 query 整串出现在原文中）
-1. query 长度为 1、2 时直接查 `g1`、`g2` 词项；长度 $\ge 3$ 时在 `g3` 上做位置连续的短语查询（相邻 3-gram 位置差为 1，等价于整串匹配）。
-2. 取出全部出现位置，重叠或相邻的出现合并为一处。
-3. 档内排序（只排序、不过滤）：
-   * **词边界对齐**：仅当命中的首/尾字符是拉丁字母或数字时计算。紧挨着的字符不是字母或数字（汉字不算字母）即视为对齐。例如搜 `go`，独立的 `Go` 与 `用Go写` 排在 `good`、`algorithm` 之前。可选：原文中小写→大写的切换也视为边界（`CompletableFuture` 中的 `Future`）。命中首尾为汉字时不计算此特征。
-   * 视频内出现次数等其他特征（待定）。
-4. 已知局限：1~2 个汉字的 query（如 `神`）会命中大量 `精神`、`原神` 等位置。原文不含汉字词边界，档内无法靠文本区分，这是 query 本身信息量的限制。
+#### 4.3.4 查询与统一打分
+设查询按空白切分并归一化后为 $Q = [w_1, w_2, \dots, w_K]$：
 
-**第二档：部分命中**（整串未出现；query 长度 $\le 2$ 时不启用）
-1. **粗召回**：对 query 的 2/3-gram 做 OR 查询，取前 $C$ 个字幕轨文档。
-2. **找片段**：在每个候选字幕文档内，用 `g1` 位置找出 query 与原文之间所有极大公共片段（无法再向两侧延长的连续匹配）。
-3. **片段权重**：取该片段字符串本身的 IDF（多少个字幕轨文档含有这个子串），与 4.2 的文档级统计口径一致，由索引现算，不依赖词典。片段越长，含它的文档越少，权重自然越高。IDF 低于阈值的片段不计分（压制零散单字母等噪声）。
-4. **聚成"一处命中"**：原文中相互靠近的片段聚为一处，范围由距离决定而非预先切好。一处命中内每个 query 位置最多计一次（选一组在 query 上互不重叠、权重和最大的片段），防止重复文本（如"哈哈哈哈"）刷分。
-5. **打分**：初始形式为"片段权重之和 × 覆盖率 × 距离衰减"；片段顺序与 query 一致时加分，逆序不淘汰（顺序约束只适用于单个连续片段内部）。
-6. 与第一档命中重叠的位置不再重复输出。
+1. **粗召回**：提取各 $w_k$ 的 `2/3-gram`（$|w_k|=1$ 时取 `1-gram`）在 Bleve 上做 OR 查询，取前 $C$ 个候选字幕轨文档。
+2. **提取极大连续公共子串**：在每个候选字幕文档内，找出各 $w_k$ 与原文之间所有极大连续公共子串 $f$（无法再向左右两侧延长的连续匹配）；当 $|w_k| \ge 2$ 时仅保留长度 $|f| \ge 2$ 的片段（过滤孤立单字巧合噪声），当 $|w_k| = 1$ 时保留单字匹配。
+3. **片段权重**：片段 $f$ 的权重定义为长度乘以其稀缺度：
+   $$w(f) = |f| \cdot \text{IDF}(f), \qquad \text{IDF}(f) = \max_{g \subseteq f,\ 1 \le |g| \le 3} \text{IDF}(g)$$
+   其中 $\text{IDF}(g) = \ln\big(1 + \frac{N}{\text{df}(g) + 1}\big)$ 直接由 Bleve `TermFieldReader.Count()` $O(1)$ 读取（与 4.2 的文档级统计口径一致，不依赖词典）。
+4. **聚成"一处命中"**：原文中相邻字符间距 $\le D_{\max}$（默认 $20$ 个字符）的片段归为一处命中，范围由距离决定而非预先切好。同一处命中内每个 Query 位置最多计一次（选一组在 Query 上互不重叠、得分最大的片段集合 $\{f_1, \dots, f_m\}$），防止重复文本（如"哈哈哈哈"）刷分。
+5. **统一打分（`hit.score` $\in (0, 1]$）**：
+   在一处命中内，取权重最大的主片段 $f^*$，其余片段 $f_i$ 按与 $f^*$ 的原文字符间距 $d_i \ge 0$ 衰减累加，并除以 Query 全词满分权重和归一化：
+   $$\text{hit.score} = \frac{w(f^*) + \sum_{i \ne *} w(f_i) \cdot \frac{\alpha_i}{1 + d_i / D_0}}{\sum_{k=1}^{K} w(w_k)} \in (0, 1]$$
+   其中：若 $f_i$ 属同一词项 $w_k$ 内部拆出的子块，乘词内断裂折减 $\alpha_i = 0.8$；不同词项 $w_k$ 之间共现时 $\alpha_i = 1.0$。整词连续无间隔命中时得满分 $1.0$；低于阈值 $s_{\min}$ 的弱命中直接丢弃。
 
-**输出**：第一档在前、第二档在后。每条命中给出时间区间（命中起点所在字幕段的 `start_ms` 至终点所在字幕段的 `end_ms`）与原文 Snippet（$\le 80$ 字），其名次即 4.4 中协议预留的 $r_{\text{sub}}$（一期直接作为结果顺序）。
+**输出**：每条命中给出时间区间（命中起点所在字幕段的 `start_ms` 至终点所在字幕段的 `end_ms`）、`track`、分数 `score` 与原文 Snippet（$\le 80$ 字），按 `score` 降序排列。
 
 **示例**：
-* `怎么玩原神` 对 `原神新手到底怎么玩`：第二档；命中 `原神`（稀缺）与 `怎么玩`（常见），顺序相反但距离近，得分高。对 `你怎么玩得这么菜`：只命中 `怎么玩`，得分低。"原神比怎么玩稀缺"来自片段本身的文档频率，而非词典。
-* `future` 对 `CompletableFuture` 与 `completablefuture`：均为第一档，召回相同；前者在原文中有大小写切换，可获得边界加分。
-* `configuring` 对原文 `configure`：第二档；公共片段 `configur` 覆盖 8/11，得分较高，英文词形变化因此获得部分容错。
-* `原神 攻略`：归一化后为 `原神攻略`。原文中有该序列则为第一档；否则落入第二档，`原神` 与 `攻略` 各自作为片段计分，效果等同多关键词搜索。
+* `第3大世界未解之谜 科学家`：切分为 `w1="第3大世界未解之谜"` 与 `w2="科学家"`。两词同句共现得分接近 $1.0$；原文为 `"第三个世界未解之谜困扰了无数科学家"` 时，`w1` 拆出 `"第3"` 与 `"世界未解之谜"` 两个连续子块并与 `w2` 共现，得分次之；仅命中 `"第3大世界未解之谜"` 高于仅命中 `"科学家"`。
+* `怎么玩原神` 对 `原神新手到底怎么玩`：拆出 `原神`（稀缺，$\text{IDF}$ 高）与 `怎么玩`（常见），同处共现得分高；对 `你怎么玩得这么菜`：只命中常见子块 `怎么玩`，得分低。
+* `configuring` 对原文 `configure`：公共连续片段 `configur` 覆盖 8/11，自动获得词形容错。
 
 #### 4.3.5 实现要点（Go + Bleve v2）
-* **分工**：内嵌倒排库（**`bleve/v2`** `scorch` 引擎）负责存储 `g1/g2/g3` 倒排、第一档短语查询与第二档粗召回，并暴露候选文档内的词项位置流（通过 `indexReader.TermFieldReader` 读取 `TermFieldDoc.Vectors` `[源码核实]`）；Go 业务层负责归一化、第二档的极大公共片段计算与打分、位置到时间戳的映射。
-* **片段 IDF 需自行计算**：Bleve 默认的短语打分使用组成词项 IDF 之和，而非短语自身的文档频率。精确值可通过短语查询匹配文档数现算并按 query 缓存；也可用片段内最稀有 n-gram 的 IDF 近似（由 `TermFieldReader.Count()` 直接读取 $O(1)$ 元数据，它是精确短语 IDF 的下界）。
-* **query 限长**：精确计算时待查子串数随 query 长度平方增长，且布尔析取子句数受限，需截断过长 query（如上限 64 个码点）。
+* **分工**：内嵌倒排库（**`bleve/v2`** `scorch` 引擎）负责存储 `g1/g2/g3` 倒排、粗召回，并暴露候选文档内的词项位置流与文档频率 `TermFieldReader.Count()` `[源码核实]`；Go 业务层负责切词与归一化、极大连续公共子串提取、统一打分与位置到时间戳的映射。
+* **片段 IDF 读取**：直接取片段内部最稀有 1/2/3-gram 的 IDF（由 `TermFieldReader.Count()` 直接读取 $O(1)$ 元数据，它是精确短语 IDF 的下界），无需对任意长子串执行短语查询。
+* **query 限长**：布尔析取子句数受限，需截断过长 query（如上限 64 个码点）。
 * **删除与更新**：按 `video_item_id` 删除或整篇替换文档（`bleveIndex.Delete(docID)` / `bleveIndex.Index(docID, doc)`，复用 §7.6 的下架接口）。
 * **规则版本**：索引元数据记录归一化与 n-gram 规则的版本号，版本变化时按 `video_item` 的 `cc_ver`/`asr_ver` 派生对象键从 `upseek-perm` 逐个 `GetObject` 流式读取全量重建（对象可并行拉取，与 MySQL 行扫描等价但更省一条宽表 IO）。规则随代码发布变更、频率低，不同于词典需要随新词持续更新。
-* **部署与进程内写入约束**：一期由单个 Go 业务进程持有 Bleve 句柄，写入与删除直接在该进程执行。重建遵循 3.1.3 的输入就绪条件，不能仅因 `norm_version = 0` 就给尚未完成字幕处理的新条目建索引；内容更新与删除时失效相关 `SubtitleDoc` 和片段 IDF 缓存。
+* **部署与进程内写入约束**：一期由单个 Go 业务进程持有 Bleve 句柄，写入与删除直接在该进程执行。重建遵循 3.1.3 的输入就绪条件，不能仅因 `norm_version = 0` 就给尚未完成字幕处理的新条目建索引；内容更新与删除时失效相关 `SubtitleDoc` 缓存。
 
 #### 4.3.6 待实测参数 `[待本机验证]`
 | 参数 | 说明 |
 | :--- | :--- |
-| n 的上限 | 3 为起点；影响索引体积与长 query 的速度 |
-| 粗召回候选数 $C$ | 过小会漏掉第二档的好结果 |
+| n 的上限 | 3 为起点；影响索引体积与粗召回区分度 |
+| 粗召回候选数 $C$ | 过小会漏掉部分命中的好结果 |
 | 片段权重的统计口径 | 统一按非空字幕轨文档统计 DF；实测其对重复双轨与常见片段权重的影响，不混用按视频统计的计数 |
-| 片段 IDF 计算方式 | 精确计数 vs 最稀有 n-gram 近似 |
-| IDF 阈值、距离衰减函数、覆盖率权重 | 决定第二档的打分形状 |
-| 第一档档内排序特征 | 边界对齐、大小写切换、出现次数的取舍与顺序 |
+| 合并间距 $D_{\max}$、衰减尺度 $D_0$、词内断裂系数 $\alpha$、最低分阈值 $s_{\min}$ | 决定部分命中的窗口范围与打分形状 |
 | query 长度上限 | 受布尔子句上限与计算量约束 |
 | 索引体积与查询延迟 | 每个码点约产生 3 个 token |
 
 #### 4.3.7 验证方法
-1. **字面召回属性测试**：以归一化序列中的连续子串作为检索基准；query 归一化后仍是该序列子串的，必须进入第一档。另用常见中英文、跨字幕段与含符号的原文片段验证预期效果，不将任意原始码点切片作为无条件保证。
-2. **归一化单元测试**：`原神，启动`、`原神 启动`、`“原神”启动` 归一化结果一致；`C++`、`C#`、`Node.js`、`don't` 保持不变；`用 Redis 做` 归一化为 `用redis做`。
-3. **排序评测**：人工标注一组 query（新梗、半截词、带口水词的自然句、中英混合、英文词形变化），计算 MRR / nDCG@10，并检查跳转时间是否落在正确字幕段。
+1. **字面召回属性测试**：以归一化序列中的连续子串作为检索基准；单 word query 归一化后仍是该序列连续子串的，必须召回且 `hit.score = 1.0`。另用常见中英文、跨字幕段与含符号的原文片段验证预期效果，不将任意原始码点切片作为无条件保证。
+2. **归一化单元测试**：`原神，启动`、`“原神”启动` 归一化结果一致；`原神 攻略` 切分为 `["原神", "攻略"]` 两个词项；`C++`、`C#`、`Node.js`、`don't` 保持不变；`用 Redis 做` 归一化为 `用redis做`。
+3. **排序评测**：人工标注一组 query（多词组合、新梗、半截词、带口水词的自然句、中英混合、英文词形变化），计算 MRR / nDCG@10，并检查跳转时间是否落在正确字幕段。
 
 #### 4.3.8 被抛弃的方案与原因
 字幕检索层被否决的 14 项方案（含词典分词、固定时间窗口、中英文分治、camelCase 拆分、MySQL ngram、ES/Meilisearch 等）已统一汇总至 **第 6.5 节**。
 
 #### 4.3.9 不在本层解决的问题
-拼写错误（第二档仅部分容错）、同义改写、跨语言（`死锁` / `deadlock`）、ASR 同音错字（`元神` / `原神`）、以及两个字在简体中均独立存在的异体用词习惯差异（如港台写 `反覆 / 計畫 / 沈沒` 对大陆写 `反复 / 计划 / 沉没`，跨写法检索时由第二档部分命中承接）。
+拼写错误（仅连续公共子串提供部分容错）、同义改写、跨语言（`死锁` / `deadlock`）、ASR 同音错字（`元神` / `原神`）、以及两个字在简体中均独立存在的异体用词习惯差异（如港台写 `反覆 / 計畫 / 沈沒` 对大陆写 `反复 / 计划 / 沉没`，跨写法检索时由其余连续子块匹配承接）。
 
 ---
 
@@ -466,9 +463,9 @@
 **编码指令**（本项目自定；结构参照 MMEB 的 query / target 双侧指令，非逐字照抄）：
 
 * **候选帧（文档侧）**：`Describe the visual content of this video frame.`
-* **图搜帧**：`Find the video frame that looks similar to this image.`
+* **图搜帧**：`Find the video frame that contains this cropped region.`
 * **文搜帧**：`Find the video frame that matches this description: {text}`
-* **图文融合搜帧**：`Find the video frame that looks similar to this image and matches this description: {text}`
+* **图文融合搜帧**：`Find the video frame that contains this cropped region and matches this description: {text}`
 
 #### 4.4.1 图搜帧（以图 / 裁剪子图搜画面）
 1. Go 端读取请求体时**流式计算 SHA-256**（若请求体为 base64，先解码为图像字节，再对该字节取哈希；不做图像解码与缩放。前端传入的哈希只作提示，必须服务端重算覆盖），以 `upseek:emb:q:{modelSpaceId}:{digest}` 查缓存；未命中才解码、按长边 640 缩放，再经 `ai.visual.config` 的 `active_model` 条目调用 `EmbeddingProvider`，将图搜帧指令与图片一起编码为查询向量 $q_{\text{img}}$。
@@ -484,15 +481,15 @@
 
 #### 4.4.4 文搜文档
 
-仅走 Bleve（见 4.3），不进入 Qdrant：文本 Query 归一化后按“第一档字面命中 → 第二档部分命中”返回 Top-$M$ 个字幕轨文档命中（`M` 读 `sys_config` 键 `search.subtitle.m`，默认 2,000）；归组与排序同 4.4.5、分页与缓存同 4.4.6（字幕路无代次过滤：Bleve 索引只含当前 `norm_version` 的文档），每条带时间区间、轨标识 `track`、档位 `tier`、覆盖率 $\text{cov}$ 与 Snippet，按 4.3.4 的档位顺序排列。
+仅走 Bleve（见 4.3），不进入 Qdrant：文本 Query 按空白切词与归一化后（见 4.3.4）返回 Top-$M$ 个字幕命中（`M` 读 `sys_config` 键 `search.subtitle.m`，默认 2,000）；归组与排序同 4.4.5、分页与缓存同 4.4.6（字幕路无代次过滤：Bleve 索引只含当前 `norm_version` 的文档），每条带时间区间、轨标识 `track`、分数 `score` 与 Snippet，按 `score` 降序排列。
 
 #### 4.4.5 结果组装、归组与代次过滤
 
 * **取回**：三条 Qdrant 策略（4.4.1–4.4.3）均为一次普通检索（`/points/query`），`limit = K`，`K` 读 `sys_config` 键 `search.visual.k`（默认 4,000）；不使用分组检索，也不做多轮扩查。
 * **代次过滤**：按去重后的 `video_item_id` 批量查 `video_item`，**只保留 `payload.visual_ver == video_item.visual_ver` 的点**——这是“翻牌前旧代可见、翻牌后只认新代”的唯一落点；缺这一步，重跑窗口内会混入未发布的向量。代次不下推到 Qdrant filter（跨条目各代不同，见 §6.4）。
-* **归组与排序**：应用层按 `video_item_id` 归组，组内按分数降序；视频按组内最高分降序排列；每组保留全部命中片段（Per-Video Cap 一期不截断，取值待定）。
+* **归组与排序**：应用层按 `video_item_id` 归组，组内按 `score` 降序；视频按组内最高分 $\max(\text{hit.score})$ 降序排列；每组保留全部命中片段（Per-Video Cap 一期不截断，取值待定）。
 * **结果集**：视觉与字幕相同——最多前 1,000 条视频，不足时以实际数量为准。
-* **字幕路**：Bleve 命中按 `video_item_id` 归组，组内按档位与分数降序；无代次过滤（索引只含当前 `norm_version` 文档）。
+* **字幕路**：Bleve 命中按 `video_item_id` 归组，组内按 `score` 降序、视频按组内最高分 $\max(\text{hit.score})$ 降序；无代次过滤（索引只含当前 `norm_version` 文档）。
 
 #### 4.4.6 分页与结果缓存（以视频为单位、一次检索）
 
@@ -502,7 +499,7 @@
 * **缓存**：Redis，TTL 5 分钟。视觉模式键为 `upseek:search:visual:{modelSpaceId}:{digest}:{filters_digest}`，字幕模式键为 `upseek:search:subtitle:{digest}:{filters_digest}`（Bleve 无模型空间，键少一段）；`digest` 与 emb 缓存同算法（服务端计算），`filters_digest = SHA-256(canonical_json(filters))`（键排序固定、时间戳为整数、缺省与空值区分）；翻页不再访问 Qdrant，元数据每页按 20 个 `video_item_id` 批量查 MySQL。
 * **失效语义**：缓存不做失效校验——翻牌、重跑、删除条目、切换模型或重建索引后，最长 5 分钟内可能返回过期结果；视觉模式的键包含 `modelSpaceId`，切模型不会串空间。
   * 视觉模式：`[{video_item_id, score, hits:[{rep_sec, intervals, score}]}]`——字段与 Qdrant payload 同名同义（`score` 为检索期分数），代表区间与“其余出现时段”由 API 层按 §4.4.1 的规则现算
-  * 字幕模式：`[{video_item_id, score, hits:[{track, start_sec, end_sec, tier, cov, snippet}]}]`
+  * 字幕模式：`[{video_item_id, score, hits:[{track, start_sec, end_sec, score, snippet}]}]`
 * 不使用 Qdrant 的 `offset`（数值跳过，数据变动即不稳定）与 `scroll`（按 id 顺序，无相关性排序）。
 
 一期「搜台词」与「搜画面」的结果**不混排**、不产出「音画双命中」；把视觉命中与字幕命中按时间轴合并（原 Unrolled Temporal RRF）保留为二期方案，见本节末 TODO。
@@ -512,10 +509,10 @@
 一期只返回单路结果，不做下列融合；方案保留备查。
 
 1. **时间轴展开与区间重叠 RRF 融合**：
-   * **Step 1（单路基础分与字幕档位加权）**：
+   * **Step 1（单路基础分与字幕得分加权）**：
      * 视觉代表帧基础分：$S_{\text{vis}}(r_{\text{vis}}) = \frac{1}{k_0 + r_{\text{vis}}} \quad (k_0 = 60)$
-     * 字幕命中基础分（防止第二档低覆盖率弱匹配靠虚高名次压过优质视觉结果）：
-       $$S_{\text{sub}}(r_{\text{sub}}) = \frac{\alpha_{\text{sub}}}{k_0 + r_{\text{sub}}}, \quad \alpha_{\text{sub}} = \begin{cases} 1.2 & \text{（第一档：字面完整命中，加权优先）} \\ 0.8 \times \text{cov} & \text{（第二档：部分命中，按覆盖率折减）} \end{cases}$$
+     * 字幕命中基础分（按字幕命中分数 `hit.score` 加权，防止低分弱匹配靠虚高名次压过优质视觉结果）：
+       $$S_{\text{sub}}(r_{\text{sub}}) = \frac{\text{hit.score}}{k_0 + r_{\text{sub}}}$$
    * **Step 2（同一视频分 P 内的时序碰撞合并）**：对于同一 `video_item_id` 下的视觉代表帧 $C_k$（挂载时间段集合 $\{W_{v,1}, W_{v,2}, \dots\}$）与字幕命中区间 $W_s = [s_s, s_e]$：
      * 若 $C_k$ 中存在某个子时间段 $W_{v,j} = [v_s, v_e]$ 与 $W_s$ 存在时间交集或边界距离 $\le \Delta t$（如 $3\text{s}$），则抽出该子时间段与 $W_s$ 合并为音画共振窗口 $W_{\text{merged}}$（跳转起点优先取字幕精确命中秒数 $s_s$），分数叠加并标记为 `BOTH_MATCH（音画双命中）`：
        $$S_{\text{total}} = S_{\text{vis}}(r_{\text{vis}}) + S_{\text{sub}}(r_{\text{sub}})$$
@@ -626,7 +623,7 @@
 | 不同 Embedding 模型（如 `Qwen3-VL-8B` vs `2B` vs `WeMM-2B`）向量在同一 Collection 无守卫混存，或切换模型时不记录产出空间标签 | 1. 即使同系列 `8B` 与 `2B` 均用 MRL 截断至 256 维，因独立训练存在正交旋转不确定性，向量空间完全不兼容；混存后同一查询会命中异源向量且不可区分，比显式失效更脏；<br>2. 不标空间标签则切模型后无法判断哪些条目还能被查 | `ai.visual.config` 运行期切换本身是合法操作（改 `active_model` 即热生效）：**一空间一 Collection**（`visual_frames_{space}`），写/查只走 `active_model` 条目，`video_item.visual_model` 如实落戳产出空间；切换后旧空间条目派生 `OUTDATED`（读时计算、零全表更新、翻回即恢复），重跑 `VISUAL` 工单即迁入新空间 |
 | 盲目假设 `WeMM-Embedding-2B` 有公有云 Serverless API，或用 OpenAI `/v1/embeddings` 格式直接调阿里云百炼多模态向量 | 1. 经查证，`WeMM-Embedding-2B` 目前无公有云按量付费 API，仅支持本地 GPU（`vLLM --runner pooling` / `Xinference`）部署（在线 Serverless 可选硅基流动 `Qwen/Qwen3-VL-Embedding-8B` 或百炼 `qwen3-vl-embedding`）；<br>2. 百炼多模态向量不支持 OpenAI 兼容接口，且单次请求硬限制最多 **10 张图片**（超 10 张直接报 `400`）`[官方文档]` | `batch_size` 作为 `ai.visual.config` 条目字段运行期供给（本地 `vLLM` 条目 `32`，百炼条目 `10`），`EmbeddingProvider` 按条目 `driver` 分发各自协议的原生请求格式与 `Task Prompt` 注入逻辑 |
 | 采用 `CC-BY-NC-4.0` 等限制性协议的模型（如 `jina-embeddings-v5-omni`） | 带有非商业限制条款，存在开源合规瑕疵 | 全链路模型统一限定为 **Apache-2.0** 协议 |
-| 逐字沿用官方 MMEB 的 query / document 指令模板 | 官方每个数据集一句，其中 `fashion`、`day-to-day`、`news`、`Wikipedia` 等词描述的是该数据集自己的候选域，换到 B 站视频帧语料属于噪声甚至误导；可迁移的只有“关系动词 + 目标域”这一层结构 | 三条指令自定：候选帧 `Describe the visual content of this video frame.`、图搜帧 `Find the video frame that looks similar to this image.`、文搜帧 `Find the video frame that matches this description: {text}`（见 4.4） |
+| 逐字沿用官方 MMEB 的 query / document 指令模板 | 官方每个数据集一句，其中 `fashion`、`day-to-day`、`news`、`Wikipedia` 等词描述的是该数据集自己的候选域，换到 B 站视频帧语料属于噪声甚至误导；可迁移的只有“关系动词 + 目标域”这一层结构 | 三条指令自定：候选帧 `Describe the visual content of this video frame.`、图搜帧 `Find the video frame that contains this cropped region.`、文搜帧 `Find the video frame that matches this description: {text}`（见 4.4） |
 
 ### 6.3 音频表征与语音转写分离层（ASR & Diarization）
 
@@ -654,25 +651,25 @@
 
 | 被否方案 | 淘汰原因 | 当前定案 |
 | :--- | :--- | :--- |
-| `LIKE '%q%'` 全表扫描 | 无索引加速、无相关性排序，且完全不支持整串未出现时的部分命中 | Go 内嵌 Bleve v2 1/2/3-gram 位置索引 + 两档打分 |
+| `LIKE '%q%'` 全表扫描 | 无索引加速、无相关性排序，且完全不支持整串未出现时的部分命中 | Go 内嵌 Bleve v2 1/2/3-gram 位置索引 + 连续子串统一打分 |
 | 词典分词（IK / Jieba / SmartCN）作为索引召回单位 | 入库与查询切分不一致就会漏召回（如 `小黄龙` 被切为 `小 / 黄龙`，搜 `小黄` 即漏）；互联网新梗新词层出不穷，静态词典永远滞后，且每次更新词典都必须把全库历史视频字幕推倒重建索引才生效 | 彻底摒弃分词词典，按归一化码点序列构建无先验的字符 n-gram 位置索引 |
-| 词典分词作为额外加分字段 | 其唯一价值（识别多字组合的稀缺度）已由第二档直接从语料统计的“极大公共片段 IDF”自然取代，保留词典只增加维护负担 | 不维护词典字段；直接用短语查询匹配文档数或 `TermFieldReader.Count()` 最稀有 n-gram 计算片段 IDF |
+| 词典分词作为额外加分字段 | 其唯一价值（识别多字组合的稀缺度）已由直接从语料统计的片段 IDF（`TermFieldReader.Count()` 最稀有 n-gram）自然取代，保留词典只增加维护负担 | 不维护词典字段；直接用 `TermFieldReader.Count()` 最稀有 n-gram 计算片段 IDF |
 | 固定时间窗口作为检索文档（如 20 秒窗口、5 秒重叠） | 字幕属于分 P 整体，人为切窗口会导致长于重叠区的 query 在跨边界处漏召回；窗口重叠还会导致同一处命中重复出现并扭曲 DF 统计 | 一个分 P 的完整字幕作为一个 Bleve 文档；“一处命中”的时间范围由匹配结果本身动态决定 |
-| 中英文分治规则（中文“单字+二元组”、英文“整词+三元组”） | 统一的 1/2/3-gram 已完全覆盖；英文整词字段提供的“整词 DF”与“词边界”已分别被片段 IDF 与第一档词边界对齐特征取代；且英文若只建三元组会导致 `Go`、`AI` 等两字母 query 无法检索 | 中英文、数字、符号共用同一套 1/2/3-gram 规则，仅在第一档排序时检查拉丁字母/数字的天然词边界 |
-| camelCase 驼峰拆分召回 | 依赖原文大小写书写习惯，若字幕原文为全小写 `completablefuture` 则拆不出 `future`，导致同一个字符序列因大小写不同而漏召回 | 召回层统一靠小写化后的连续子串匹配（100% 召回），原文小写$\to$大写切换仅作为第一档排序加分项 |
-| 英文词干提取（Stemming） | 属于语言规则先验；第二档的极大公共片段匹配（如 `configuring` 与 `configure` 共享 8 字符片段 `configur`）已天然提供大部分词形容错 | 不引入词干提取器 |
-| 逆序（负位置距离）直接淘汰 | 顺序约束只在单个连续片段内部成立；query 的不同片段在原文中换序极其常见（如搜 `怎么玩原神`，原文为 `原神新手到底怎么玩`） | 片段内部要求连续保序，不同片段之间允许换序（正序仅作加分项，逆序不淘汰） |
-| 仅存单字（`g1`）+ 位置 | 逻辑上虽足以判定任意子串（未被原理性否定），但常用单字倒排表过长，第二档粗召回缺乏区分度 | 增加 `g2 / g3` 作为相邻关系的预建加速层（`g3` 是否保留待基准测试最终确认） |
+| 中英文分治规则（中文“单字+二元组”、英文“整词+三元组”） | 统一的 1/2/3-gram 已完全覆盖；且英文若只建三元组会导致 `Go`、`AI` 等两字母 query 无法检索 | 中英文、数字、符号共用同一套 1/2/3-gram 规则 |
+| camelCase 驼峰拆分召回 | 依赖原文大小写书写习惯，若字幕原文为全小写 `completablefuture` 则拆不出 `future`，导致同一个字符序列因大小写不同而漏召回 | 召回层统一靠小写化后的连续子串匹配（100% 召回） |
+| 英文词干提取（Stemming） | 属于语言规则先验；极大连续公共子串匹配（如 `configuring` 与 `configure` 共享 8 字符片段 `configur`）已天然提供大部分词形容错 | 不引入词干提取器 |
+| 逆序（负位置距离）直接淘汰 | 顺序约束只在单个连续片段内部成立；query 的不同词项或子块在原文中换序极其常见（如搜 `怎么玩原神`，原文为 `原神新手到底怎么玩`） | 片段内部要求连续保序，不同片段之间允许换序 |
+| 仅存单字（`g1`）+ 位置 | 逻辑上虽足以判定任意子串（未被原理性否定），但常用单字倒排表过长，粗召回缺乏区分度 | 增加 `g2 / g3` 作为相邻关系的预建加速层（`g3` 是否保留待基准测试最终确认） |
 | MySQL `FULLTEXT` + ngram parser | `ngram_token_size` 为只读启动参数，全局只能取固定一个 $n$ `[官方文档]`；且 SQL 层无法读取命中字符位置、无法实现极大公共片段拼接与自定义打分 | 仅以 `upseek-perm` 字幕对象（`cc_ver`/`asr_ver` 所指）存分 P 完整字幕底稿，检索交由内嵌 Bleve v2 |
 | 将单期视频字幕拆成上千行存入 MySQL `subtitle_segment` 明细表 | 1000 期视频会产生百万行碎片记录；建索引与 LLM 总结每次都要 `SELECT` 上千行重新拼接；且检索命中时原本可在内存对偏移数组做微秒级二分查找，拆表反而导致多余的 SQL 查询 | 砍掉多行字幕表，每个分 P 的字幕以 `upseek-perm` 中 `content/{id}/{cc|asr}.{ver}.json` 独立对象存储（唯一事实源），由 Go 在内存 `otter` L1 缓存中维护 `anchors` 数组进行微秒级二分定位秒数与说话人 |
 | 字幕底稿留 MySQL `MEDIUMTEXT` 大字段（旧 `video_content` 方案） | 1. 底稿是流水线产物而非元数据，与媒体流/封面同性质，S3 才是产物归处；<br>2. `MEDIUMTEXT` 走 InnoDB off-page 存储并不省空间，反而拖宽备份与 binlog，且让 `video_content` 沦为"为大字段而存在的副表"；<br>3. 挪走后小字段可直接并入 `video_item`，冷热分离的拆表理由消失 | 流水线产物 JSON 全部迁移 `upseek-perm` 的 `content/{id}/` 前缀——字幕 `cc|asr.{ver}.json` 与导读 `summary.{ver}.json` 对象按产出任务行 id 命名、不可变，翻牌 `cc_ver`/`asr_ver`/`summary_ver` 版本戳即切换版本（指针与状态同列）；仅 `description` 等源站元数据并入 `video_item`，`video_content` 表删除 |
-| Elasticsearch / OpenSearch 独立集群 | 虽然支持 n-gram 与短语查询，但第二档需逐候选文档读取底层词项位置流做极大公共片段聚合，在 ES 中需写自定义插件或跨网络拉回海量位置数据，且额外增加集群运维开销 | 采用 Go 进程内嵌 Bleve v2，直接通过 `TermFieldReader` 读取 `TermFieldDoc.Vectors` |
+| Elasticsearch / OpenSearch 独立集群 | 虽然支持 n-gram 与短语查询，但需逐候选文档读取底层词项位置流做极大公共片段聚合，在 ES 中需写自定义插件或跨网络拉回海量位置数据，且额外增加集群运维开销 | 采用 Go 进程内嵌 Bleve v2，直接通过 `TermFieldReader` 读取 `TermFieldDoc.Vectors` |
 | Meilisearch | 中文切分底层由 `charabia` 调用 `jieba` 完成 `[官方文档]`，本质仍是词典分词，无法替换为纯字符 n-gram；且其桶式排序规则固定（`words → typo → proximity → …`）`[官方文档]`，无法实现片段 IDF 自定义打分 | 放弃 Meilisearch |
 | Qdrant 内置全文索引 | 定位于向量检索时的 Payload 过滤，缺乏暴露底层字符位置流与自定义片段打分的接口 | Qdrant 仅存视觉代表帧向量，不承担字幕倒排检索 |
-| 从零手写磁盘倒排索引 | 需要重复造轮子实现跳表压缩、段合并（Segment Merge）、文档删除与崩溃恢复，工程收益低 | 复用 **Bleve v2 (`scorch/zapx`)** 底层存储与位置读取接口，仅自研上层归一化、20 行 `RuneNGramTokenizer` 与两档打分器 |
+| 从零手写磁盘倒排索引 | 需要重复造轮子实现跳表压缩、段合并（Segment Merge）、文档删除与崩溃恢复，工程收益低 | 复用 **Bleve v2 (`scorch/zapx`)** 底层存储与位置读取接口，仅自研上层归一化、20 行 `RuneNGramTokenizer` 与连续子串打分器 |
 | 直接使用 Bleve 内置 `single` Tokenizer + `analysis/token/ngram` Filter | 查证 Bleve 源码发现内置 `NgramFilter` 切出的所有 n-gram 均共用父 Token 的 `Position = 1` `[源码核实]`，导致短语查询无法判断相邻位置关系 | 自定义实现 `analysis.Tokenizer` 接口的 `RuneNGramTokenizer`，按 `[]rune` 下标赋予 `Position = i + 1` |
 | 将 CC 与 ASR 拆成两个独立的 Bleve 索引目录，或按时间戳重叠强行缝合两轨 | 两个目录需要重复维护、查询及跨库结果合并；两轨不同的断句、歌词或翻译内容也不应嫁接说话人标签 | 一个目录、两个独立文档，以 `track` 过滤并统一按字幕文档统计 IDF；不声称加入 CC 后所有词项 DF 等比例变化，不跨轨缝合 |
-| 繁转简启用词组表，或做单字等价类坍缩 | 词组转换依赖上下文，截断 query 后可能与全文映射不一致；合并多候选等价类会将 `画/划`、`像/象`、`链/炼` 等不同简体字误合并 | 仅用 `TSCharacters.txt` 首候选做上下文无关的单字转换；完整召回保证以归一化序列为准，用词差异由第二档处理 |
+| 繁转简启用词组表，或做单字等价类坍缩 | 词组转换依赖上下文，截断 query 后可能与全文映射不一致；合并多候选等价类会将 `画/划`、`像/象`、`链/炼` 等不同简体字误合并 | 仅用 `TSCharacters.txt` 首候选做上下文无关的单字转换；完整召回保证以归一化序列为准，用词差异由部分匹配处理 |
 
 ### 6.6 多模态融合、存储选型与工程交付层
 
@@ -844,9 +841,9 @@ CREATE TABLE sys_config (
 | `creator_id` | `NumericField` | ✅ | ❌ | ❌ | — | 搜索时按创作者过滤 |
 | `platform` | `KeywordField` | ✅ | ❌ | ❌ | `keyword` | 搜索时按创作者所属平台过滤（建索引时从关联的 `creator.platform` 注入） |
 | `pub_ts` | `NumericField` | ✅ | ❌ | ❌ | — | 搜索时按发布时间戳范围过滤 |
-| `g1` | `TextField` | ✅ | ❌ | ✅ | `rune_1gram` | 1-gram 倒排 + 码点位置 `Pos`（单字查询与第二档位置读取） |
-| `g2` | `TextField` | ✅ | ❌ | ✅ | `rune_2gram` | 2-gram 倒排 + 码点位置 `Pos`（双字查询与第二档粗召回） |
-| `g3` | `TextField` | ✅ | ❌ | ✅ | `rune_3gram` | 3-gram 倒排 + 码点位置 `Pos`（长度 $\ge 3$ 的第一档 `PhraseQuery` 与第二档粗召回） |
+| `g1` | `TextField` | ✅ | ❌ | ✅ | `rune_1gram` | 1-gram 倒排 + 码点位置 `Pos`（单字词项查询、DF 读取与位置对齐） |
+| `g2` | `TextField` | ✅ | ❌ | ✅ | `rune_2gram` | 2-gram 倒排 + 码点位置 `Pos`（双字词项查询、DF 读取与粗召回） |
+| `g3` | `TextField` | ✅ | ❌ | ✅ | `rune_3gram` | 3-gram 倒排 + 码点位置 `Pos`（长度 $\ge 3$ 的短语/粗召回与 DF 读取） |
 
 ---
 

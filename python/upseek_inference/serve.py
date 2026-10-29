@@ -5,7 +5,7 @@
 
 Two processes share one GPU (~5.8 GiB static weights combined, verified).
 
-TODO(TBD-09, DESIGN_AND_RESEARCH.md): GPU contention governance is deferred.
+TODO(GPU contention governance): admission control and per-process VRAM caps are deferred.
 Both services may run concurrently (parallel pipeline branches); today that is
 bounded by Go consumers (prefetch=1) + per-engine locks, peaking ~10 GiB of
 15.9 GiB. Client-disconnect cooperative cancellation is implemented (dead
