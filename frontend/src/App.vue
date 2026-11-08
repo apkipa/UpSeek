@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import Login from './views/Login.vue'
 import Library from './views/Library.vue'
+import CreatorDetail from './views/CreatorDetail.vue'
 import Search from './views/Search.vue'
 import Tasks from './views/Tasks.vue'
 import VideoDetail from './views/VideoDetail.vue'
@@ -9,11 +10,12 @@ import Admin from './views/Admin.vue'
 import Account from './views/Account.vue'
 import Upload from './views/Upload.vue'
 import ToastHost from './components/ToastHost.vue'
+import DialogHost from './components/DialogHost.vue'
 import { api, type Me } from './api'
 import { toast } from './toast'
 import { uploadState } from './uploadState'
 import { themeMode, cycleTheme, themeLabel } from './theme'
-import { Archive, LibraryBig, Search as SearchIcon, ListTodo, Settings2, Plus, LogOut, CloudUpload, WifiOff, LoaderCircle, Monitor, Sun, Moon } from '@lucide/vue'
+import { Archive, LibraryBig, Search as SearchIcon, ListTodo, Settings2, Plus, LogOut, CloudUpload, WifiOff, LoaderCircle, Monitor, Sun, Moon, PanelLeftClose, PanelLeftOpen } from '@lucide/vue'
 
 type Tab = 'library' | 'search' | 'tasks' | 'admin' | 'account'
 
@@ -21,8 +23,30 @@ const me = ref<Me | null>(null)
 const loading = ref(true)
 const tab = ref<Tab>('library')
 const videoId = ref<number | null>(null)
+const creatorId = ref<number | null>(null)
 const isAdmin = computed(() => me.value?.role === 'ADMIN')
 const canWrite = computed(() => Boolean(me.value && me.value.role !== 'VIEWER'))
+const SIDEBAR_KEY = 'upseek.sidebar.collapsed'
+
+function readSidebarCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_KEY) === '1'
+  } catch {
+    // Private-mode storage can throw; the in-memory toggle still works.
+    return false
+  }
+}
+
+const sidebarCollapsed = ref(readSidebarCollapsed())
+function toggleSidebar() {
+  sidebarCollapsed.value = !sidebarCollapsed.value
+  try {
+    localStorage.setItem(SIDEBAR_KEY, sidebarCollapsed.value ? '1' : '0')
+  } catch {
+    // Persistence is best-effort; keep the current session usable.
+  }
+}
+
 const showUpload = ref(false)
 const online = ref(typeof navigator === 'undefined' ? true : navigator.onLine)
 const sessionNotice = ref('')
@@ -40,7 +64,7 @@ async function reloadLibrary() {
 
 const activeTab = computed<Tab>(() => (tab.value === 'admin' && !isAdmin.value ? 'library' : tab.value))
 
-function readHash(): { tab: Tab; video: number | null } {
+function readHash(): { tab: Tab; video: number | null; creator: number | null } {
   const h = window.location.hash.replace(/^#/, '')
   // A detail link carries the tab that opened it so reload/back cannot strand
   // the user in the library. Bare #video=... links still work for old URLs.
@@ -48,24 +72,31 @@ function readHash(): { tab: Tab; video: number | null } {
   if (m) {
     const requested = (m[1] as Tab | undefined) ?? tab.value
     const next = requested === 'admin' && !isAdmin.value ? 'library' : requested
-    return { tab: next, video: Number(m[2]) }
+    return { tab: next, video: Number(m[2]), creator: null }
+  }
+  const c = /^(?:(library|search|tasks|admin|account)\/)?creator=(\d+)$/.exec(h)
+  if (c) {
+    const requested = (c[1] as Tab | undefined) ?? tab.value
+    const next = requested === 'admin' && !isAdmin.value ? 'library' : requested
+    return { tab: next, video: null, creator: Number(c[2]) }
   }
   const next = h === 'search' || h === 'tasks' || h === 'admin' || h === 'account' ? (h as Tab) : 'library'
-  return { tab: next, video: null }
+  return { tab: next, video: null, creator: null }
 }
 
 function applyHash() {
   const route = readHash()
-  const wasVideo = videoId.value !== null
+  const wasDetail = videoId.value !== null || creatorId.value !== null
   // Browser back/forward bypasses openVideo/backFromVideo, so the scroll
   // handoff has to happen here too or the library returns at the top.
-  if (route.video !== null && !wasVideo) listScroll.value = window.scrollY
+  if ((route.video !== null || route.creator !== null) && !wasDetail) listScroll.value = window.scrollY
   videoId.value = route.video
+  creatorId.value = route.creator
   tab.value = route.tab
-  if (route.video !== null) {
+  if (route.video !== null || route.creator !== null) {
     nextTick(() => window.scrollTo({ top: 0 }))
   } else {
-    if (wasVideo) nextTick(restoreListScroll)
+    if (wasDetail) nextTick(restoreListScroll)
     if (route.tab === 'library' && libraryDirty) nextTick(() => void reloadLibrary())
   }
 }
@@ -92,6 +123,7 @@ function pushHash(hash: string) {
 function navigate(next: Tab) {
   tab.value = next
   videoId.value = null
+  creatorId.value = null
   sessionNotice.value = ''
   if (next === 'library' && libraryDirty) void reloadLibrary()
   pushHash('#' + next)
@@ -115,9 +147,19 @@ function openAccount() {
 }
 
 function openVideo(id: number) {
-  if (!videoId.value) listScroll.value = window.scrollY
+  if (!videoId.value && !creatorId.value) listScroll.value = window.scrollY
   videoId.value = id
+  creatorId.value = null
   pushHash('#' + activeTab.value + '/video=' + id)
+  nextTick(() => window.scrollTo({ top: 0 }))
+}
+
+function openCreator(id: number) {
+  if (!videoId.value && !creatorId.value) listScroll.value = window.scrollY
+  creatorId.value = id
+  videoId.value = null
+  tab.value = 'library'
+  pushHash('#creator=' + id)
   nextTick(() => window.scrollTo({ top: 0 }))
 }
 
@@ -126,6 +168,12 @@ function backFromVideo() {
   const next = activeTab.value
   if (next === 'library' && libraryDirty) void reloadLibrary()
   replaceHash('#' + next)
+  nextTick(restoreListScroll)
+}
+
+function backFromCreator() {
+  creatorId.value = null
+  replaceHash('#' + activeTab.value)
   nextTick(restoreListScroll)
 }
 
@@ -155,6 +203,7 @@ async function logout() {
   } finally {
     me.value = null
     videoId.value = null
+    creatorId.value = null
     tab.value = 'library'
     replaceHash('#library')
   }
@@ -164,6 +213,7 @@ function onUnauthorized() {
   if (!me.value) return
   me.value = null
   videoId.value = null
+  creatorId.value = null
   showUpload.value = false
   uploadState.cancel?.()
   sessionNotice.value = '登录已过期，请重新登录。'
@@ -237,32 +287,80 @@ onUnmounted(() => {
   </button>
   <div v-if="loading" class="boot muted"><LoaderCircle class="spin" :size="20" />加载中…</div>
   <Login v-else-if="!me" :notice="sessionNotice" @done="refresh" />
-  <div v-else class="shell">
-    <aside>
+  <div v-else class="shell" :class="{ 'is-collapsed': sidebarCollapsed }">
+    <aside id="app-sidebar">
       <div class="brand">
         <span class="brand-mark"><Archive :size="20" :stroke-width="1.8" /></span>
         <span class="brand-copy">
           <strong>UpSeek</strong>
           <small>ARCHIVE STUDIO</small>
         </span>
+        <button
+          class="collapse-btn"
+          type="button"
+          aria-controls="app-sidebar"
+          :aria-expanded="!sidebarCollapsed"
+          :aria-label="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'"
+          :title="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'"
+          @click="toggleSidebar"
+        >
+          <PanelLeftOpen v-if="sidebarCollapsed" :size="16" />
+          <PanelLeftClose v-else :size="16" />
+        </button>
       </div>
       <nav aria-label="主导航">
-        <button :class="{ active: activeTab === 'library' && !videoId }" :aria-current="activeTab === 'library' && !videoId ? 'page' : undefined" @click="openLibrary">
+        <button
+          type="button"
+          :class="{ active: activeTab === 'library' && !videoId }"
+          :aria-current="activeTab === 'library' && !videoId ? 'page' : undefined"
+          :aria-label="sidebarCollapsed ? '归档库' : undefined"
+          :title="sidebarCollapsed ? '归档库' : undefined"
+          @click="openLibrary"
+        >
           <LibraryBig :size="17" /><span>归档库</span>
         </button>
-        <button :class="{ active: activeTab === 'search' }" :aria-current="activeTab === 'search' ? 'page' : undefined" @click="openSearch">
+        <button
+          type="button"
+          :class="{ active: activeTab === 'search' }"
+          :aria-current="activeTab === 'search' ? 'page' : undefined"
+          :aria-label="sidebarCollapsed ? '多模态检索' : undefined"
+          :title="sidebarCollapsed ? '多模态检索' : undefined"
+          @click="openSearch"
+        >
           <SearchIcon :size="17" /><span>多模态检索</span>
         </button>
-        <button :class="{ active: activeTab === 'tasks' }" :aria-current="activeTab === 'tasks' ? 'page' : undefined" @click="openTasks">
+        <button
+          type="button"
+          :class="{ active: activeTab === 'tasks' }"
+          :aria-current="activeTab === 'tasks' ? 'page' : undefined"
+          :aria-label="sidebarCollapsed ? '任务' : undefined"
+          :title="sidebarCollapsed ? '任务' : undefined"
+          @click="openTasks"
+        >
           <ListTodo :size="17" /><span>任务</span>
         </button>
-        <button v-if="isAdmin" :class="{ active: activeTab === 'admin' && !videoId }" :aria-current="activeTab === 'admin' ? 'page' : undefined" @click="openAdmin">
+        <button
+          v-if="isAdmin"
+          type="button"
+          :class="{ active: activeTab === 'admin' && !videoId }"
+          :aria-current="activeTab === 'admin' ? 'page' : undefined"
+          :aria-label="sidebarCollapsed ? '管理' : undefined"
+          :title="sidebarCollapsed ? '管理' : undefined"
+          @click="openAdmin"
+        >
           <Settings2 :size="17" /><span>管理</span>
         </button>
       </nav>
       <div class="spacer"></div>
-      <button v-if="canWrite" class="primary upload" @click="showUpload = true">
-        <Plus :size="16" />新建归档
+      <button
+        v-if="canWrite"
+        class="primary upload"
+        type="button"
+        :aria-label="sidebarCollapsed ? '新建归档' : undefined"
+        :title="sidebarCollapsed ? '新建归档' : undefined"
+        @click="showUpload = true"
+      >
+        <Plus :size="16" /><span>新建归档</span>
       </button>
       <div class="account">
         <button
@@ -270,6 +368,7 @@ onUnmounted(() => {
           :class="{ active: activeTab === 'account' && !videoId }"
           type="button"
           aria-label="我的账号"
+          :title="sidebarCollapsed ? '我的账号' : undefined"
           @click="openAccount"
         >
           <span class="avatar">{{ me.username.slice(0, 1).toUpperCase() }}</span>
@@ -298,13 +397,15 @@ onUnmounted(() => {
       </div>
     </aside>
     <main :class="{ wide: activeTab === 'admin' || activeTab === 'tasks' }">
-      <VideoDetail v-if="videoId" :id="videoId" :role="me.role" @back="backFromVideo" @deleted="onVideoDeleted" />
+      <CreatorDetail v-if="creatorId" :id="creatorId" @back="backFromCreator" @open="openVideo" />
+      <VideoDetail v-else-if="videoId" :id="videoId" :role="me.role" @back="backFromVideo" @deleted="onVideoDeleted" @open-creator="openCreator" />
       <template v-else>
         <Account v-if="activeTab === 'account'" :me="me" />
         <Library
           ref="libraryRef"
           v-show="activeTab === 'library'"
           @open="openVideo"
+          @open-creator="openCreator"
         />
         <Search v-show="activeTab === 'search'" />
         <Tasks v-if="activeTab === 'tasks'" @open="openFromTasks" />
@@ -314,6 +415,7 @@ onUnmounted(() => {
 
     <Upload :open="showUpload" @close="showUpload = false" @done="onUploadDone" />
     <ToastHost />
+    <DialogHost />
 
     <div v-if="!online" class="offline" role="status"><WifiOff :size="14" />网络已断开，部分操作会失败。</div>
     <div v-if="uploadBanner" class="upload-banner" role="status">
@@ -338,7 +440,10 @@ onUnmounted(() => {
   background: var(--panel); color: var(--muted); box-shadow: var(--shadow); font-size: 12px;
 }
 .theme-fab:hover:not(:disabled) { color: var(--text); background: var(--panel-2); }
-.shell { display: grid; grid-template-columns: 244px minmax(0, 1fr); min-height: 100vh; }
+.shell {
+  display: grid; grid-template-columns: 244px minmax(0, 1fr); min-height: 100vh;
+  transition: grid-template-columns .18s ease;
+}
 aside {
   border-right: 1px solid var(--line); padding: 22px 14px 18px;
   display: flex; flex-direction: column; gap: 10px;
@@ -352,9 +457,14 @@ aside {
   background: linear-gradient(145deg, #8aa2ff, #5b7cfa 58%, #4a63dc);
   box-shadow: 0 8px 22px rgba(74, 102, 235, .3), inset 0 1px 0 rgba(255, 255, 255, .24);
 }
-.brand-copy { display: grid; gap: 1px; }
+.brand-copy { display: grid; gap: 1px; min-width: 0; }
 .brand-copy strong { font-size: 18px; font-weight: 700; letter-spacing: -.02em; }
 .brand-copy small { font-size: 9px; letter-spacing: .18em; color: var(--muted); }
+.collapse-btn {
+  flex: 0 0 auto; width: 28px; min-height: 28px; margin-left: auto; padding: 0;
+  border-color: transparent; background: transparent; color: var(--muted);
+}
+.collapse-btn:hover:not(:disabled) { color: var(--text); background: var(--hover); border-color: transparent; }
 nav { display: grid; gap: 5px; }
 aside nav button {
   width: 100%; justify-content: flex-start; gap: 10px; text-align: left;
@@ -423,8 +533,26 @@ main.wide { max-width: 1440px; }
 .upload-actions .ghost { color: var(--err); border-color: rgba(240, 110, 110, .4); }
 .bar { height: 4px; background: var(--bar-bg); border-radius: 99px; overflow: hidden; }
 .bar span { display: block; height: 100%; background: linear-gradient(90deg, var(--accent-2), #9eb0ff); transition: width .2s; }
+@media (min-width: 761px) {
+  .shell.is-collapsed { grid-template-columns: 72px minmax(0, 1fr); }
+  .shell.is-collapsed aside { padding: 16px 8px 14px; align-items: center; }
+  .shell.is-collapsed .brand { flex-direction: column; gap: 8px; padding: 2px 0 12px; }
+  .shell.is-collapsed .brand-copy,
+  .shell.is-collapsed aside nav button span,
+  .shell.is-collapsed aside .upload span,
+  .shell.is-collapsed .account-copy,
+  .shell.is-collapsed .theme-btn span { display: none; }
+  .shell.is-collapsed .collapse-btn { margin-left: 0; }
+  .shell.is-collapsed aside nav button { justify-content: center; padding: 9px 0; }
+  .shell.is-collapsed aside .upload { width: 100%; min-height: 38px; padding: 0; }
+  .shell.is-collapsed .account { flex-direction: column; align-items: center; gap: 7px; padding: 12px 0 0; }
+  .shell.is-collapsed .account-link { flex: 0 0 auto; width: 100%; justify-content: center; }
+  .shell.is-collapsed .account-actions { flex-direction: column; align-items: center; width: 100%; gap: 4px; }
+  .shell.is-collapsed .theme-btn { flex: 0 0 auto; width: 30px; min-height: 30px; padding: 0; justify-content: center; }
+}
 @media (max-width: 760px) {
-  .shell { grid-template-columns: 1fr; }
+  .shell, .shell.is-collapsed { grid-template-columns: 1fr; }
+  .collapse-btn { display: none; }
   aside {
     position: sticky; top: 0; height: auto; z-index: 40;
     flex-direction: row; align-items: center; flex-wrap: wrap; gap: 6px;

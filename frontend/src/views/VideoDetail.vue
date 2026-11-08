@@ -4,9 +4,10 @@ import { ArrowLeft, RefreshCw, Copy, Sparkles, Search as SearchIcon, Ban, Rotate
 import { api, fmtSeconds, type Snapshot, type SubtitleHit, type Video, type VisualHit } from '../api'
 import { friendlyError } from '../errors'
 import { toast } from '../toast'
+import { confirmDialog } from '../dialog'
 
 const props = defineProps<{ id: number; role?: string }>()
-const emit = defineEmits<{ back: []; deleted: [] }>()
+const emit = defineEmits<{ back: []; deleted: []; openCreator: [id: number] }>()
 
 const video = ref<Video | null>(null)
 const snapshot = ref<Snapshot | null>(null)
@@ -308,7 +309,12 @@ async function retryFailed() {
 
 async function redo() {
   const label = redoLabel(redoTarget.value)
-  if (!window.confirm(`重做「${label}」？下游产物会按依赖关系重新排队，旧产物在新代次完成前仍可读。`)) return
+  const confirmed = await confirmDialog({
+    title: '重做「' + label + '」',
+    message: '下游产物会按依赖关系重新排队，旧产物在新代次完成前仍可读。',
+    confirmText: '重做',
+  })
+  if (!confirmed) return
   busy.value = true
   error.value = ''
   try {
@@ -324,7 +330,13 @@ async function redo() {
 }
 
 async function removeVideo() {
-  if (!window.confirm('删除这个归档？会同时清理字幕索引、画面向量和对象存储。')) return
+  const confirmed = await confirmDialog({
+    title: '删除归档',
+    message: '删除这个归档？会同时清理字幕索引、画面向量和对象存储。',
+    confirmText: '删除归档',
+    danger: true,
+  })
+  if (!confirmed) return
   busy.value = true
   error.value = ''
   try {
@@ -363,7 +375,13 @@ async function regenerate() {
 async function cancelRunning() {
   const group = snapshot.value?.group_id
   if (!group) return
-  if (!window.confirm('取消当前任务组？正在运行的上传会话会被中止，已完成的产物保留。')) return
+  const confirmed = await confirmDialog({
+    title: '取消任务组',
+    message: '取消当前任务组？正在运行的上传会话会被中止，已完成的产物保留。',
+    confirmText: '取消任务',
+    danger: true,
+  })
+  if (!confirmed) return
   busy.value = true
   try {
     const res = await api.cancelTask(group)
@@ -584,7 +602,8 @@ function jump(url: string | undefined) {
       <p class="meta muted">
         <span class="meta-item">
           <UserRound :size="13" />
-          <a v-if="video.creator_space_url" :href="video.creator_space_url" target="_blank" rel="noreferrer" class="creator">{{ video.creator_name }}</a><template v-else>{{ video.creator_name }}</template>
+          <button type="button" class="creator" @click="emit('openCreator', video.creator_id)">{{ video.creator_name }}</button>
+          <a v-if="video.creator_space_url" :href="video.creator_space_url" target="_blank" rel="noreferrer" class="creator-external" aria-label="打开创作者平台主页" title="打开创作者平台主页"><ExternalLink :size="12" /></a>
         </span>
         <span class="meta-item"><Clock3 :size="13" />{{ fmtSeconds(video.duration_sec) }}</span>
         <span class="meta-item">{{ video.ingest_mode === 'FILE_UPLOAD' ? '本地上传' : video.ingest_mode === 'URL_FETCH' ? '链接抓取' : ingestLabel(video.ingest_mode) }}</span>
@@ -725,7 +744,10 @@ function jump(url: string | undefined) {
 .meta-item { display: inline-flex; align-items: center; gap: 4px; }
 .meta-item svg { color: var(--muted); }
 .src { display: inline-flex; align-items: center; gap: 4px; color: var(--accent); text-decoration: none; }
-.creator { color: var(--accent); text-decoration: none; }
+.creator { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; text-decoration: none; cursor: pointer; }
+.creator:hover { text-decoration: underline; }
+.creator-external { display: inline-flex; align-items: center; color: var(--muted); }
+.creator-external:hover { color: var(--accent); }
 .meta-block { clear: both; margin-top: 12px; display: grid; gap: 8px; }
 .description { margin: 0; color: var(--muted); white-space: pre-wrap; line-height: 1.6; max-height: 8.5em; overflow: auto; font-size: 13px; }
 .tags { display: flex; gap: 6px; flex-wrap: wrap; }

@@ -28,11 +28,12 @@
 
 ### 1.2 前端三视图交互流程（UX Flow）
 
-前端（`frontend/`，`Vue 3 + TypeScript + Vite`；Tailwind CSS 与 shadcn-vue（shadcn 的 Vue 生态实现）为可选项，不强制）以“创作者与视频归档库”为主体工作台，包含三个核心视图：
+前端（`frontend/`，`Vue 3 + TypeScript + Vite`；Tailwind CSS 与 shadcn-vue（shadcn 的 Vue 生态实现）为可选项，不强制）以“创作者与视频归档库”为主体工作台，包含三个核心视图。桌面侧边栏可折叠为 72px 纯图标轨道，折叠状态记忆在浏览器本地；≤760px 时改为顶部横向导航并隐藏折叠按钮。
 
-#### 视图一：归档库主页与视频详情导读视图（默认主视图）
+#### 视图一：归档库主页、创作者详情与视频详情视图（默认主视图）
 1. **左侧创作者导航栏**：按创作者账号（含开放平台标识，如 `bilibili`、`youtube`、`douyin`、`other`）浏览已归档视频列表及各轨状态徽标（`CC 字幕` / `ASR 转写` / `台词索引` / `画面索引` / `AI 导读`）。
-2. **视频归档详情页**：
+2. **创作者详情页**：从左侧创作者导航选中后的「创作者详情」入口，或视频详情中的创作者名进入（`#creator={id}`）。展示创作者头像（缺失或读取失败时回退为名称首字）、平台与 `platform_uid`、`space_url` 外链、归档视频数/总时长/最近归档时间，以及五轨产物覆盖计数（已完成数 / 归档视频数）；下方按发布时间倒序分页列出该创作者的归档视频，点击进入视频详情。返回归档库时保留原筛选条件与列表滚动位置。
+3. **视频归档详情页**：
    * **归档头部与流关联管理**：展示视频标题、创作者、外部源链接 `source_url`。**TODO（换文件/补传换源）**：对拉流受阻或待换源的已有条目补充上传本地音视频文件（复用条目 ID 发起媒体入口新派发）——需求保留、语义未定，本期不实现，开放问题见 §3.2 末。
    * **AI 结构化导读区**：尚未生成导读（`summary_ver IS NULL`）时展示「生成 AI 章节导读」按钮；生成后持久化展示全片摘要 `overall_summary` 及可点击跳转原片秒数的章节列表 `chapters`（字幕重跑更新后若与导读内嵌的 `{src_asr_ver, src_cc_ver}` 快照失配，提示“字幕已更新，可重新生成”；说话人角色映射 `speaker_map` 为 **TODO**）。
    * **单视频内部检索**：直接在当前视频内检索台词（可选 `全部 / 仅 CC / 仅 ASR`）或检索画面节点。
@@ -63,7 +64,7 @@
 2. **三级角色权限（RBAC）**：
    * **`VIEWER`（只读用户）**：浏览创作者与归档列表、查看视频详情与已生成的 AI 导读、执行多模态检索；
    * **`MEMBER`（普通成员）**：在 `VIEWER` 基础上，可新建归档、分片上传关联视频、触发 AI 导读及发起任务重试/产物重做；
-   * **`ADMIN`（管理员）**：在 `MEMBER` 基础上，可执行归档视频彻底移除、用户管理与 `sys_config` 运行期配置修改（系统首次启动若无用户，按环境变量自动初始化默认 `ADMIN`）。
+   * **`ADMIN`（管理员）**：在 `MEMBER` 基础上，可执行归档视频彻底移除、用户管理与 `sys_config` 运行期配置修改（系统首次启动若无用户，按 `config.yaml` 的 `admin.*` 或环境变量覆盖初始化默认 `ADMIN`）。
 3. **请求限流与并发互斥（入口 / 出口 / 单资源三层）**：
    * **入口限流（Gin 中间件 + Redis 固定窗计数）**：按 `upseek:ratelimit:{scope}:{id}` 计数，限额读取 `sys_config` 的 `ratelimit.{scope}`（`{"limit":N,"window_sec":W}`，短 TTL 缓存热生效），超限返回 `429`：
      * `login`：按来源 IP 计数，防密码爆破；
@@ -130,6 +131,25 @@
    * `search.visual.min_score`：`{"min_score": 0.55}`（画面检索的帧级相似度阈值；低于该值的帧在按视频归组前丢弃，`0` 表示不过滤；换模型或查询形态后需重新校准）；
    * `ratelimit.{scope}`：`{"limit": N, "window_sec": W}`（`scope ∈ {login, search, ingest, summary}`）。
 
+### 2.4 启动配置 `config.yaml`
+
+进程级接线（HTTP 监听、MySQL、Redis、S3、Qdrant、Bleve、yt-dlp、RocketMQ、初始管理员、会话 TTL）由 **`golang/config.yaml`** 承载；`sys_config`（§2.3）只承载运行期可热改参数，二者不重叠。
+
+* **读取顺序**：内置默认值 → `config.yaml` → 环境变量覆盖。`UPSEEK_CONFIG` 可指定其他文件路径；未设置时读取工作目录下的 `config.yaml`（后端按 `cd golang && ./upseek` 启动，即仓库内的 `golang/config.yaml`）。
+* **配置结构**：
+  * `http.addr`
+  * `mysql.dsn`
+  * `redis.core_addr` / `redis.cache_addr`
+  * `s3.endpoint` / `s3.access_key` / `s3.secret_key` / `s3.region` / `s3.perm_bucket` / `s3.tmp_bucket`
+  * `qdrant.url`、`bleve.root`、`ytdlp`
+  * `mq.endpoint` / `mq.access_key` / `mq.secret_key`
+  * `dispatch.in_process`
+  * `admin.username` / `admin.password`
+  * `session.ttl`（Go duration，如 `168h`）
+* **校验与失败语义**：未知字段、非法 duration、显式 `UPSEEK_CONFIG` 指向的文件不存在均使启动失败；默认 `config.yaml` 缺失时回退内置默认值 + 环境变量并打印日志提示，兼容既有仅环境变量的部署。
+* **凭据边界**：仓库内 `config.yaml` 只放本地开发默认值；生产部署用 `UPSEEK_CONFIG` 指向仓库外文件，或用环境变量注入凭据，禁止把真实密钥提交进仓库。
+* **队列**：`mq.endpoint` 为空且 `dispatch.in_process` 为 false 时启动失败；`dispatch.in_process` 仅用于单进程调试，不构成部署形态（§6.3）。
+
 ---
 
 ## 3. 归档入库与异步处理流水线
@@ -170,7 +190,7 @@
      8. **⑧ 历史记录 TTL 清理（`task.retention`）**：以 `group_id` 整条终态记录为粒度，按记录内**最后一行 `updated_at`** 起算（`DONE / CANCELLED` 用 `done_days`，`FAILED` 用 `failed_days`），由 Go 进程内定时器（启动时一次 + 每 24h 一次）整组删除。
 4. **MySQL ↔ MQ 一致性与异常兜底**：
    * 恒定遵循**先提交 DB 事务、后投递 MQ 消息**：`PENDING` 行即权威 Outbox；入库或阶段衔接投递 MQ 消息返回失败时，必须按 **`WHERE id = ? AND status = 'PENDING'`** 条件更新为 `FAILED` + `error_msg`（发送失败属模糊结果，若消息实际已到且已被认领为 `RUNNING` 则跳过，防误杀在跑任务）。
-   * **启动对账、死信与 `CurrentNormVersion` 升级重建**：① 启动时扫描全部 `status = 'PENDING'` 的工单（唯一豁免行级 `payload_json.driver == 'upload'` 的 `MEDIA` 行，因其由客户端 HTTP 上传驱动）重投 MQ 消息；② 启动时将 `status = 'RUNNING' AND updated_at < NOW() - INTERVAL 24 HOUR` 的残留行置为 `FAILED('stale_running')`；③ 订阅 `%DLQ%` 死信队列，按死信消息体 `task_id` 将仍非终态（`PENDING / RUNNING`）的工单置为 `FAILED('dead_letter')`；④ **`CurrentNormVersion` 规则版本升级重建**：当 `CurrentNormVersion` 升级或当前版本 Bleve 目录新建为空时，对字幕输入已有定论且无非终态在途工单、而 `norm_version > 0 && norm_version != CurrentNormVersion`（目录新建时为 `norm_version > 0`）的条目追加单节点 `INDEX` 派发行（`PENDING`），从 `upseek-perm` 字幕对象重建双轨索引。
+   * **启动对账、死信与 `CurrentNormVersion` 升级重建**：① 启动时扫描全部 `status = 'PENDING'` 的工单（唯一豁免行级 `payload_json.driver == 'upload'` 的 `MEDIA` 行，因其由客户端 HTTP 上传驱动）重投 MQ 消息；② 启动时将 `status = 'RUNNING' AND updated_at < NOW() - INTERVAL 24 HOUR` 的残留行置为 `FAILED('stale_running')`；③ 订阅 `%DLQ%` 死信队列，按死信消息体 `task_id` 将仍非终态（`PENDING / RUNNING`）的工单置为 `FAILED('dead_letter')`；local mode 部署必须预建六个 `%DLQ%CG_GO_*` topic（`rocketmq-init` 完成），否则 `CG_GO_DLQ` 一次订阅缺任一路由就无法接入；④ **`CurrentNormVersion` 规则版本升级重建**：当 `CurrentNormVersion` 升级或当前版本 Bleve 目录新建为空时，对字幕输入已有定论且无非终态在途工单、而 `norm_version > 0 && norm_version != CurrentNormVersion`（目录新建时为 `norm_version > 0`）的条目追加单节点 `INDEX` 派发行（`PENDING`），从 `upseek-perm` 字幕对象重建双轨索引。
 
 ---
 
@@ -568,7 +588,7 @@ MEDIA 的 `cc_state` 是拉取时对“平台是否提供 CC”的观测结论�
 
 #### 3. RocketMQ 5.x 消息契约（Topic：`UPSEEK_INGEST_TASK`）
 * **延迟重试管线**：出口限流退避（§1.3）使用独立 Topic UPSEEK_RETRY_TASK（message.type=DELAY），与 UPSEEK_INGEST_TASK 共用同一批订阅组；RocketMQ 5.5 local mode 的普通 topic 拒绝定时消息（实测）。
-* **队列与消费语义**：采用 `namesrv` + `mqbroker --enable-proxy` Local 同进程模式部署；Topic 队列为存储分片，与消费组数量无关（全部消费组共享同一组队列）；`SimpleConsumer`（POP 模型）无队列绑定、不依赖队列 FIFO，阶段先后由 `video_task` DAG 状态机与产物依赖保证。生产/多进程部署必须配置 `UPSEEK_MQ_ENDPOINT`；单进程调试可通过 `UPSEEK_INPROCESS_DISPATCH=1` 显式启用进程内轮询，该模式没有延迟重试 Topic、DLQ 接管与跨进程租约，不属于部署形态。
+* **队列与消费语义**：采用 `namesrv` + `mqbroker --enable-proxy` Local 同进程模式部署；Topic 队列为存储分片，与消费组数量无关（全部消费组共享同一组队列）；`SimpleConsumer`（POP 模型）无队列绑定、不依赖队列 FIFO，阶段先后由 `video_task` DAG 状态机与产物依赖保证。生产/多进程部署必须在 `config.yaml` 的 `mq.endpoint`（或环境变量 `UPSEEK_MQ_ENDPOINT`）配置 RocketMQ gRPC 端点；单进程调试可通过 `dispatch.in_process`（或 `UPSEEK_INPROCESS_DISPATCH=1`）显式启用进程内轮询，该模式没有延迟重试 Topic、DLQ 接管与跨进程租约，不属于部署形态。
 * **工作消息（Tag：`FETCH_MEDIA | EXTRACT_FRAMES | TRANSCRIBE_AUDIO | BUILD_INDEX | EMBED_VISUAL | GENERATE_SUMMARY`，Message Key：`"{video_item_id}:{stage}"`，`attempt` 与工单 `retry_count` 同步）**：
   ```json
   {
@@ -608,8 +628,10 @@ MEDIA 的 `cc_state` 是拉取时对“平台是否提供 CC”的观测结论�
   * `GET /api/v1/videos/{id}/snapshot`：返回与 SSE 初始快照同构的 REST 快照（版本戳、当前每类工单、当前组与失败组；工单携带 Redis 实时进度 `progress/progress_text`），供 `EventSource` 被代理拦截/休眠恢复时一次性补齐状态；只读当前槽位与失败组，不遍历任务历史分页。
 * **封面读取（`VIEWER`）**：
   * `GET /api/v1/videos/{id}/cover?v={media_ver}`：按 `video_item.cover_key` 从 `upseek-perm` 读取 `image/webp`；响应带 `ETag` 与 `Cache-Control: private, max-age=300`，`If-None-Match` 命中返回 `304`；对象不存在返回 `404`，存储故障返回 `502`。`v` 只是客户端缓存键，不参与对象定位。
-* **归档库创作者列表（`VIEWER`）**：
+* **归档库创作者列表与详情（`VIEWER`）**：
   * `GET /api/v1/creators?page=&size=&q=`：按创作者聚合已归档视频数，**分页在服务端进行**（`page` 从 1 开始、越界夹到末页；`size` 1..100、默认 20；`q` 匹配名称或平台账号）；响应含 `items/total/page/size`，并附全局 `video_total` 与可选平台集合 `platforms`，供左侧导航展示总数与平台筛选，避免前端先拉全量再切片。
+  * `GET /api/v1/creators/{id}`：返回创作者基础字段并附加 `created_at/updated_at/last_archived_at` 与聚合 `stats`（`duration_sec` 与 CC/ASR/台词索引/画面索引/AI 导读五项 ready 计数）；创作者不存在返回 `404 creator_not_found`，非法 ID 返回 `400 bad_creator_id`。详情页的视频列表复用 `GET /api/v1/videos?creator_id=&page=&size=&sort=published`（`pub_time` 倒序，缺失发布时间的本地上传排在最后）。
+  * `GET /api/v1/creators/{id}/avatar?v={updated_at}`：按 `creator.avatar_key` 从 `upseek-perm` 读取 `image/webp`；未归档头像或对象不存在返回 `404`，存储故障返回 `502`。`v` 只作客户端缓存键；前端读取失败时回退名称首字。
 * **任务记录与产物重做 / 导读 / 下架接口（`MEMBER / ADMIN`，下架仅 `ADMIN`）**：
   * `GET /api/v1/tasks?page=&size=&video_item_id=`：按 `group_id` 聚合任务记录列表，**分页在服务端按 `group_id` 进行**（`page` 从 1 开始，`size` 1..100、默认 20；响应含 `items/total/page/size`），分页边界不得拆分任务组；记录状态取**成员聚合态**（有非终态成员=处理中、有 `FAILED` 且可重试=失败可重试、全终态=完成/取消；入口行仅标识操作目标，成员明细随行展开，并携带 Redis 实时进度 `progress/progress_text`）；
   * `GET /api/v1/tasks/{group_id}/logs?limit=`：读取任务组的执行阶段日志（Redis list，按时间正序返回；`limit` 默认 100、上限 200），用于任务中心展开日志面板；任务进度与日志均为运行过程态，不写入 MySQL 任务行；

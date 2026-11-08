@@ -4,6 +4,7 @@ import { ListTodo, RefreshCw, LoaderCircle, CircleCheck, CircleX, Clock3, Ban, X
 import { api, type TaskGroup, type TaskLog, type TaskRow } from '../api'
 import { toast } from '../toast'
 import { friendlyError } from '../errors'
+import { confirmDialog } from '../dialog'
 
 const props = defineProps<{ videoId?: number | null }>()
 const emit = defineEmits<{ open: [id: number] }>()
@@ -226,8 +227,24 @@ function logTime(value: string): string {
 }
 
 async function act(group: TaskGroup, kind: 'cancel' | 'retry' | 'delete') {
-  if (kind === 'cancel' && !window.confirm('取消该任务组？正在运行的阶段会收到取消标记，已完成的产物会保留。')) return
-  if (kind === 'delete' && !window.confirm('删除该任务组的记录？只允许删除全部终态的任务组，已生成的媒体和索引不会删除。')) return
+  if (kind === 'cancel') {
+    const confirmed = await confirmDialog({
+      title: '取消任务组',
+      message: '取消该任务组？正在运行的阶段会收到取消标记，已完成的产物会保留。',
+      confirmText: '取消任务',
+      danger: true,
+    })
+    if (!confirmed) return
+  }
+  if (kind === 'delete') {
+    const confirmed = await confirmDialog({
+      title: '删除任务记录',
+      message: '删除该任务组的记录？只允许删除全部终态的任务组，已生成的媒体和索引不会删除。',
+      confirmText: '删除记录',
+      danger: true,
+    })
+    if (!confirmed) return
+  }
   busy.value = group.group_id
   error.value = ''
   try {

@@ -199,6 +199,31 @@ input:disabled, select:disabled, textarea:disabled { opacity: .55; }
 input[type="date"], input[type="datetime-local"], select { color-scheme: dark; }
 select { width: auto; }
 input[type="checkbox"], input[type="radio"] { width: auto; accent-color: var(--accent); }
+/* Selection controls are drawn here so every list uses the same 18px box;
+   native accent-color checkboxes look different on each platform. */
+input[type="checkbox"].check-input {
+  appearance: none; -webkit-appearance: none;
+  position: relative; display: inline-grid; place-content: center;
+  width: 18px; height: 18px; flex: 0 0 auto;
+  padding: 0; border: 1px solid var(--line-strong); border-radius: 5px;
+  background: var(--input-bg); cursor: pointer;
+  transition: background .16s ease, border-color .16s ease, box-shadow .16s ease;
+}
+input[type="checkbox"].check-input::after {
+  content: ""; width: 9px; height: 5px; margin-top: -2px;
+  border-left: 2px solid #fff; border-bottom: 2px solid #fff;
+  transform: rotate(-45deg) scale(0); transform-origin: center;
+  transition: transform .12s ease;
+}
+input[type="checkbox"].check-input:hover:not(:disabled) { border-color: var(--accent); }
+input[type="checkbox"].check-input:checked {
+  background: var(--accent); border-color: var(--accent);
+}
+input[type="checkbox"].check-input:checked::after { transform: rotate(-45deg) scale(1); }
+input[type="checkbox"].check-input:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+input[type="checkbox"].check-input:disabled { opacity: .46; cursor: not-allowed; }
 option { background: var(--panel-2); color: var(--text); }
 
 .card {

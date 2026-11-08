@@ -41,7 +41,15 @@ func recoverAndRebuild(ctx context.Context, database *db.DB, orch *orchestrator.
 }
 
 func main() {
-	cfg := config.Load()
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+	if cfg.Source != "" {
+		log.Printf("config: %s", cfg.Source)
+	} else {
+		log.Printf("config: built-in defaults + environment (no %s found)", "config.yaml")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -143,7 +151,7 @@ func main() {
 	// startup fails instead of silently dropping broker retry/DLQ/lease semantics.
 	var publisher queue.Publisher = queue.NoopPublisher{}
 	if cfg.MQEndpoint == "" && !cfg.InProcessDispatch {
-		log.Fatalf("UPSEEK_MQ_ENDPOINT is required; set UPSEEK_INPROCESS_DISPATCH=1 only for single-process development")
+		log.Fatalf("mq.endpoint (or UPSEEK_MQ_ENDPOINT) is required; set dispatch.in_process (or UPSEEK_INPROCESS_DISPATCH=1) only for single-process development")
 	}
 	if cfg.MQEndpoint != "" {
 		rp, err := queue.NewRocketPublisher(cfg.MQEndpoint, cfg.MQAccessKey, cfg.MQSecretKey)

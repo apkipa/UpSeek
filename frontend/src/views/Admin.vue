@@ -10,6 +10,8 @@ import {
 } from '../api'
 import { friendlyError } from '../errors'
 import { toast } from '../toast'
+import { confirmDialog, promptDialog } from '../dialog'
+import ToggleSwitch from '../components/ToggleSwitch.vue'
 import { Settings2, Users, Cpu, SlidersHorizontal, RefreshCw, LoaderCircle, UserPlus, Search as SearchIcon, PlugZap, Save } from '@lucide/vue'
 
 type Tab = 'users' | 'ai' | 'sys'
@@ -64,7 +66,15 @@ async function loadUsers(page = usersPage.value, force = false) {
   // Reloading the table replaces edited rows with server values; do not throw
   // away a pending role/status change without asking. Explicit actions that
   // already replaced the row (create/delete) pass force.
-  if (!force && userDirtyAny() && !window.confirm('当前页有未保存的用户修改，刷新会丢弃这些改动。继续？')) return
+  if (!force && userDirtyAny()) {
+    const reload = await confirmDialog({
+      title: '未保存的用户修改',
+      message: '刷新会丢弃当前页尚未保存的角色与状态改动。',
+      confirmText: '丢弃并刷新',
+      danger: true,
+    })
+    if (!reload) return
+  }
   const seq = ++usersSeq
   usersLoading.value = true
   usersError.value = ''
@@ -158,7 +168,13 @@ async function saveUser(u: SysUser) {
     body.role ? `角色改为 ${body.role}` : '',
     body.status ? `状态改为 ${body.status}` : '',
   ].filter(Boolean).join('，')
-  if (!window.confirm(`确认修改 ${u.username}：${what}？角色或禁用变更会立即注销该用户的会话。`)) {
+  const apply = await confirmDialog({
+    title: '确认修改用户',
+    message: `确认修改 ${u.username}：${what}？角色或禁用变更会立即注销该用户的会话。`,
+    confirmText: '应用修改',
+    danger: body.status === 'DISABLED',
+  })
+  if (!apply) {
     u.status = saved.status
     u.role = saved.role
     return
@@ -190,7 +206,13 @@ async function resetUserPassword() {
     usersError.value = '新密码至少 8 位'
     return
   }
-  if (!window.confirm('重置 ' + u.username + ' 的密码？该用户的所有会话会立即失效。')) return
+  const reset = await confirmDialog({
+    title: '重置密码',
+    message: '重置 ' + u.username + ' 的密码？该用户的所有会话会立即失效。',
+    confirmText: '重置并注销会话',
+    danger: true,
+  })
+  if (!reset) return
   usersError.value = ''
   resettingPassword.value = true
   try {
@@ -208,7 +230,13 @@ async function resetUserPassword() {
 async function revokeUser() {
   const u = selectedUser.value
   if (!u || isLocked(u)) return
-  if (!window.confirm('强制 ' + u.username + ' 下线？该用户需要重新登录。')) return
+  const revoke = await confirmDialog({
+    title: '强制下线',
+    message: '强制 ' + u.username + ' 下线？该用户需要重新登录。',
+    confirmText: '强制下线',
+    danger: true,
+  })
+  if (!revoke) return
   usersError.value = ''
   revokingUser.value = true
   try {
@@ -225,7 +253,13 @@ async function revokeUser() {
 async function deleteUser() {
   const u = selectedUser.value
   if (!u || isLocked(u)) return
-  if (!window.confirm('永久删除用户 ' + u.username + '？已归档的视频不会删除，但该账号无法恢复。')) return
+  const remove = await confirmDialog({
+    title: '删除用户',
+    message: '永久删除用户 ' + u.username + '？已归档的视频不会删除，但该账号无法恢复。',
+    confirmText: '永久删除',
+    danger: true,
+  })
+  if (!remove) return
   usersError.value = ''
   deletingUser.value = true
   try {
@@ -322,6 +356,13 @@ function syncAIForm(name: AIConfigName) {
   if (draft.mode === 'form' && draft.form) draft.text = JSON.stringify(draft.form, null, 2)
 }
 
+function setAIModelVision(name: AIConfigName, key: string, value: boolean) {
+  const draft = ai[name]
+  if (!draft.form) return
+  draft.form.models[key].vision = value
+  syncAIForm(name)
+}
+
 function setAIMode(name: AIConfigName, mode: 'form' | 'json') {
   const draft = ai[name]
   if (draft.mode === mode) return
@@ -339,21 +380,24 @@ function setAIMode(name: AIConfigName, mode: 'form' | 'json') {
   draft.mode = mode
 }
 
-function addAIModel(name: AIConfigName) {
+async function addAIModel(name: AIConfigName) {
   const draft = ai[name]
   if (!draft.form) return
-  const modelName = window.prompt('新模型标识（如 wemm_2b_2048d）')
-  if (!modelName?.trim()) return
+  const modelName = await promptDialog({
+    title: '添加模型',
+    label: '模型标识',
+    placeholder: '如 wemm_2b_2048d',
+    required: true,
+    confirmText: '添加',
+    validate: (value) => (draft.form?.models[value.trim()] ? '模型 ' + value.trim() + ' 已存在' : ''),
+  })
+  if (modelName === null) return
   const key = modelName.trim()
-  if (draft.form.models[key]) {
-    draft.error = '模型 ' + key + ' 已存在'
-    return
-  }
   draft.form.models[key] = { driver: 'local_python', endpoint: '', model: '' }
   syncAIForm(name)
 }
 
-function removeAIModel(name: AIConfigName, key: string) {
+async function removeAIModel(name: AIConfigName, key: string) {
   const draft = ai[name]
   if (!draft.form) return
   const keys = Object.keys(draft.form.models)
@@ -361,14 +405,26 @@ function removeAIModel(name: AIConfigName, key: string) {
     draft.error = '至少保留一个模型'
     return
   }
-  if (!window.confirm('删除模型 ' + key + '？')) return
+  const remove = await confirmDialog({
+    title: '删除模型',
+    message: '从 ' + name + ' 的配置中删除模型 ' + key + '？',
+    confirmText: '删除',
+    danger: true,
+  })
+  if (!remove) return
   delete draft.form.models[key]
   if (draft.form.active_model === key) draft.form.active_model = Object.keys(draft.form.models)[0]
   syncAIForm(name)
 }
 
-function resetAI(name: AIConfigName) {
-  if (!window.confirm('恢复 ' + name + ' 的默认配置？尚未保存的改动会丢失。')) return
+async function resetAI(name: AIConfigName) {
+  const reset = await confirmDialog({
+    title: '恢复默认配置',
+    message: '恢复 ' + name + ' 的默认配置？尚未保存的改动会丢失。',
+    confirmText: '恢复默认',
+    danger: true,
+  })
+  if (!reset) return
   const draft = ai[name]
   draft.text = aiDefaults[name]
   draft.form = safeAI(draft.text)
@@ -788,7 +844,13 @@ async function saveSys(card: SysCard) {
 async function clearSecret(card: SysCard) {
   const meta = sysMeta[card.key]
   if (meta.loading || meta.saving || !meta.ready) return
-  if (!window.confirm('清除已配置的 SESSDATA？依赖登录的 B 站字幕与空间列表会立即失效。')) return
+  const clear = await confirmDialog({
+    title: '清除凭据',
+    message: '清除已配置的 SESSDATA？依赖登录的 B 站字幕与空间列表会立即失效。',
+    confirmText: '清除凭据',
+    danger: true,
+  })
+  if (!clear) return
   meta.error = ''
   meta.notice = ''
   meta.saving = true
@@ -822,7 +884,7 @@ function switchTab(next: Tab) {
   if (next === 'sys' && !sysLoaded.value) void loadSys()
 }
 
-function refresh() {
+async function refresh() {
   if (tab.value === 'users') {
     // loadUsers owns the confirmation because paging/search replace the same
     // edited rows.
@@ -830,11 +892,27 @@ function refresh() {
     return
   }
   if (tab.value === 'ai') {
-    if (aiDirtyAny() && !window.confirm('AI 模型页有未保存的修改，刷新会丢弃。继续？')) return
+    if (aiDirtyAny()) {
+      const reload = await confirmDialog({
+        title: '未保存的 AI 配置',
+        message: 'AI 模型页有未保存的修改，刷新会丢弃这些改动。',
+        confirmText: '丢弃并刷新',
+        danger: true,
+      })
+      if (!reload) return
+    }
     void loadAI()
     return
   }
-  if (sysDirtyAny() && !window.confirm('运行配置页有未保存的修改，刷新会丢弃。继续？')) return
+  if (sysDirtyAny()) {
+    const reload = await confirmDialog({
+      title: '未保存的运行配置',
+      message: '运行配置页有未保存的修改，刷新会丢弃这些改动。',
+      confirmText: '丢弃并刷新',
+      danger: true,
+    })
+    if (!reload) return
+  }
   void loadSys()
 }
 
@@ -895,10 +973,15 @@ onUnmounted(() => {
         <div class="input-wrap user-search">
           <SearchIcon :size="15" />
           <input v-model="usersQuery" placeholder="搜索用户名" aria-label="搜索用户名" @input="scheduleUserSearch" />
-          <button type="submit" class="search-submit" :disabled="usersLoading">
+          <button
+            type="submit"
+            class="search-submit"
+            :disabled="usersLoading"
+            :aria-label="usersLoading ? '搜索中' : '搜索用户名'"
+            :aria-busy="usersLoading"
+          >
             <LoaderCircle v-if="usersLoading" class="spin" :size="14" />
             <SearchIcon v-else :size="14" />
-            {{ usersLoading ? '加载中…' : '搜索' }}
           </button>
         </div>
       </form>
@@ -1018,7 +1101,13 @@ onUnmounted(() => {
               <label>维度<input v-model.number="ai[n.key].form.models[key].dim" type="number" min="64" max="2048" @input="syncAIForm(n.key)" /></label>
               <label>批大小<input v-model.number="ai[n.key].form.models[key].batch_size" type="number" min="1" @input="syncAIForm(n.key)" /></label>
               <label>凭据<input v-model="ai[n.key].form.models[key].credential" type="password" autocomplete="new-password" placeholder="*** 表示保留旧值" @input="syncAIForm(n.key)" /></label>
-              <label class="check"><input v-model="ai[n.key].form.models[key].vision" type="checkbox" @change="syncAIForm(n.key)" /> 支持视觉</label>
+              <ToggleSwitch
+                class="vision-toggle"
+                :model-value="Boolean(ai[n.key].form.models[key].vision)"
+                @update:model-value="setAIModelVision(n.key, key, $event)"
+              >
+                支持视觉
+              </ToggleSwitch>
             </div>
           </div>
           <button type="button" class="link" @click="addAIModel(n.key)">＋ 添加模型</button>
@@ -1055,9 +1144,16 @@ onUnmounted(() => {
             <span v-else-if="sysMeta[card.key].loading" class="muted small">加载中…</span>
           </header>
           <p class="muted small">{{ card.desc }} <code>{{ card.key }}</code></p>
-          <label v-for="f in card.fields" :key="f.name" class="field">
+          <div v-for="f in card.fields" :key="f.name" class="field">
             <span>{{ f.label }}</span>
-            <input v-if="f.type === 'bool'" v-model="sysValues[card.key][f.name]" type="checkbox" :disabled="sysMeta[card.key].loading || !sysMeta[card.key].ready" />
+            <ToggleSwitch
+              v-if="f.type === 'bool'"
+              class="field-toggle"
+              :model-value="Boolean(sysValues[card.key][f.name])"
+              :aria-label="f.label"
+              :disabled="sysMeta[card.key].loading || !sysMeta[card.key].ready"
+              @update:model-value="sysValues[card.key][f.name] = $event"
+            />
             <input
               v-else
               v-model="sysValues[card.key][f.name]"
@@ -1068,7 +1164,7 @@ onUnmounted(() => {
               :step="f.type === 'number' ? (f.step ?? 1) : undefined"
               :disabled="sysMeta[card.key].loading || !sysMeta[card.key].ready"
             />
-          </label>
+          </div>
           <p v-if="card.fields.some((f) => f.hint)" class="muted small">
             {{ card.fields.find((f) => f.hint)?.hint }}
           </p>
@@ -1105,11 +1201,11 @@ onUnmounted(() => {
 .user-form input { font-size: 14px; }
 .user-tools { margin: 4px 0 12px; }
 .user-search { width: min(360px, 100%); }
-.user-search > input { padding-right: 92px; }
+.user-search > input { padding-right: 46px; }
 .user-search button.search-submit {
   position: absolute; right: 4px; top: 4px; bottom: 4px;
-  min-height: 0; height: auto; padding: 0 10px; border-radius: 7px;
-  font-size: 12px; gap: 5px; border: 0; box-shadow: none;
+  width: 34px; min-height: 0; height: auto; padding: 0; border-radius: 7px;
+  display: grid; place-items: center; border: 0; box-shadow: none;
   background: var(--accent-soft); color: var(--accent);
 }
 .user-search button.search-submit:hover:not(:disabled) {
@@ -1136,8 +1232,8 @@ tr.selected td { background: rgba(94, 178, 255, .06); }
 .model-card header { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .model-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
 .model-grid label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
-.model-grid label.check { display: flex; align-items: center; gap: 6px; }
-.model-grid label.check input { width: auto; }
+.vision-toggle { align-self: end; margin-bottom: 1px; }
+.field-toggle { justify-self: start; }
 select {
   background: var(--input-bg); color: var(--text); border: 1px solid var(--line);
   border-radius: 9px; padding: 8px 10px; width: 100%;
@@ -1157,7 +1253,6 @@ textarea {
 .actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
 .sys-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
 .field { display: grid; grid-template-columns: 150px 1fr; align-items: center; gap: 10px; margin-top: 10px; font-size: 13px; }
-.field input[type='checkbox'] { width: auto; justify-self: start; }
 code { color: var(--muted); }
 .small { font-size: 12px; }
 .error { color: var(--err); }

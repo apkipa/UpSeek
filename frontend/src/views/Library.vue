@@ -5,7 +5,7 @@ import VideoCover from '../components/VideoCover.vue'
 import { friendlyError } from '../errors'
 import { LibraryBig, Search, X, Users, UserRound, Clock3, CalendarDays, Upload, Link2, ChevronLeft, ChevronRight, Inbox, Captions, AudioLines, TextSearch, ScanSearch, Sparkles, Ban, Film, LoaderCircle, TriangleAlert } from '@lucide/vue'
 
-const emit = defineEmits<{ open: [id: number] }>()
+const emit = defineEmits<{ open: [id: number]; openCreator: [id: number] }>()
 
 const PAGE_SIZE = 20
 const videos = ref<Video[]>([])
@@ -195,6 +195,10 @@ function badges(v: Video) {
 function open(v: Video) {
   emit('open', v.id)
 }
+
+function openCreatorDetail() {
+  if (selected.value) emit('openCreator', selected.value)
+}
 </script>
 
 <template>
@@ -245,7 +249,12 @@ function open(v: Video) {
             <p>收藏、检索与追踪你的视频档案</p>
           </div>
         </div>
-        <span v-if="!loading" class="count-pill"><Film :size="13" />{{ total }} 个条目</span>
+        <div class="head-actions">
+          <button v-if="selected !== null" type="button" class="creator-link" @click="openCreatorDetail">
+            <UserRound :size="14" />创作者详情<ChevronRight :size="13" />
+          </button>
+          <span v-if="!loading" class="count-pill"><Film :size="13" />{{ total }} 个条目</span>
+        </div>
       </header>
 
       <form class="filters" role="search" @submit.prevent="applyFilters">
@@ -387,6 +396,12 @@ function open(v: Video) {
 .nav-pager .link { gap: 2px; padding: 2px 4px; font-size: 11px; }
 .nav-pager .link:disabled { opacity: .4; cursor: default; }
 .main { display: grid; gap: 16px; min-width: 0; }
+.head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.creator-link {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 28px;
+  padding: 0 9px; font-size: 12px; color: var(--accent);
+}
+.creator-link:hover { background: var(--accent-soft); }
 .filters {
   display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
   padding: 11px; border: 1px solid var(--line); border-radius: 13px;

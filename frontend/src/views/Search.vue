@@ -411,8 +411,15 @@ function trackIcon(track: string) {
                :placeholder="mode === 'subtitle'
                  ? '台词、梗、报错码，空格分词'
                  : imageData ? '可再补充画面描述（可选）' : '画面描述文本，或粘贴/选择一张图片'" />
-        <button class="primary query-submit" :disabled="busy" @click="run(1)">
-          <LoaderCircle v-if="busy" class="spin" :size="15" />{{ busy ? '检索中…' : '检索' }}
+        <button
+          class="primary query-submit"
+          :disabled="busy"
+          :aria-label="busy ? '检索中' : '检索'"
+          :aria-busy="busy"
+          @click="run(1)"
+        >
+          <LoaderCircle v-if="busy" class="spin" :size="16" />
+          <SearchIcon v-else :size="16" />
         </button>
       </div>
       <template v-if="mode === 'visual'">
@@ -597,11 +604,11 @@ function trackIcon(track: string) {
   background: var(--panel-glass-soft);
 }
 .query-input { flex: 1 1 300px; min-width: 200px; }
-.query-input > input { padding-right: 108px; }
+.query-input > input { padding-right: 46px; }
 .query-input button.query-submit {
   position: absolute; right: 4px; top: 4px; bottom: 4px;
-  min-height: 0; height: auto; padding: 0 12px; border-radius: 7px;
-  font-size: 12.5px; gap: 5px; box-shadow: none;
+  width: 34px; min-height: 0; height: auto; padding: 0;
+  display: grid; place-items: center; border-radius: 7px; box-shadow: none;
 }
 .bar button { flex: none; white-space: nowrap; }
 .hidden-file { display: none; }

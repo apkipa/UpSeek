@@ -10,7 +10,7 @@
 | Go | 1.27+（见 `golang/go.mod`） | 后端 |
 | cgo 开发库 | `libavformat-dev`、`libavcodec-dev`、`libavutil-dev`、`libswresample-dev`、`libwebp-dev`，且 `pkg-config` 可见 | 抽帧、转码、WebP 编码 |
 | Node.js + npm | 22.x（本仓库按 v22 验证） | 前端 |
-| `yt-dlp` | 任意近期版本（YouTube 提取器依赖，可用 `UPSEEK_YTDLP` 指定路径） | 平台抓取 |
+| `yt-dlp` | 任意近期版本（YouTube 提取器依赖，可用 `ytdlp` 或 `UPSEEK_YTDLP` 指定路径） | 平台抓取 |
 | Python + uv | 3.12+（见 `python/pyproject.toml`） | 推理服务，可后补 |
 | GPU + CUDA | 16 GB 级；实测 RTX 5080 Laptop 16 GB 同时驻留视觉+ASR 约 10.9 GB | 推理服务 |
 
@@ -19,7 +19,8 @@
 ```bash
 docker compose up -d
 docker compose ps
-docker ps -a --filter name=s3-init   # 期望 Exited (0)：建桶 + 挂生命周期
+docker ps -a --filter name=s3-init       # 期望 Exited (0)：建桶 + 挂生命周期
+docker ps -a --filter name=rocketmq-init # 期望 Exited (0)：建 topic / 订阅组 / 死信 topic
 ```
 
 | 服务 | 宿主端口 | 说明 |
@@ -30,12 +31,13 @@ docker ps -a --filter name=s3-init   # 期望 Exited (0)：建桶 + 挂生命周
 | Qdrant | 6333 | HTTP；gRPC 6334 |
 | SeaweedFS S3 | 8333 | 凭据 `upseek` / `upseeksecret`，见 `deploy/seaweedfs/s3.json` |
 | RocketMQ gRPC | 8081 | broker 内嵌 proxy（local mode），无独立 proxy 容器 |
+| RocketMQ init | — | 一次性任务：业务 topic、DELAY retry topic、订阅组、六个 `%DLQ%` 死信 topic |
 
 注意：compose 里没有应用服务。Go 后端、前端、Python 推理都跑在宿主机。
 
-## 3. 一次性手工前置（RocketMQ）
+## 3. RocketMQ topic 与订阅组
 
-本仓库用 RocketMQ 官方的 **local mode**（`mqbroker --enable-proxy`，Broker 与 Proxy 同进程）。该拓扑下 gRPC 消费者启动时会直读 broker 的订阅组表，不会触发自动建组，所以 topic 和订阅组必须先建：
+本仓库用 RocketMQ 官方的 **local mode**（`mqbroker --enable-proxy`，Broker 与 Proxy 同进程）。该拓扑下 gRPC 消费者启动时会直读 broker 的订阅组表，不会触发自动建组，所以 topic 和订阅组必须先建。`docker compose up -d` 已包含一次性 `rocketmq-init` 服务，按 3.1–3.3 完成初始化；下面的手工命令只在重置 broker 元数据或新增消费组时使用：
 
 ```bash
 # 3.1 业务 topic + 延迟退避 topic（gRPC 生产者启动即校验路由，缺 topic 会直接 TOPIC_NOT_FOUND）
@@ -49,6 +51,12 @@ for g in CG_GO_MEDIA CG_GO_ASR CG_GO_INDEX CG_GO_VISUAL CG_GO_SUMMARY CG_GO_ORCH
   docker exec upseek-rmqbroker-1 sh -lc "cd /home/rocketmq/rocketmq-5.5.0/bin && \
     sh mqadmin updateSubGroup -n rmqnamesrv:9876 -c DefaultCluster -g $g"
 done
+
+# 3.3 六个死信 topic（CG_GO_DLQ 启动时一次订阅全部，缺一个就整体无法接入）
+for g in CG_GO_MEDIA CG_GO_ASR CG_GO_INDEX CG_GO_VISUAL CG_GO_SUMMARY CG_GO_ORCH; do
+  docker exec upseek-rmqbroker-1 sh -lc "cd /home/rocketmq/rocketmq-5.5.0/bin && \
+    sh mqadmin updateTopic -n rmqnamesrv:9876 -c DefaultCluster -t \"%DLQ%$g\""
+done
 ```
 
 校验：
@@ -58,46 +66,56 @@ docker exec upseek-rmqbroker-1 sh -lc 'cd /home/rocketmq/rocketmq-5.5.0/bin && \
   sh mqadmin topicRoute -n rmqnamesrv:9876 -t UPSEEK_INGEST_TASK' | head
 docker exec upseek-rmqbroker-1 sh -lc 'cd /home/rocketmq/rocketmq-5.5.0/bin && \
   sh mqadmin getConsumerConfig -n rmqnamesrv:9876 -g CG_GO_MEDIA'
+docker exec upseek-rmqbroker-1 sh -lc 'cd /home/rocketmq/rocketmq-5.5.0/bin && \
+  sh mqadmin topicRoute -n rmqnamesrv:9876 -t "%DLQ%CG_GO_MEDIA"' | head
 ```
 
 UPSEEK_RETRY_TASK 必须是 message.type=DELAY 类型：出口限流遇到 429/-352 时会把工单以 DeliveryTimestamp 延迟重投（§1.3），而 5.5 的 local mode 不支持 MIXED 类型 topic，普通 topic 会拒绝定时消息。两个 topic 共用同一批订阅组。
 
 注意在 broker 容器里 nameserver 是 `rmqnamesrv:9876`，不是 `127.0.0.1:9876`（后者在容器内解析不到 broker 地址）。若改走官方 cluster mode（独立 `mqproxy -n ...`），订阅组会经 broker 的 `GET_SUBSCRIPTIONGROUP_CONFIG` 自动创建，这一节可省。
 
-## 4. 环境变量（仅部署接线）
+## 4. 启动配置（config.yaml + 环境变量覆盖）
 
-模型端点、维度、凭据等运行期参数不在这里，它们在 `sys_config`（第 12 节）。剩余默认值与 compose 的端口/凭据对齐，裸跑通常一个都不用配。
+模型端点、维度、凭据等运行期参数不在这里，它们在 `sys_config`（第 12 节）。进程级接线读 `golang/config.yaml`，环境变量只作为部署/CI 的覆盖层。
+
+读取顺序：内置默认值 → `config.yaml` → 环境变量。`UPSEEK_CONFIG` 未设置时读取工作目录下的 `config.yaml`；显式指定的文件不存在、YAML 未知字段或非法 duration 都会让启动失败，默认文件缺失则回退默认值并打印日志提示。
+
+仓库内的 `golang/config.yaml` 只含本地开发默认值。生产环境用 `UPSEEK_CONFIG` 指向仓库外的部署配置，或用环境变量注入凭据，不要把真实密钥提交进仓库。
 
 ### 基础设施
 
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `UPSEEK_HTTP_ADDR` | `:8090` | HTTP 监听地址 |
-| `UPSEEK_MYSQL_DSN` | `root:upseek@tcp(127.0.0.1:3307)/upseek?parseTime=true...` | MySQL DSN |
-| `UPSEEK_REDIS_CORE` | `127.0.0.1:6380` | 会话/限流 Redis |
-| `UPSEEK_REDIS_CACHE` | `127.0.0.1:6381` | 缓存 Redis |
-| `UPSEEK_QDRANT_URL` | `http://127.0.0.1:6333` | Qdrant REST |
-| `UPSEEK_BLEVE_ROOT` | `./data/bleve` | 字幕索引目录（单实例持有） |
-| `UPSEEK_S3_ENDPOINT` | `http://127.0.0.1:8333` | S3 网关 |
-| `UPSEEK_S3_ACCESS_KEY` / `UPSEEK_S3_SECRET_KEY` | `upseek` / `upseeksecret` | S3 凭据 |
-| `UPSEEK_S3_REGION` | `us-east-1` | S3 region |
-| `UPSEEK_S3_PERM_BUCKET` / `UPSEEK_S3_TMP_BUCKET` | `upseek-perm` / `upseek-tmp` | 永久/临时桶 |
-| `UPSEEK_YTDLP` | `yt-dlp` | YouTube 提取器使用的可执行文件 |
+| YAML 键 | 环境变量覆盖 | 默认 | 说明 |
+|---|---|---|---|
+| `http.addr` | `UPSEEK_HTTP_ADDR` | `:8090` | HTTP 监听地址 |
+| `mysql.dsn` | `UPSEEK_MYSQL_DSN` | `root:upseek@tcp(127.0.0.1:3307)/upseek?parseTime=true...` | MySQL DSN |
+| `redis.core_addr` | `UPSEEK_REDIS_CORE` | `127.0.0.1:6380` | 会话/限流 Redis |
+| `redis.cache_addr` | `UPSEEK_REDIS_CACHE` | `127.0.0.1:6381` | 缓存 Redis |
+| `qdrant.url` | `UPSEEK_QDRANT_URL` | `http://127.0.0.1:6333` | Qdrant REST |
+| `bleve.root` | `UPSEEK_BLEVE_ROOT` | `./data/bleve` | 字幕索引目录（单实例持有） |
+| `s3.endpoint` | `UPSEEK_S3_ENDPOINT` | `http://127.0.0.1:8333` | S3 网关 |
+| `s3.access_key` / `s3.secret_key` | `UPSEEK_S3_ACCESS_KEY` / `UPSEEK_S3_SECRET_KEY` | `upseek` / `upseeksecret` | S3 凭据 |
+| `s3.region` | `UPSEEK_S3_REGION` | `us-east-1` | S3 region |
+| `s3.perm_bucket` / `s3.tmp_bucket` | `UPSEEK_S3_PERM_BUCKET` / `UPSEEK_S3_TMP_BUCKET` | `upseek-perm` / `upseek-tmp` | 永久/临时桶 |
+| `ytdlp` | `UPSEEK_YTDLP` | `yt-dlp` | YouTube 提取器使用的可执行文件 |
 
-### 队列
+### 队列与调度
 
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `UPSEEK_MQ_ENDPOINT` | 空 | RocketMQ gRPC 端点（如 `127.0.0.1:8081`）；为空且未显式开启进程内调度时启动失败 |
-| `UPSEEK_MQ_ACCESS_KEY` / `UPSEEK_MQ_SECRET_KEY` | 空 | broker 未开 ACL 时留空 |
-| `UPSEEK_INPROCESS_DISPATCH` | 空 | 仅单进程开发：`1` 时允许无 MQ 的进程内轮询；该模式没有延迟重试 Topic、DLQ 接管与跨进程租约，不得用于部署 |
+| YAML 键 | 环境变量覆盖 | 默认 | 说明 |
+|---|---|---|---|
+| `mq.endpoint` | `UPSEEK_MQ_ENDPOINT` | 空 | RocketMQ gRPC 端点（如 `127.0.0.1:8081`）；为空且未显式开启进程内调度时启动失败 |
+| `mq.access_key` / `mq.secret_key` | `UPSEEK_MQ_ACCESS_KEY` / `UPSEEK_MQ_SECRET_KEY` | 空 | broker 未开 ACL 时留空 |
+| `dispatch.in_process` | `UPSEEK_INPROCESS_DISPATCH` | `false` | 仅单进程开发：`true` 时允许无 MQ 的进程内轮询；该模式没有延迟重试 Topic、DLQ 接管与跨进程租约，不得用于部署 |
 
-### 账号
+仓库内的 `golang/config.yaml` 把 `mq.endpoint` 设为 `127.0.0.1:8081`；内置默认仍为空，所以不提供 `config.yaml` 的部署必须显式给端点，或显式开启进程内调度。
 
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `UPSEEK_ADMIN_USER` / `UPSEEK_ADMIN_PASSWORD` | `admin` / `admin` | 初始管理员；仅在用户表为空时创建一次 |
-| `UPSEEK_SESSION_TTL` | `168h` | 会话有效期 |
+### 账号与会话
+
+| YAML 键 | 环境变量覆盖 | 默认 | 说明 |
+|---|---|---|---|
+| `admin.username` / `admin.password` | `UPSEEK_ADMIN_USER` / `UPSEEK_ADMIN_PASSWORD` | `admin` / `admin` | 初始管理员；仅在用户表为空时创建一次 |
+| `session.ttl` | `UPSEEK_SESSION_TTL` | `168h` | 会话有效期；接受 Go duration 或整数秒 |
+
+环境变量为空字符串时不覆盖文件值；`UPSEEK_INPROCESS_DISPATCH` 接受 `1/true/yes/on` 与 `0/false/no/off`。
 
 ## 5. 不需要手动创建的东西
 
@@ -110,18 +128,36 @@ UPSEEK_RETRY_TASK 必须是 message.type=DELAY 类型：出口限流遇到 429/-
 | Qdrant collection 与 5 个 payload index | 首个 VISUAL 任务收尾时 `EnsureCollection` |
 | Bleve 索引目录 | 启动时 `search.OpenIndex`（`subtitles_v{N}.bleve`） |
 | Redis 键（会话/缓存/限流） | 运行时按需创建 |
-| `%RETRY%` / `%DLQ%` 等系统 topic | broker 在首次需要时创建 |
+| RocketMQ 业务 topic、订阅组、`%DLQ%` | compose 的 `rocketmq-init` 一次性任务；`%RETRY%` 由 broker 在首次需要时创建 |
 
-## 6. 启动后端
+## 6. 启动
+
+### 一键启动（推荐）
+
+```bash
+./dev.sh
+```
+
+按 compose 中间件 → ASR/视觉 → Go 后端 → Vite 的顺序启动并等待就绪；Ctrl+C 逆序停止应用进程，默认随后执行 `docker compose stop`。已有实例占用 `8090/8101/8102/5173` 时脚本直接报错，避免连到旧进程。
+
+- `--keep-infra`：Ctrl+C 保留中间件；默认会停止 compose 里的全部服务（包括脚本启动前已在运行的）。
+- `--no-infra`：中间件已由别的终端启动时跳过 compose。
+- `--no-inference` / `--no-frontend`：无 GPU 或只调一端时跳过对应段。
+- 脚本会按需执行 `go build`、`uv sync`（仅缺 `.venv` 时）和 `npm ci`（仅缺 `node_modules` 时）。
+
+### 手动启动后端
 
 ```bash
 cd golang
 go build ./cmd/upseek
 
-# A) RocketMQ 消费者（标准路径，必须先完成第 3 节）
-UPSEEK_MQ_ENDPOINT=127.0.0.1:8081 ./upseek
+# A) 标准路径：golang/config.yaml 已配置 mq.endpoint（必须先完成第 3 节）
+./upseek
 
-# B) 进程内轮询（仅单进程调试：无延迟重试 Topic / DLQ / 跨进程租约）
+# B) 使用仓库外的部署配置
+UPSEEK_CONFIG=/etc/upseek/config.yaml ./upseek
+
+# C) 进程内轮询（仅单进程调试：无延迟重试 Topic / DLQ / 跨进程租约）
 UPSEEK_INPROCESS_DISPATCH=1 ./upseek
 ```
 
@@ -134,7 +170,7 @@ curl -s http://127.0.0.1:8090/healthz   # {"status":"ok"}
 curl -s http://127.0.0.1:8090/readyz    # mysql / redis_core 状态
 ```
 
-后端进程持有 `UPSEEK_BLEVE_ROOT` 的文件锁，同一目录只能起一个实例。启动时先做两项修复：把超过 24h 的 `RUNNING` 行置 `FAILED(stale_running)`、按 `CurrentNormVersion` 补建 `INDEX`；MQ 模式下随后还会把 `PENDING` 任务重新投递，进程内模式则由轮询器直接认领。
+后端进程持有 `bleve.root` 的文件锁，同一目录只能起一个实例。启动时先做两项修复：把超过 24h 的 `RUNNING` 行置 `FAILED(stale_running)`、按 `CurrentNormVersion` 补建 `INDEX`；MQ 模式下随后还会把 `PENDING` 任务重新投递，进程内模式则由轮询器直接认领。
 
 ## 7. 首次登录与最小验收
 
@@ -152,6 +188,8 @@ curl -s -c /tmp/jar -H 'Content-Type: application/json' \
 3. 详情页「AI 导读」手动生成一次；`summary_ver` 翻牌后可见章节。
 4. 检索页「搜台词」输入台词片段；「搜画面」输入描述、或粘贴/框选一张截图。
 5. `GET /api/v1/videos/{id}` 检查五个版本戳：`media_ver / cc_ver / asr_ver / visual_ver / summary_ver`。
+6. 归档库选中创作者 →「创作者详情」：核对归档数、总时长、最近归档与五轨覆盖；列表按发布时间倒序，点击视频进入详情，返回时保留筛选与滚动位置。
+7. 桌面侧栏点品牌右侧的折叠按钮，确认缩为 72px 图标轨道、刷新后保持；≤760px 时折叠按钮隐藏，侧栏恢复顶部横向导航。
 
 ### 预览与批量入库
 
@@ -196,12 +234,13 @@ uv run python -m upseek_inference.serve visual --port 8102
 - local mode：proxy 用 `LocalMetadataService` 直读 broker 的 `subscriptionGroupTable`，不触发 `findSubscriptionGroupConfig` 的自动建组 → 订阅组必须预建（第 3 节）。
 - cluster mode：独立 `mqproxy`，经 broker 的 `GET_SUBSCRIPTIONGROUP_CONFIG` 读配置，该路径会自动建组。
 
-死信：消费超过重试上限的消息进入 `%DLQ%CG_GO_*`，broker 首次产生死信时创建 topic；后端有一个以 `CG_GO_DLQ` 读取这些 topic 的消费者，启动失败（topic 尚不存在）时每分钟重试接入，接入后把对应工单置 `FAILED(dead_letter)`。
+死信：消费超过重试上限的消息进入 `%DLQ%CG_GO_*`；`rocketmq-init` 预建六个死信 topic（local mode 不会在订阅时自动创建路由），后端以 `CG_GO_DLQ` 一次订阅全部。若 topic 被删，消费者每分钟重试接入，接入后把对应工单置 `FAILED(dead_letter)`。
 
 ## 11. SeaweedFS 说明
 
 - Lifecycle（`Expiration` / `AbortIncompleteMultipartUpload`）由 `weed admin`（日粒度调度）+ `weed worker` 执行，不是 S3 网关内联。
 - 卷按 `(collection, ttl, replication)` 分类，PUT 与 Multipart 可能申请不同 ttl 的卷类；`-volume.max` 需留足组合余量（当前 100，默认 8 会在第二个卷类出现时写满并报 `No writable volumes` / S3 500）。
+- **单 master 必须显式 `-master.peers=none`**：不写时 `isSingleMaster=false`，master 仍走 raft 的通用选举路径，单节点要等满 `-electionTimeout`（默认 10s）才成为 leader，期间 filer/S3 一律返回 `raft.Server: Not current leader`，冷启动多花十余秒；声明后走 fastResume（1ms 选举）或立即 bootstrap。
 
 ## 12. 运行期配置（sys_config）
 
@@ -235,7 +274,7 @@ uv run python -m upseek_inference.serve visual --port 8102
 - `GET /api/v1/users`：列出 `id / username / role / status / created_at`。
 - `POST /api/v1/users`：请求体 `{"username":"...","password":"...","role":"VIEWER|MEMBER|ADMIN"}`；用户名唯一，密码至少 8 位。
 - `PATCH /api/v1/users/{id}`：`{"status"?: "ACTIVE|DISABLED", "role"?: "..."}`。禁用或改角色会删除该用户全部 Redis 会话（旧 Cookie 立即 401）；不允许禁用自己。
-- 首次启动仍按 `UPSEEK_ADMIN_USER` / `UPSEEK_ADMIN_PASSWORD` 初始化默认 ADMIN。
+- 首次启动仍按 `admin.username` / `admin.password`（或 `UPSEEK_ADMIN_USER` / `UPSEEK_ADMIN_PASSWORD` 覆盖）初始化默认 ADMIN。
 
 ### 其他旋钮
 

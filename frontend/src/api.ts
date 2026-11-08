@@ -25,6 +25,22 @@ export interface CreatorPage {
   platforms: string[]
 }
 
+export interface CreatorStats {
+  duration_sec: number
+  cc_ready: number
+  asr_ready: number
+  index_ready: number
+  visual_ready: number
+  summary_ready: number
+}
+
+export interface CreatorDetail extends Creator {
+  created_at: string
+  updated_at: string
+  last_archived_at: string | null
+  stats: CreatorStats
+}
+
 export interface Video {
   id: number
   creator_id: number
@@ -277,6 +293,12 @@ export const api = {
     if (params.q?.trim()) query.set('q', params.q.trim())
     return call<CreatorPage>('/api/v1/creators?' + query.toString())
   },
+  creator: (id: number) => call<CreatorDetail>('/api/v1/creators/' + id),
+  // The browser's <img> request carries the HttpOnly session cookie. The
+  // creator updated_at query busts the 5-minute private cache after a redo
+  // replaces the avatar object.
+  creatorAvatar: (id: number, ver = '') =>
+    '/api/v1/creators/' + id + '/avatar' + (ver ? '?v=' + encodeURIComponent(ver) : ''),
   video: (id: number) => call<Video>('/api/v1/videos/' + id),
   // SSE is the live channel; this bounded snapshot is the fallback when the
   // browser cannot keep an EventSource open (proxies, sleep/resume).

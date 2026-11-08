@@ -6,6 +6,8 @@ import { friendlyError } from '../errors'
 import CreatorPicker from '../components/CreatorPicker.vue'
 import { toast } from '../toast'
 import { uploadState } from '../uploadState'
+import { confirmDialog, hasOpenDialog } from '../dialog'
+import { lockBodyScroll, unlockBodyScroll } from '../scrollLock'
 import { UploadCloud, Link2, X, Video, LoaderCircle } from '@lucide/vue'
 
 const props = defineProps<{ open: boolean }>()
@@ -109,10 +111,10 @@ watch(urlSource, (value) => {
 })
 
 function lockBody() {
-  document.body.style.overflow = 'hidden'
+  lockBodyScroll()
 }
 function unlockBody() {
-  document.body.style.overflow = ''
+  unlockBodyScroll()
 }
 function revokeCover() {
   if (coverPreview.value) URL.revokeObjectURL(coverPreview.value)
@@ -135,6 +137,9 @@ function focusableInDrawer(): HTMLElement[] {
 
 function onKeydown(ev: KeyboardEvent) {
   if (!props.open) return
+  // A confirmation dialog owns Escape and Tab while it is open; forwarding the
+  // same key here would close the drawer underneath it.
+  if (hasOpenDialog()) return
   if (ev.key === 'Escape') {
     ev.preventDefault()
     requestClose()
@@ -169,7 +174,7 @@ function onBeforeUnload(ev: BeforeUnloadEvent) {
   ev.returnValue = ''
 }
 
-function requestClose() {
+async function requestClose() {
   // A preview is a request, not a reason to trap the user in the drawer. Drop
   // its result (the sequence guard ignores the response) and close normally.
   if (previewing.value) {
@@ -179,7 +184,13 @@ function requestClose() {
     return
   }
   if (busy.value) {
-    if (!window.confirm('上传仍在进行。关闭窗口后会在后台继续，可从底部进度条重新打开；确定关闭？')) return
+    const close = await confirmDialog({
+      title: '上传仍在进行',
+      message: '关闭窗口后会在后台继续，可从底部进度条重新打开。',
+      confirmText: '后台运行并关闭',
+      cancelText: '继续上传',
+    })
+    if (!close) return
     closedWhileBusy.value = true
   }
   emit('close')
@@ -688,9 +699,9 @@ async function submitPicked() {
           <span v-if="previewItems.length" class="muted">请勾选要归档的条目（{{ previewItems.length }} 条可选，单次最多 {{ PREVIEW_LIMIT }} 条）</span>
         </div>
         <ul v-if="previewItems.length" class="preview">
-          <li v-for="(item, i) in previewItems" :key="item.part_id + '-' + item.page_no">
+          <li v-for="(item, i) in previewItems" :key="item.part_id + '-' + item.page_no" :class="{ picked: picked.includes(i) }">
             <label class="pick">
-              <input type="checkbox" :checked="picked.includes(i)" :disabled="busy" @change="togglePick(i)" />
+              <input class="check-input" type="checkbox" :checked="picked.includes(i)" :disabled="busy" @change="togglePick(i)" />
               <img v-if="item.cover_url" class="preview-cover" :src="item.cover_url" alt="" loading="lazy" referrerpolicy="no-referrer" />
               <span class="ptitle">{{ item.title }}<span v-if="item.part_title"> · {{ item.part_title }}</span></span>
               <span class="muted">{{ fmtSeconds(item.duration_sec) }}</span>
@@ -775,9 +786,10 @@ progress { width: 100%; height: 7px; }
 .file-info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .resume { color: var(--warn); font-size: 12px; }
 .preview { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 260px; overflow: auto; }
-.preview li { border: 1px solid var(--line); border-radius: 9px; padding: 7px 10px; background: rgba(255, 255, 255, .014); }
+.preview li { border: 1px solid var(--line); border-radius: 9px; padding: 7px 10px; background: rgba(255, 255, 255, .014); transition: border-color .16s, background .16s; }
+.preview li.picked { border-color: rgba(124, 150, 255, .48); background: rgba(124, 150, 255, .07); }
 .pick { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13px; }
-.pick input { width: auto; flex: none; }
+.pick .check-input { width: 18px; height: 18px; flex: none; }
 .preview-cover { width: 56px; height: 32px; object-fit: cover; border-radius: 5px; flex: none; }
 .ptitle { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 footer { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; padding-top: 4px; }

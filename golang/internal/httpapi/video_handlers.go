@@ -26,6 +26,26 @@ type creatorView struct {
 	VideoCount  int    `json:"video_count"`
 }
 
+// creatorStats are aggregate pipeline coverage counters for one creator. The
+// counts only include positive versions, matching the badges in the library
+// where 0 and NULL both mean "no asset for this track".
+type creatorStats struct {
+	DurationSec  int64 `json:"duration_sec"`
+	CCReady      int   `json:"cc_ready"`
+	ASRReady     int   `json:"asr_ready"`
+	IndexReady   int   `json:"index_ready"`
+	VisualReady  int   `json:"visual_ready"`
+	SummaryReady int   `json:"summary_ready"`
+}
+
+type creatorDetailView struct {
+	creatorView
+	CreatedAt      string       `json:"created_at"`
+	UpdatedAt      string       `json:"updated_at"`
+	LastArchivedAt *string      `json:"last_archived_at"`
+	Stats          creatorStats `json:"stats"`
+}
+
 type videoView struct {
 	ID              uint64  `json:"id"`
 	CreatorID       uint64  `json:"creator_id"`
@@ -150,6 +170,49 @@ func (s *Server) listCreators(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size, "video_total": videoTotal, "platforms": platforms})
 }
 
+func (s *Server) getCreator(c *gin.Context) {
+	ctx := c.Request.Context()
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		fail(c, http.StatusBadRequest, "bad_creator_id")
+		return
+	}
+
+	var v creatorDetailView
+	var lastArchived sql.NullString
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_key, c.space_url,
+		       c.created_at, c.updated_at,
+		       COUNT(v.id),
+		       COALESCE(SUM(v.duration_sec), 0),
+		       COALESCE(SUM(CASE WHEN v.cc_ver IS NOT NULL AND v.cc_ver > 0 THEN 1 ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN v.asr_ver IS NOT NULL AND v.asr_ver > 0 THEN 1 ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN v.norm_version > 0 THEN 1 ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN v.visual_ver IS NOT NULL AND v.visual_ver > 0 THEN 1 ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN v.summary_ver IS NOT NULL AND v.summary_ver > 0 THEN 1 ELSE 0 END), 0),
+		       MAX(v.created_at)
+		FROM creator c
+		LEFT JOIN video_item v ON v.creator_id = c.id
+		WHERE c.id = ?
+		GROUP BY c.id, c.platform, c.platform_uid, c.name, c.avatar_key, c.space_url, c.created_at, c.updated_at`, id).
+		Scan(&v.ID, &v.Platform, &v.PlatformUID, &v.Name, &v.AvatarKey, &v.SpaceURL,
+			&v.CreatedAt, &v.UpdatedAt, &v.VideoCount, &v.Stats.DurationSec,
+			&v.Stats.CCReady, &v.Stats.ASRReady, &v.Stats.IndexReady,
+			&v.Stats.VisualReady, &v.Stats.SummaryReady, &lastArchived); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			fail(c, http.StatusNotFound, "creator_not_found")
+			return
+		}
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+	if lastArchived.Valid {
+		value := lastArchived.String
+		v.LastArchivedAt = &value
+	}
+	c.JSON(http.StatusOK, v)
+}
+
 func (s *Server) listVideos(c *gin.Context) {
 	ctx := c.Request.Context()
 
@@ -229,6 +292,10 @@ func (s *Server) listVideos(c *gin.Context) {
 		order = "v.updated_at DESC, v.id DESC"
 	case "title":
 		order = "v.title ASC, v.id DESC"
+	case "published":
+		// Creator pages read chronologically; NULL pub_time sorts last so local
+		// uploads without platform metadata stay at the end instead of leading.
+		order = "v.pub_time IS NULL, v.pub_time DESC, v.id DESC"
 	}
 
 	rows, err := s.db.QueryContext(ctx,
@@ -302,6 +369,42 @@ func (s *Server) getCover(c *gin.Context) {
 	// Covers are immutable per media generation; a short private cache is enough
 	// to avoid a second S3 round-trip on the same render without leaking across
 	// users through a shared proxy.
+	c.Data(http.StatusOK, "image/webp", raw)
+}
+
+// getCreatorAvatar streams the archived creator avatar through the same
+// cookie-authenticated path as covers; a missing avatar is a normal empty state
+// for creators first seen through a video URL before MEDIA stored one.
+func (s *Server) getCreatorAvatar(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		fail(c, http.StatusBadRequest, "bad_creator_id")
+		return
+	}
+	ctx := c.Request.Context()
+	var key string
+	if err := s.db.QueryRowContext(ctx, "SELECT avatar_key FROM creator WHERE id = ?", id).Scan(&key); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			fail(c, http.StatusNotFound, "creator_not_found")
+		} else {
+			fail(c, http.StatusInternalServerError, "db_error")
+		}
+		return
+	}
+	if key == "" {
+		fail(c, http.StatusNotFound, "not_found")
+		return
+	}
+	c.Header("Cache-Control", "private, max-age=300")
+	raw, err := s.blob.GetBytes(ctx, s.blob.Perm, key)
+	if err != nil {
+		if blob.IsNotFound(err) {
+			fail(c, http.StatusNotFound, "not_found")
+		} else {
+			fail(c, http.StatusBadGateway, "storage_error")
+		}
+		return
+	}
 	c.Data(http.StatusOK, "image/webp", raw)
 }
 

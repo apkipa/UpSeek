@@ -8,9 +8,11 @@ name: upseek
 #   4) deploy.resources 资源上限按服务画像逐项配置；
 #   5) mysql:8.0 / redis:7-alpine 为浮动轨道 tag，是否 pin 到不可变版本待决策。
 services:
+  # 中间件不设自动重启：WSL 实例会因任何访问 \\wsl.localhost 或 wsl.exe 的进程被拉起，
+  # unless-stopped 会让 9 个服务在每次拉起时静默恢复；启动统一走 `docker compose up -d`。
   mysql:
     image: mysql:8.4.13
-    restart: unless-stopped
+    restart: "no"
     command: --character-set-server=utf8mb4 --collation-server=utf8mb4_0900_ai_ci
     environment:
       MYSQL_ROOT_PASSWORD: upseek  # TODO(2): 明文 dev 凭据，出 git
@@ -28,7 +30,7 @@ services:
   redis-core:
     image: redis:8.8-alpine
     command: redis-server --maxmemory 256mb --maxmemory-policy noeviction
-    restart: unless-stopped
+    restart: "no"
     ports: ["6380:6379"]
     # TODO: 评估移除本卷——它只用于 Redis 重启后保住会话（upseek:sess:*）；
     # 若不介意 Redis 重启时全员重登，可去掉持久化，与 redis-cache 一样纯内存。
@@ -43,7 +45,7 @@ services:
     image: redis:8.8-alpine
     # save "" + appendonly no：纯缓存不持久化，重启即冷缓存
     command: redis-server --save "" --appendonly no --maxmemory 512mb --maxmemory-policy allkeys-lru
-    restart: unless-stopped
+    restart: "no"
     ports: ["6381:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -53,7 +55,7 @@ services:
 
   qdrant:
     image: qdrant/qdrant:v1.20.0
-    restart: unless-stopped
+    restart: "no"
     ports: ["6333:6333", "6334:6334"]
     volumes: [qdrant_data:/qdrant/storage]
     healthcheck:
@@ -64,19 +66,25 @@ services:
 
   seaweedfs:
     image: chrislusf/seaweedfs:4.48
+    # -master.peers=none 声明单 master。不写则 isSingleMaster=false，raft 走正常选举，
+    # 单节点必须等满 -electionTimeout（默认 10s）才成为 leader，期间 filer/S3 一律拿到
+    # "raft.Server: Not current leader"，冷启动因此多花约 15s。
     command: >-
       server -dir=/data -filer -filer.port=8888
       -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json
-      -ip=seaweedfs -volume.max=100
+      -ip=seaweedfs -volume.max=100 -master.peers=none
     # 卷按 (collection,ttl,replication) 严格分类，PUT/Multipart 会申请不同卷类；
     # 默认 max=8 一次组合分裂即耗尽 → "No writable volumes"。槽位惰性分配，放宽到 100。
-    restart: unless-stopped
+    restart: "no"
     ports: ["9333:9333", "8080:8080", "8888:8888", "8333:8333"]  # TODO(1): 0.0.0.0 暴露，改 127.0.0.1 绑定
     volumes:
       - seaweed_data:/data
       - ./deploy/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro  # TODO(2)(3): 明文凭据单 god 身份，拆 app/admin 并出 git
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9333/cluster/status >/dev/null 2>&1 || exit 1"]
+      # 8333 是 weed server 启动链的最后一环（master raft 就绪 → filer → S3），
+      # 探 9333 会在 raft 选主完成前就报 healthy，s3-init 随后抢跑并失败。
+      # S3 是签名端点，未签名请求一律 403，所以用 TCP 探测而非 HTTP 状态码。
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8333"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -89,7 +97,7 @@ services:
     command: admin -master=seaweedfs:9333 -adminPassword=upseek -ip=0.0.0.0 -dataDir=/data
     ports: ["23646:23646"]
     volumes: [seaweed_admin:/data]
-    restart: unless-stopped
+    restart: "no"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:23646/ >/dev/null 2>&1 || exit 1"]
       interval: 5s
@@ -101,7 +109,7 @@ services:
     depends_on:
       seaweedfs-admin: {condition: service_healthy}
     command: worker -admin=seaweedfs-admin:23646 -jobType=all
-    restart: unless-stopped
+    restart: "no"
 
   # 一次性初始化：建 Bucket + 挂 Lifecycle 规则
   s3-init:
@@ -135,7 +143,7 @@ services:
     image: apache/rocketmq:5.5.0
     user: root  # 同 rmqbroker：logs 卷挂载点 root:root，rocketmq 用户写不进日志
     command: sh mqnamesrv
-    restart: unless-stopped
+    restart: "no"
     ports: ["9876:9876"]
     volumes: [rmq_namesrv_logs:/home/rocketmq/logs]
     healthcheck:
@@ -151,7 +159,7 @@ services:
     depends_on:
       rmqnamesrv: {condition: service_healthy}
     command: sh mqbroker -n rmqnamesrv:9876 -c /home/rocketmq/broker.conf --enable-proxy
-    restart: unless-stopped
+    restart: "no"
     ports: ["10909:10909", "10911:10911", "8081:8081"]
     volumes:
       - rmq_broker_logs:/home/rocketmq/logs
@@ -163,6 +171,20 @@ services:
       timeout: 5s
       retries: 30
   # 5.x gRPC POP(SimpleConsumer) 入口由 broker 内嵌 proxy 提供（--enable-proxy，:8081）
+
+  # 一次性初始化：业务 topic、DELAY retry topic、订阅组、六个 %DLQ% 死信 topic。
+  # local mode 的 gRPC 消费者不会自动建组，DLQ 消费者启动时一次订阅全部死信 topic。
+  rocketmq-init:
+    image: apache/rocketmq:5.5.0
+    user: root  # mqadmin 会在 /home/rocketmq/logs 写日志
+    # broker.conf 通告 127.0.0.1:10911，共享 broker 网络命名空间才能连上它。
+    network_mode: "service:rmqbroker"
+    depends_on:
+      rmqbroker: {condition: service_healthy}
+    entrypoint: ["/bin/sh", "/etc/rocketmq/init.sh"]
+    volumes:
+      - ./deploy/rocketmq/init.sh:/etc/rocketmq/init.sh:ro
+    restart: "no"
 
 volumes:
   mysql_data:

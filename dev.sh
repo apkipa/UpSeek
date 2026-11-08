@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# UpSeek 本地一键启动：compose 中间件 -> ASR/视觉推理 -> Go 后端 -> Vite。
+# Ctrl+C 按启动的逆序停止；默认连 compose 中间件一起 stop（--keep-infra 可保留）。
+set -Eeuo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+COMPOSE=(docker compose)
+PIDS=()
+LAST_PID=""
+COMPOSE_STARTED=0
+KEEP_INFRA=0
+SHUTTING_DOWN=0
+
+INFRA=1
+INFERENCE=1
+FRONTEND=1
+
+usage() {
+  cat <<'EOF'
+Usage: ./dev.sh [options]
+
+启动顺序：compose 中间件 -> ASR/视觉推理 -> Go 后端 -> Vite。
+Ctrl+C 停止所有应用进程；默认随后执行 docker compose stop。
+
+Options:
+  --no-infra       中间件已在运行：跳过 compose 的启动与停止
+  --no-inference   跳过 ASR/视觉推理（只调 UI 或无 GPU 时）
+  --no-frontend    不启动 Vite
+  --keep-infra     Ctrl+C 时保留 compose 中间件
+  -h, --help       显示本帮助
+EOF
+}
+
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
+
+kill_tree() {
+  local pid="$1" sig="$2" child
+  [[ -n "$pid" ]] || return 0
+  while IFS= read -r child; do
+    [[ -n "$child" ]] && kill_tree "$child" "$sig"
+  done < <(pgrep -P "$pid" 2>/dev/null || true)
+  kill -s "$sig" "$pid" 2>/dev/null || true
+}
+
+cleanup() {
+  trap - EXIT INT TERM
+  (( SHUTTING_DOWN )) && return
+  if ((${#PIDS[@]} == 0)) && ((COMPOSE_STARTED == 0)); then
+    return
+  fi
+  SHUTTING_DOWN=1
+
+  if ((${#PIDS[@]})); then
+    printf '\n==> stopping app processes\n'
+    local i
+    for ((i = ${#PIDS[@]} - 1; i >= 0; i--)); do kill_tree "${PIDS[i]}" TERM; done
+    sleep 2
+    for ((i = ${#PIDS[@]} - 1; i >= 0; i--)); do kill_tree "${PIDS[i]}" KILL; done
+    for ((i = ${#PIDS[@]} - 1; i >= 0; i--)); do wait "${PIDS[i]}" 2>/dev/null || true; done
+  fi
+
+  if ((COMPOSE_STARTED && !KEEP_INFRA)); then
+    printf '==> stopping middleware\n'
+    "${COMPOSE[@]}" stop -t 10 >/dev/null 2>&1 || true
+  fi
+  printf '==> stopped\n'
+}
+
+on_signal() {
+  printf '\n==> interrupted\n'
+  exit 130
+}
+
+trap on_signal INT TERM
+trap cleanup EXIT
+
+port_in_use() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") >/dev/null 2>&1
+}
+
+check_port_free() {
+  local port="$1" what="$2"
+  if port_in_use "$port"; then
+    die "port $port 已被占用（$what）；先停掉已有实例，或用 --no-* 跳过对应服务"
+  fi
+}
+
+wait_port() {
+  local port="$1" name="$2" timeout="${3:-180}" start=$SECONDS
+  printf '  waiting for %-12s :%s' "$name" "$port"
+  while ! port_in_use "$port"; do
+    if ((SECONDS - start >= timeout)); then
+      printf ' timeout\n'
+      return 1
+    fi
+    printf '.'
+    sleep 1
+  done
+  printf ' ok\n'
+}
+
+wait_init() {
+  local svc="$1" timeout="${2:-180}" start=$SECONDS cid state
+  printf '  waiting for %-12s init' "$svc"
+  while :; do
+    cid="$( "${COMPOSE[@]}" ps -a -q "$svc" 2>/dev/null || true )"
+    if [[ -n "$cid" ]]; then
+      state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$cid" 2>/dev/null || true)"
+      case "$state" in
+        "exited 0") printf ' ok\n'; return 0 ;;
+        exited*) printf ' failed (%s)\n' "$state"; "${COMPOSE[@]}" logs --tail=80 "$svc" || true; return 1 ;;
+      esac
+    fi
+    if ((SECONDS - start >= timeout)); then
+      printf ' timeout\n'
+      "${COMPOSE[@]}" logs --tail=80 "$svc" || true
+      return 1
+    fi
+    printf '.'
+    sleep 1
+  done
+}
+
+ensure_init() {
+  local svc="$1" timeout="${2:-180}"
+  if wait_init "$svc" "$timeout"; then return 0; fi
+  printf '  %-12s init failed; retrying once\n' "$svc"
+  "${COMPOSE[@]}" up -d --force-recreate "$svc" >/dev/null 2>&1 || return 1
+  wait_init "$svc" "$timeout"
+}
+
+start_service() {
+  local name="$1" dir="$2"
+  shift 2
+  ( cd "$dir" && exec "$@" ) \
+    > >(sed -u "s/^/[$name] /" >&2) 2>&1 &
+  LAST_PID=$!
+  PIDS+=("$LAST_PID")
+  printf '  %-9s pid %s\n' "$name" "$LAST_PID"
+}
+
+ensure_node() {
+  command -v npm >/dev/null && command -v node >/dev/null && return 0
+  local dir
+  for dir in "$HOME/.local/share/fnm/aliases/default/bin" "$HOME"/.nvm/versions/node/*/bin; do
+    if [[ -x "$dir/npm" && -x "$dir/node" ]]; then
+      PATH="$dir:$PATH"
+      export PATH
+      return 0
+    fi
+  done
+  return 1
+}
+
+service_alive() {
+  local pid="$1" state
+  kill -0 "$pid" 2>/dev/null || return 1
+  state="$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || true)"
+  [[ "$state" != Z ]]
+}
+
+wait_http() {
+  local name="$1" url="$2" pid="$3" timeout="$4" start=$SECONDS
+  printf '  waiting for %-9s %s' "$name" "$url"
+  while :; do
+    if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then
+      printf ' ok\n'
+      return 0
+    fi
+    if ! service_alive "$pid"; then
+      printf ' exited\n'
+      return 1
+    fi
+    if ((SECONDS - start >= timeout)); then
+      printf ' timeout\n'
+      return 1
+    fi
+    printf '.'
+    sleep 1
+  done
+}
+
+while (($#)); do
+  case "$1" in
+    --no-infra) INFRA=0 ;;
+    --no-inference) INFERENCE=0 ;;
+    --no-frontend) FRONTEND=0 ;;
+    --keep-infra) KEEP_INFRA=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option: $1" ;;
+  esac
+  shift
+done
+
+if ((!INFRA && KEEP_INFRA)); then
+  die "--keep-infra 只在启动 compose 时有意义"
+fi
+
+command -v curl >/dev/null || die "缺少 curl"
+command -v pgrep >/dev/null || die "缺少 pgrep（procps）"
+command -v go >/dev/null || die "缺少 go"
+if ((INFERENCE)); then
+  command -v uv >/dev/null || die "缺少 uv"
+fi
+if ((INFRA)); then
+  command -v docker >/dev/null || die "缺少 docker"
+  "${COMPOSE[@]}" version >/dev/null 2>&1 || die "docker compose 不可用"
+fi
+if ((FRONTEND)); then
+  ensure_node || die "缺少 node/npm（已尝试 PATH、fnm 默认版本、nvm 版本目录）"
+fi
+
+check_port_free 8090 backend
+((INFERENCE)) && check_port_free 8101 ASR
+((INFERENCE)) && check_port_free 8102 visual
+((FRONTEND)) && check_port_free 5173 frontend
+
+if ((INFRA)); then
+  printf '==> starting middleware\n'
+  COMPOSE_STARTED=1
+  "${COMPOSE[@]}" up -d
+  wait_port 3307 mysql || die "mysql 未就绪"
+  wait_port 6380 redis-core || die "redis-core 未就绪"
+  wait_port 6381 redis-cache || die "redis-cache 未就绪"
+  wait_port 6333 qdrant || die "qdrant 未就绪"
+  wait_port 8333 seaweedfs || die "seaweedfs 未就绪"
+  wait_port 8081 rocketmq || die "rocketmq 未就绪"
+  ensure_init s3-init || die "s3-init 失败"
+  ensure_init rocketmq-init || die "rocketmq-init 失败"
+fi
+
+if ((INFERENCE)); then
+  if [[ ! -x "$ROOT/python/.venv/bin/python" ]]; then
+    printf '==> syncing python environment\n'
+    ( cd "$ROOT/python" && uv sync )
+  fi
+
+  printf '==> starting inference\n'
+  start_service asr "$ROOT/python" uv run --no-sync python -m upseek_inference.serve asr --port 8101
+  asr_pid=$LAST_PID
+  start_service visual "$ROOT/python" uv run --no-sync python -m upseek_inference.serve visual --port 8102
+  visual_pid=$LAST_PID
+
+  wait_http asr http://127.0.0.1:8101/readyz "$asr_pid" 600 || die "ASR 未就绪"
+  wait_http visual http://127.0.0.1:8102/readyz "$visual_pid" 600 || die "视觉服务未就绪"
+fi
+
+printf '==> building backend\n'
+( cd "$ROOT/golang" && go build -o upseek ./cmd/upseek )
+start_service backend "$ROOT/golang" ./upseek
+backend_pid=$LAST_PID
+wait_http backend http://127.0.0.1:8090/readyz "$backend_pid" 120 || die "后端未就绪"
+
+if ((FRONTEND)); then
+  if [[ ! -d "$ROOT/frontend/node_modules" ]]; then
+    printf '==> installing frontend dependencies\n'
+    ( cd "$ROOT/frontend" && npm ci )
+  fi
+  printf '==> starting frontend\n'
+  start_service frontend "$ROOT/frontend" npm run dev -- --host 127.0.0.1
+  frontend_pid=$LAST_PID
+  wait_http frontend http://127.0.0.1:5173/ "$frontend_pid" 120 || die "前端未就绪"
+fi
+
+printf '\n==> all services ready\n'
+if ((FRONTEND)); then
+  printf '    frontend  http://127.0.0.1:5173\n'
+fi
+printf '    backend   http://127.0.0.1:8090\n'
+if ((INFERENCE)); then
+  printf '    asr       http://127.0.0.1:8101\n'
+  printf '    visual    http://127.0.0.1:8102\n'
+fi
+printf '    Ctrl+C stops all services\n'
+
+wait -n "${PIDS[@]}" || true
+printf '\n==> a service exited; shutting down the rest\n'
+exit 1

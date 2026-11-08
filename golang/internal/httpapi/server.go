@@ -85,6 +85,8 @@ func (s *Server) Router() *gin.Engine {
 	authed.POST("/auth/password", s.changePassword)
 	authed.POST("/auth/sessions/revoke-others", s.revokeOtherSessions)
 	authed.GET("/creators", s.requireRole("VIEWER"), s.listCreators)
+	authed.GET("/creators/:id", s.requireRole("VIEWER"), s.getCreator)
+	authed.GET("/creators/:id/avatar", s.requireRole("VIEWER"), s.getCreatorAvatar)
 	authed.GET("/videos", s.requireRole("VIEWER"), s.listVideos)
 	authed.GET("/videos/:id", s.requireRole("VIEWER"), s.getVideo)
 	authed.GET("/videos/:id/cover", s.requireRole("VIEWER"), s.getCover)

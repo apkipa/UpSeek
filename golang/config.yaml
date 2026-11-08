@@ -1,0 +1,51 @@
+# UpSeek backend bootstrap configuration.
+#
+# Precedence: built-in defaults < this file < environment variables.
+# Runtime knobs (AI providers, credentials, rate limits, search tuning, retention)
+# live in the sys_config table and are intentionally absent here.
+#
+# This checked-in file contains local development defaults only. For a real
+# deployment point UPSEEK_CONFIG at a deployment-owned file (outside the repo)
+# or override secrets with environment variables; do not commit real credentials.
+http:
+  addr: ":8090"
+
+mysql:
+  dsn: "root:upseek@tcp(127.0.0.1:3307)/upseek?parseTime=true&charset=utf8mb4&collation=utf8mb4_0900_ai_ci&loc=Local"
+
+redis:
+  core_addr: "127.0.0.1:6380"
+  cache_addr: "127.0.0.1:6381"
+
+s3:
+  endpoint: "http://127.0.0.1:8333"
+  access_key: "upseek"
+  secret_key: "upseeksecret"
+  region: "us-east-1"
+  perm_bucket: "upseek-perm"
+  tmp_bucket: "upseek-tmp"
+
+qdrant:
+  url: "http://127.0.0.1:6333"
+
+bleve:
+  root: "./data/bleve"
+
+ytdlp: "yt-dlp"
+
+mq:
+  endpoint: "127.0.0.1:8081"
+  access_key: ""
+  secret_key: ""
+
+dispatch:
+  # Explicit single-process dev escape hatch. It has no delayed-retry topic,
+  # DLQ takeover, or cross-process leases; never enable it for deployment.
+  in_process: false
+
+admin:
+  username: "admin"
+  password: "admin"
+
+session:
+  ttl: "168h"
