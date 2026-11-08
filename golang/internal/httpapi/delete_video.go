@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"upseek/internal/db"
 	"upseek/internal/tasks"
 )
 
@@ -78,6 +79,10 @@ func (s *Server) deleteVideo(c *gin.Context) {
 		}
 	}
 
+	if err := db.DeleteVideoTags(ctx, tx, videoID); err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM video_task WHERE video_item_id = ?", videoID); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return

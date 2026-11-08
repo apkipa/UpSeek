@@ -156,6 +156,11 @@ func BatchUpdate(index bleve.Index, videoID uint64, docs []Doc, removeTracks []s
 	return index.Batch(b)
 }
 
+// MetaTrack marks the recall-only document holding one video's title text.
+// It shares the g1/g2/g3 n-gram fields with the subtitle tracks, so the same
+// positional tokenizer serves both.
+const MetaTrack = "meta"
+
 func DocumentID(videoID uint64, track string) string {
 	return fmt.Sprintf("%d:%s", videoID, track)
 }

@@ -9,7 +9,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -319,24 +318,27 @@ func wavFile(pcm []byte) []byte {
 
 // hotwords mirrors §4.2: creator name plus short tags, never long text.
 func (d *Dispatcher) hotwords(ctx context.Context, creatorID, videoID uint64) []string {
-	var (
-		name string
-		tags []byte
-	)
+	var name string
 	_ = d.db.QueryRowContext(ctx, "SELECT name FROM creator WHERE id = ?", creatorID).Scan(&name)
-	_ = d.db.QueryRowContext(ctx, "SELECT tags_json FROM video_item WHERE id = ?", videoID).Scan(&tags)
 
 	out := make([]string, 0, 8)
 	if name != "" {
 		out = append(out, name)
 	}
-	var list []string
-	if len(tags) > 0 && json.Unmarshal(tags, &list) == nil {
-		for _, t := range list {
-			t = strings.TrimSpace(t)
-			if t != "" && utf8.RuneCountInString(t) <= 15 {
-				out = append(out, t)
-			}
+	// video_tag already holds trimmed, de-duplicated tags, so only the length
+	// ceiling from §4.2 is left to apply.
+	rows, err := d.db.QueryContext(ctx, "SELECT tag_raw FROM video_tag WHERE video_item_id = ? ORDER BY tag_norm", videoID)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var tag string
+		if rows.Scan(&tag) != nil {
+			continue
+		}
+		if tag != "" && utf8.RuneCountInString(tag) <= 15 {
+			out = append(out, tag)
 		}
 	}
 	return out

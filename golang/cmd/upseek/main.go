@@ -193,6 +193,11 @@ func main() {
 	cancelCache()
 
 	searchSvc := search.NewService(idx, database, storage, cache, cfgStore)
+	if n, err := searchSvc.SyncMeta(ctx); err != nil {
+		log.Printf("meta index sync: %v", err)
+	} else if n > 0 {
+		log.Printf("meta index rebuilt: %d", n)
+	}
 	visualSvc := search.NewVisualService(vectors, database, cache, cfgStore, 4000)
 
 	sessions := auth.NewSessions(core, cfg.SessionTTL)

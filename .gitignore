@@ -19,6 +19,8 @@ python/testdata/*.webp
 /golang/*.test
 /golang/coverage.out
 /golang/data/
+/golang/tmp/
+/golang/build-errors.log
 
 # Frontend dependencies/build output
 /frontend/node_modules/

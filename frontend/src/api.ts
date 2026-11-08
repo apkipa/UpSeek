@@ -41,6 +41,11 @@ export interface CreatorDetail extends Creator {
   stats: CreatorStats
 }
 
+export interface TagCount {
+  tag: string
+  count: number
+}
+
 export interface Video {
   id: number
   creator_id: number
@@ -56,7 +61,7 @@ export interface Video {
   cover_key: string
   source_url: string
   description: string | null
-  tags_json: string | null
+  tags?: string[]
   pub_time: string | null
   created_at: string
   updated_at: string
@@ -273,7 +278,7 @@ export const api = {
   revokeOtherSessions: () =>
     call<{ ok: boolean; revoked_sessions: number }>('/api/v1/auth/sessions/revoke-others', { method: 'POST' }),
 
-  videos: (params: { page?: number; size?: number; creatorId?: number; q?: string; status?: string; platform?: string; sort?: string } = {}) => {
+  videos: (params: { page?: number; size?: number; creatorId?: number; q?: string; status?: string; platform?: string; sort?: string; tags?: string[] } = {}) => {
     const query = new URLSearchParams({
       page: String(params.page ?? 1),
       size: String(params.size ?? 20),
@@ -283,7 +288,16 @@ export const api = {
     if (params.status) query.set('status', params.status)
     if (params.platform) query.set('platform', params.platform)
     if (params.sort) query.set('sort', params.sort)
+    // Repeated ?tag= values are ANDed by the server.
+    for (const tag of params.tags ?? []) {
+      if (tag.trim()) query.append('tag', tag.trim())
+    }
     return call<Paged<Video>>('/api/v1/videos?' + query.toString())
+  },
+  tags: (params: { q?: string; limit?: number } = {}) => {
+    const query = new URLSearchParams({ limit: String(params.limit ?? 50) })
+    if (params.q?.trim()) query.set('q', params.q.trim())
+    return call<{ items: TagCount[] }>('/api/v1/tags?' + query.toString())
   },
   creators: (params: { page?: number; size?: number; q?: string } = {}) => {
     const query = new URLSearchParams({

@@ -14,6 +14,8 @@ SHUTTING_DOWN=0
 INFRA=1
 INFERENCE=1
 FRONTEND=1
+RELOAD=1
+AIR_BIN=""
 
 usage() {
   cat <<'EOF'
@@ -26,6 +28,7 @@ Options:
   --no-infra       中间件已在运行：跳过 compose 的启动与停止
   --no-inference   跳过 ASR/视觉推理（只调 UI 或无 GPU 时）
   --no-frontend    不启动 Vite
+  --no-reload      Go 后端改回「构建一次再运行」（默认用 air 热重载）
   --keep-infra     Ctrl+C 时保留 compose 中间件
   -h, --help       显示本帮助
 EOF
@@ -188,6 +191,8 @@ while (($#)); do
     --no-infra) INFRA=0 ;;
     --no-inference) INFERENCE=0 ;;
     --no-frontend) FRONTEND=0 ;;
+    --reload) RELOAD=1 ;;
+    --no-reload) RELOAD=0 ;;
     --keep-infra) KEEP_INFRA=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "unknown option: $1" ;;
@@ -202,6 +207,17 @@ fi
 command -v curl >/dev/null || die "缺少 curl"
 command -v pgrep >/dev/null || die "缺少 pgrep（procps）"
 command -v go >/dev/null || die "缺少 go"
+if ((RELOAD)); then
+  if command -v air >/dev/null; then
+    AIR_BIN="$(command -v air)"
+  elif [[ -x "$HOME/go/bin/air" ]]; then
+    AIR_BIN="$HOME/go/bin/air"
+  else
+    # 热重载是默认路径，但装不上 air 不该让整个启动失败。
+    printf 'warning: 未找到 air，后端改为构建一次再运行；安装：go install github.com/air-verse/air@latest\n' >&2
+    RELOAD=0
+  fi
+fi
 if ((INFERENCE)); then
   command -v uv >/dev/null || die "缺少 uv"
 fi
@@ -248,9 +264,14 @@ if ((INFERENCE)); then
   wait_http visual http://127.0.0.1:8102/readyz "$visual_pid" 600 || die "视觉服务未就绪"
 fi
 
-printf '==> building backend\n'
-( cd "$ROOT/golang" && go build -o upseek ./cmd/upseek )
-start_service backend "$ROOT/golang" ./upseek
+if ((RELOAD)); then
+  printf '==> starting backend (air, live reload)\n'
+  start_service backend "$ROOT/golang" "$AIR_BIN" -c .air.toml
+else
+  printf '==> building backend\n'
+  ( cd "$ROOT/golang" && go build -o upseek ./cmd/upseek )
+  start_service backend "$ROOT/golang" ./upseek
+fi
 backend_pid=$LAST_PID
 wait_http backend http://127.0.0.1:8090/readyz "$backend_pid" 120 || die "后端未就绪"
 

@@ -22,7 +22,9 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/go-sql-driver/mysql"
 
+	"upseek/internal/db"
 	"upseek/internal/orchestrator"
+	"upseek/internal/search"
 	"upseek/internal/tasks"
 )
 
@@ -165,27 +167,16 @@ func (s *Server) createVideo(c *gin.Context) {
 		partID = externalID
 	}
 
-	var (
-		desc any
-		tags any
-	)
+	var desc any
 	if req.Description != "" {
 		desc = req.Description
-	}
-	if len(req.Tags) > 0 {
-		raw, err := json.Marshal(req.Tags)
-		if err != nil {
-			fail(c, http.StatusBadRequest, "invalid_tags")
-			return
-		}
-		tags = string(raw)
 	}
 
 	sess := currentSession(c)
 	res, err := tx.ExecContext(ctx, `INSERT INTO video_item
-		(creator_id, external_id, part_id, page_no, ingest_mode, created_by, title, part_title, description, tags_json, source_url, cc_ver)
-		VALUES (?, ?, ?, ?, 'FILE_UPLOAD', ?, ?, ?, ?, ?, ?, 0)`,
-		creatorID, externalID, partID, pageNo, sess.UserID, req.Title, req.PartTitle, desc, tags, req.SourceURL)
+		(creator_id, external_id, part_id, page_no, ingest_mode, created_by, title, part_title, description, source_url, cc_ver)
+		VALUES (?, ?, ?, ?, 'FILE_UPLOAD', ?, ?, ?, ?, ?, 0)`,
+		creatorID, externalID, partID, pageNo, sess.UserID, req.Title, req.PartTitle, desc, req.SourceURL)
 	if err != nil {
 		var me *mysql.MySQLError
 		if errors.As(err, &me) && me.Number == 1062 {
@@ -198,6 +189,17 @@ func (s *Server) createVideo(c *gin.Context) {
 	videoID, err := res.LastInsertId()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+	if err := db.InsertVideoTags(ctx, tx, uint64(videoID), req.Tags); err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+	// Indexed before the commit: an orphan meta document is harmless (no row
+	// matches it), while a committed row without one would be unsearchable.
+	if err := s.search.IndexMeta(uint64(videoID), req.Title, req.PartTitle,
+		search.Meta{CreatorID: creatorID, Platform: creatorPlatform}); err != nil {
+		fail(c, http.StatusInternalServerError, "search_error")
 		return
 	}
 

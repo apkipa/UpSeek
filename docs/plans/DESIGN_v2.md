@@ -31,7 +31,7 @@
 前端（`frontend/`，`Vue 3 + TypeScript + Vite`；Tailwind CSS 与 shadcn-vue（shadcn 的 Vue 生态实现）为可选项，不强制）以“创作者与视频归档库”为主体工作台，包含三个核心视图。桌面侧边栏可折叠为 72px 纯图标轨道，折叠状态记忆在浏览器本地；≤760px 时改为顶部横向导航并隐藏折叠按钮。
 
 #### 视图一：归档库主页、创作者详情与视频详情视图（默认主视图）
-1. **左侧创作者导航栏**：按创作者账号（含开放平台标识，如 `bilibili`、`youtube`、`douyin`、`other`）浏览已归档视频列表及各轨状态徽标（`CC 字幕` / `ASR 转写` / `台词索引` / `画面索引` / `AI 导读`）。
+1. **筛选器弹窗（默认不占版面）**：归档库不再常驻左侧创作者栏，改由页面「筛选」按钮打开弹窗集中承载全部条件——创作者（按名称检索、分页，并可从每条直接跳到该创作者的站内主页）、标签（多选，AND 语义，输入时下拉联想）、平台、状态、排序与关键词；条目列表仍显示各轨状态徽标（`CC 字幕` / `ASR 转写` / `台词索引` / `画面索引` / `AI 导读`）。
 2. **创作者详情页**：从左侧创作者导航选中后的「创作者详情」入口，或视频详情中的创作者名进入（`#creator={id}`）。展示创作者头像（缺失或读取失败时回退为名称首字）、平台与 `platform_uid`、`space_url` 外链、归档视频数/总时长/最近归档时间，以及五轨产物覆盖计数（已完成数 / 归档视频数）；下方按发布时间倒序分页列出该创作者的归档视频，点击进入视频详情。返回归档库时保留原筛选条件与列表滚动位置。
 3. **视频归档详情页**：
    * **归档头部与流关联管理**：展示视频标题、创作者、外部源链接 `source_url`。**TODO（换文件/补传换源）**：对拉流受阻或待换源的已有条目补充上传本地音视频文件（复用条目 ID 发起媒体入口新派发）——需求保留、语义未定，本期不实现，开放问题见 §3.2 末。
@@ -229,7 +229,7 @@
 | :--- | :--- | :--- | :--- |
 | **`MEDIA`** | `FETCH_MEDIA`<br>(`CG_GO_MEDIA`)<br>或 HTTP `upload/*` | 拉取源站封面（入 `upseek-perm` `covers/{id}.webp`）、创作者头像（仅当 `creator.avatar_key` 为空时拉取转存 `avatars/{cid}.webp`）、原生 CC 字幕（若有则写 `content/{id}/cc.{task_id}.json`；CC 接口调用超时/错误码与媒体流失败同权置 `MEDIA` `FAILED`，重试或 `redo media` 时探测音视频对象已存在则跳过流下载、仅补拉 CC）及音视频分离流（`8MB Range` Multipart 写 `media/{id}/{audio,video}.m4s`） | 翻 `media_ver = task_id`；CC 拉到置 `cc_ver = task_id`、有凭据且平台明确为空置 `0`、未配凭据/无接口/疑似失效在首次判定留 `NULL`，已有 READY 的 `cc_ver` 重跑时保留旧值（管线终态后 `NULL` 与 `0` 前端均显示“无 CC”）；回填 `cover_key/avatar_key`；提拔 **`FRAMES`**、**`ASR`** |
 | **`FRAMES`** | `EXTRACT_FRAMES`<br>(`CG_GO_MEDIA`) | Cgo `libavcodec` 全量解码 `video.m4s`，$Y$ 平面 `64×64` 灰度 `MAD <= 3.0`（`MAX_GAP = 10s`）折叠静帧，存活关键帧与 `manifest.json` 写 `upseek-tmp` `items/{id}/frames/t{task_id}/`；上传合成流顺带 Stream Copy 剥离永久 `audio.m4s` 入 `upseek-perm`；`cover_key` 为空时取首张非黑屏帧生成封面 | 回填上传条目的 `duration_sec` 与兜底 `cover_key`；提拔 **`VISUAL`** |
-| **`ASR`** | `TRANSCRIBE_AUDIO`<br>(`CG_GO_ASR`) | 提取 `creator.name + tags_json` 短热词；若上传条目 `audio.m4s` 尚未剥出，先从 `video.m4s` 即时解复用音轨落 `upseek-tmp`；$\le 600\text{s}$ 单次调 Python ASR，`> 600\text{s}$ 按 §4.2 定长重叠切分、逐段转写并交接合并；非空终稿写 `upseek-perm` `content/{id}/asr.{task_id}.json`，无音轨/无语音不落盘 | 非空置 `asr_ver = task_id`，空轨置 `asr_ver = 0`（删旧对象）；提拔 **`INDEX`** |
+| **`ASR`** | `TRANSCRIBE_AUDIO`<br>(`CG_GO_ASR`) | 取 `creator.name + video_tag` 短热词；若上传条目 `audio.m4s` 尚未剥出，先从 `video.m4s` 即时解复用音轨落 `upseek-tmp`；$\le 600\text{s}$ 单次调 Python ASR，`> 600\text{s}$ 按 §4.2 定长重叠切分、逐段转写并交接合并；非空终稿写 `upseek-perm` `content/{id}/asr.{task_id}.json`，无音轨/无语音不落盘 | 非空置 `asr_ver = task_id`，空轨置 `asr_ver = 0`（删旧对象）；提拔 **`INDEX`** |
 | **`INDEX`** | `BUILD_INDEX`<br>(`CG_GO_INDEX`) | 按当前 `cc_ver` 与 `asr_ver` 读取 S3 字幕对象，字符归一化后在同一个 `bleve.Batch` 中写入非空轨文档（`"{id}:cc"` / `"{id}:asr"`）、删除空轨旧文档 | 置 `norm_version = CurrentNormVersion`，失效该视频 `SubtitleDoc` 缓存；若自动总结开启且 `VISUAL` 已 `DONE`，提拔 **`SUMMARY`** |
 | **`VISUAL`** | `EMBED_VISUAL`<br>(`CG_GO_VISUAL`) | 快照 `ai.visual.config` 激活条目入 `payload_json`；按 `batch_size` 调 `EmbeddingProvider` 编码存活帧（每批向量存 `upseek-tmp` `items/{id}/vec/t{task_id}/{batch}.bin`）；全批完成后在内存做 $\tau=0.96$ Medoid-Ball 聚簇与区间合并，执行 Qdrant 四步换代写入 `visual_frames_{space}` | 置 `visual_ver = task_id` 与 `visual_model = space`，后台删除 Qdrant 中 `visual_ver != 当前` 的旧代点；若自动总结开启且 `INDEX` 已 `DONE`，提拔 **`SUMMARY`** |
 | **`SUMMARY`** | `GENERATE_SUMMARY`<br>(`CG_GO_SUMMARY`) | 读取 `asr_ver` / `cc_ver` 字幕对象与视频标题/简介，调用 `ai.llm.config` 激活模型生成 `{"overall_summary", "chapters", "src_asr_ver", "src_cc_ver"}` 写入 `upseek-perm` `content/{id}/summary.{task_id}.json`（`speaker_map` 为 TODO） | 置 `summary_ver = task_id` |
@@ -276,7 +276,7 @@
 ### 4.2 听觉流：双轨字幕独立存储、长音频分段合并与锚点缓存
 
 1. **CC 与自建 ASR 双轨独立存储（不因有 CC 而跳过 ASR）**：
-   * 平台原生 CC 字幕无说话人标签且可能为歌词/注释轨；自建 ASR（`MOSS-Transcribe-Diarize 0.9B`）支持注入热词（取 `creator.name` + `video_item.tags_json` 中长度 $\le 15$ 的短标签，严禁塞入长简介）并产出说话人编号 `[S01]` 与毫秒级时间戳。
+   * 平台原生 CC 字幕无说话人标签且可能为歌词/注释轨；自建 ASR（`MOSS-Transcribe-Diarize 0.9B`）支持注入热词（取 `creator.name` + `video_tag` 中长度 $\le 15$ 的短标签，严禁塞入长简介）并产出说话人编号 `[S01]` 与毫秒级时间戳。
    * 两轨分别以不可变对象 `content/{id}/cc.{cc_ver}.json` 和 `content/{id}/asr.{asr_ver}.json` 存入 `upseek-perm`；无内容时置对应 `ver = 0`，空轨不落盘。
 2. **长音频（`> 600s`）定长重叠切分与接缝合并**：
    * **服务契约上限**：Python `/v1/asr/transcriptions` 接口单次音频时长上限为 **600 秒（10 分钟）**，超出返回 HTTP `413`。
@@ -396,9 +396,9 @@
 
 ## 6. 存储模型与接口契约规范（DDL & API Contracts）
 
-### 6.1 MySQL 8.4 完整建表 DDL（5 张表）
+### 6.1 MySQL 8.4 完整建表 DDL（6 张表）
 
-统一使用 `InnoDB` 与 `utf8mb4`（外部标识列使用 `utf8mb4_0900_bin` 区分大小写），不声明外键约束，引用完整性由应用层保证：
+统一使用 `InnoDB` 与 `utf8mb4`（外部标识列使用 `utf8mb4_0900_bin` 区分大小写），不声明外键约束，引用完整性由应用层保证。6 张表：`sys_user`、`creator`、`video_item`、`video_task`、`video_tag`（标签唯一存放处，供筛选与联想走索引，见 §6.1 末）、`sys_config`：
 
 ```sql
 -- 1. 系统用户表
@@ -441,7 +441,6 @@ CREATE TABLE video_item (
     title               VARCHAR(256)    NOT NULL COMMENT '视频主标题',
     part_title          VARCHAR(256)    NOT NULL DEFAULT '' COMMENT '当前分P子标题',
     description         TEXT            NULL     COMMENT '视频简介原文',
-    tags_json           JSON            NULL     COMMENT '视频标签数组，如 ["Redis","分布式锁"]',
     duration_sec        INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '分P时长(秒)',
     pub_time            DATETIME        NULL     COMMENT '视频发布时间',
     cover_key           VARCHAR(255)    NOT NULL DEFAULT '' COMMENT 'upseek-perm 封面对象 key',
@@ -487,6 +486,22 @@ CREATE TABLE sys_config (
     cfg_value  JSON         NOT NULL COMMENT '配置 JSON 值',
     updated_at DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     PRIMARY KEY (cfg_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- 6. 标签字典表（标签的唯一存放处，供筛选与联想走索引）
+-- 为什么不用 video_item 上的 JSON 列：数组元素无法在索引表达式里逐个 LOWER（LOWER
+-- 作用在数组上返回整段 JSON 文本），给 CAST(... AS ... ARRAY) 加 COLLATE 被 MySQL
+-- 拒绝（ERROR 1235），且 JSON 字符串按 utf8mb4_bin 比较，大小写敏感。故标签落到本表，
+-- video_item 不再保存标签副本。
+-- tag_norm 用 _0900_bin：若沿用表默认的 _ai_ci，比较时会再折一次重音与 ß
+-- （Straße 与 STRASSE 成为同一个标签），与写入方 db.InsertVideoTags 的规则冲突。
+CREATE TABLE video_tag (
+    video_item_id BIGINT UNSIGNED NOT NULL COMMENT '关联 video_item.id',
+    tag_raw       VARCHAR(128)    NOT NULL COMMENT '展示用原始标签',
+    tag_norm      VARCHAR(128)    CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL
+                                  COMMENT '小写规范形，二进制比较',
+    PRIMARY KEY (video_item_id, tag_norm),
+    KEY idx_tag_norm (tag_norm, tag_raw)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 ```
 
@@ -632,6 +647,8 @@ MEDIA 的 `cc_state` 是拉取时对“平台是否提供 CC”的观测结论�
   * `GET /api/v1/creators?page=&size=&q=`：按创作者聚合已归档视频数，**分页在服务端进行**（`page` 从 1 开始、越界夹到末页；`size` 1..100、默认 20；`q` 匹配名称或平台账号）；响应含 `items/total/page/size`，并附全局 `video_total` 与可选平台集合 `platforms`，供左侧导航展示总数与平台筛选，避免前端先拉全量再切片。
   * `GET /api/v1/creators/{id}`：返回创作者基础字段并附加 `created_at/updated_at/last_archived_at` 与聚合 `stats`（`duration_sec` 与 CC/ASR/台词索引/画面索引/AI 导读五项 ready 计数）；创作者不存在返回 `404 creator_not_found`，非法 ID 返回 `400 bad_creator_id`。详情页的视频列表复用 `GET /api/v1/videos?creator_id=&page=&size=&sort=published`（`pub_time` 倒序，缺失发布时间的本地上传排在最后）。
   * `GET /api/v1/creators/{id}/avatar?v={updated_at}`：按 `creator.avatar_key` 从 `upseek-perm` 读取 `image/webp`；未归档头像或对象不存在返回 `404`，存储故障返回 `502`。`v` 只作客户端缓存键；前端读取失败时回退名称首字。
+  * `GET /api/v1/tags?q=&limit=`：对 `video_tag` 按 `tag_norm` 分组返回 `{tag, count}`（`tag` 取同一规范形下的展示原样），按条目数降序、同数按 `tag_norm` 升序；`q` 对 `tag_norm` 做 `LIKE`（因此大小写不敏感）。供筛选器弹窗做标签联想（`limit` 1..200、默认 50；前端输入去抖 200ms 后按 `q` 请求，不在本地二次折叠，以保证大小写规则只有 `db.InsertVideoTags` 一处）。
+  * `GET /api/v1/videos` 的筛选参数：`tag` 可重复，每个值小写后以 `EXISTS (SELECT 1 FROM video_tag vt WHERE vt.video_item_id = v.id AND vt.tag_norm = ?)` 精确匹配一个标签（大小写不敏感，命中 `(video_item_id, tag_norm)` 主键前缀），多个值之间为 **AND**；`q` 同时匹配标题、分 P 与标签（标签走同一字典表的 `LIKE`）。标签只存在本表：`GET /api/v1/videos/{id}` 返回 `tags: string[]`（按 `tag_norm` 升序，无数量上限），列表接口不返回该字段以免每行一次查询。
 * **任务记录与产物重做 / 导读 / 下架接口（`MEMBER / ADMIN`，下架仅 `ADMIN`）**：
   * `GET /api/v1/tasks?page=&size=&video_item_id=`：按 `group_id` 聚合任务记录列表，**分页在服务端按 `group_id` 进行**（`page` 从 1 开始，`size` 1..100、默认 20；响应含 `items/total/page/size`），分页边界不得拆分任务组；记录状态取**成员聚合态**（有非终态成员=处理中、有 `FAILED` 且可重试=失败可重试、全终态=完成/取消；入口行仅标识操作目标，成员明细随行展开，并携带 Redis 实时进度 `progress/progress_text`）；
   * `GET /api/v1/tasks/{group_id}/logs?limit=`：读取任务组的执行阶段日志（Redis list，按时间正序返回；`limit` 默认 100、上限 200），用于任务中心展开日志面板；任务进度与日志均为运行过程态，不写入 MySQL 任务行；

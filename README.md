@@ -24,7 +24,7 @@
 # 浏览器打开 http://127.0.0.1:5173 ，默认账号 admin / admin
 ```
 
-`./dev.sh` 默认在 Ctrl+C 时逆序停止应用，并执行 `docker compose stop`；`--keep-infra` 保留中间件，`--no-infra` / `--no-inference` / `--no-frontend` 跳过对应段。手工启动、`config.yaml` 与环境变量覆盖、sys_config 里三个 AI provider 的写法、验收清单、重置与生产注意事项见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
+`./dev.sh` 默认在 Ctrl+C 时逆序停止应用，并执行 `docker compose stop`；`--keep-infra` 保留中间件，`--no-infra` / `--no-inference` / `--no-frontend` 跳过对应段。Go 后端默认由 `air` 热重载（`--no-reload` 关闭，跑入库管线时建议关闭）。手工启动、`config.yaml` 与环境变量覆盖、sys_config 里三个 AI provider 的写法、验收清单、重置与生产注意事项见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
 ## 状态
 

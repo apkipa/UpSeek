@@ -1,0 +1,28 @@
+#:schema https://json.schemastore.org/any.json
+#
+# 仅开发用：./dev.sh 默认用 air 驱动 Go 后端热重载（--no-reload 关闭）。
+# 二进制落到 ./tmp/ 而不是 ./upseek，避免覆盖手工构建产物。
+
+root = "."
+tmp_dir = "tmp"
+
+[build]
+  cmd = "go build -o ./tmp/upseek ./cmd/upseek"
+  entrypoint = ["./tmp/upseek"]
+  delay = 500
+  # data/ 里是 Bleve 索引，被监听会让索引写入反复触发重编译。
+  exclude_dir = ["tmp", "data", "vendor", "testdata"]
+  exclude_regex = ["_test.go"]
+  include_ext = ["go"]
+  # Bleve 对 ./data/bleve 持有独占文件锁，8090 端口也必须先释放：
+  # 让旧进程收到 SIGINT 后最多 3s 优雅退出（main 用 signal.NotifyContext）。
+  send_interrupt = true
+  kill_delay = "3s"
+  stop_on_error = true
+  log = "build-errors.log"
+
+[log]
+  time = true
+
+[misc]
+  clean_on_exit = true

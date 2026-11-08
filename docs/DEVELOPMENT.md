@@ -121,7 +121,7 @@ UPSEEK_RETRY_TASK 必须是 message.type=DELAY 类型：出口限流遇到 429/-
 
 | 资源 | 创建方式 |
 |---|---|
-| MySQL 库与 5 张表 | compose 的 `MYSQL_DATABASE` + 后端启动时 `db.Migrate` 执行内嵌 `schema.sql` |
+| MySQL 库与 6 张表 | compose 的 `MYSQL_DATABASE` + 后端启动时 `db.Migrate` 执行内嵌 `schema.sql`；另有一次性迁移：删旧的 `idx_tags` 多值索引、把 `video_item.tags_json` 搬进 `video_tag` 后删列 |
 | 初始管理员 | `db.BootstrapAdmin`（用户表为空时写一条 ADMIN） |
 | `ai.visual/asr/llm.config` | 首次启动由 `providers.SeedDefaults` 写入默认值，已存在的行不覆盖 |
 | S3 两个桶与生命周期规则 | compose 的 `s3-init` 一次性任务 |
@@ -143,6 +143,7 @@ UPSEEK_RETRY_TASK 必须是 message.type=DELAY 类型：出口限流遇到 429/-
 - `--keep-infra`：Ctrl+C 保留中间件；默认会停止 compose 里的全部服务（包括脚本启动前已在运行的）。
 - `--no-infra`：中间件已由别的终端启动时跳过 compose。
 - `--no-inference` / `--no-frontend`：无 GPU 或只调一端时跳过对应段。
+- 后端默认用 `air` 热重载（改 `.go` 后自动重编译重启），需先 `go install github.com/air-verse/air@latest`；找不到 air 时自动回退为「构建一次再运行」。`--no-reload` 可强制回退——热重载会在保存时重启后端，**正在跑的入库任务会被打断**，跑管线时记得关掉。前端本来就由 Vite HMR 热更新；Python 推理不支持热重载，改代码要重启进程（权重离线加载，`/readyz` 就绪前返回 503）。
 - 脚本会按需执行 `go build`、`uv sync`（仅缺 `.venv` 时）和 `npm ci`（仅缺 `node_modules` 时）。
 
 ### 手动启动后端

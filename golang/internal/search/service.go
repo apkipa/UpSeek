@@ -402,7 +402,7 @@ func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]sub
 
 // RemoveVideo drops both track documents and their cached SubtitleDocs.
 func (s *Service) RemoveVideo(ctx context.Context, videoID uint64) error {
-	for _, track := range []string{"cc", "asr"} {
+	for _, track := range []string{"cc", "asr", MetaTrack} {
 		if err := Remove(s.idx, videoID, track); err != nil {
 			return err
 		}
@@ -411,6 +411,117 @@ func (s *Service) RemoveVideo(ctx context.Context, videoID uint64) error {
 		}
 	}
 	return nil
+}
+
+// maxMetaIDs bounds one meta recall. A broader query returns a truncated set
+// rather than failing; the alternative is scanning video_item, which is what
+// the index exists to avoid.
+const maxMetaIDs = 20000
+
+// IndexMeta writes the recall-only document for one video. title and partTitle
+// are joined with NUL so a phrase can never match across that boundary.
+func (s *Service) IndexMeta(videoID uint64, title, partTitle string, m Meta) error {
+	text := Normalize(strings.TrimSpace(title))
+	if pt := strings.TrimSpace(partTitle); pt != "" {
+		text += "\x00" + Normalize(pt)
+	}
+	return Upsert(s.idx, Doc{VideoItemID: videoID, Track: MetaTrack, NormSeq: text}, m)
+}
+
+// RecallMeta returns the videos whose meta document contains every term as a
+// contiguous run: the same substring semantics LIKE had. Phrase queries are
+// exact here because RuneNGramTokenizer stores one position per rune offset,
+// whereas a plain OR of grams also matches scattered fragments.
+func (s *Service) RecallMeta(ctx context.Context, terms []string) ([]uint64, error) {
+	clause := make([]query.Query, 0, len(terms)+1)
+	for _, t := range terms {
+		r := []rune(t)
+		switch {
+		case len(r) == 0:
+			continue
+		case len(r) == 1:
+			q := bleve.NewTermQuery(string(r))
+			q.SetField("g1")
+			clause = append(clause, q)
+		case len(r) == 2:
+			clause = append(clause, bleve.NewPhraseQuery([]string{string(r)}, "g2"))
+		default:
+			grams := make([]string, 0, len(r)-2)
+			for i := 0; i+3 <= len(r); i++ {
+				grams = append(grams, string(r[i:i+3]))
+			}
+			clause = append(clause, bleve.NewPhraseQuery(grams, "g3"))
+		}
+	}
+	if len(clause) == 0 {
+		return nil, nil
+	}
+	track := bleve.NewTermQuery(MetaTrack)
+	track.SetField("track")
+	req := bleve.NewSearchRequestOptions(bleve.NewConjunctionQuery(append(clause, track)...), maxMetaIDs, 0, false)
+	res, err := s.idx.SearchInContext(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]uint64, 0, len(res.Hits))
+	for _, h := range res.Hits {
+		parts := strings.SplitN(h.ID, ":", 2)
+		if len(parts) != 2 || parts[1] != MetaTrack {
+			continue
+		}
+		var id uint64
+		if _, err := fmt.Sscanf(parts[0], "%d", &id); err == nil {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+// SyncMeta repairs the meta documents when their count drifts from video_item:
+// fresh index, restored backup, or an ingest whose index write failed. The
+// subtitle rebuild only covers rows that have transcript tracks, so items
+// without subtitles would otherwise stay unsearchable.
+func (s *Service) SyncMeta(ctx context.Context) (int, error) {
+	var rows int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM video_item").Scan(&rows); err != nil {
+		return 0, err
+	}
+	track := bleve.NewTermQuery(MetaTrack)
+	track.SetField("track")
+	res, err := s.idx.SearchInContext(ctx, bleve.NewSearchRequestOptions(track, 0, 0, false))
+	if err != nil {
+		return 0, err
+	}
+	if int(res.Total) == rows {
+		return 0, nil
+	}
+	rs, err := s.db.QueryContext(ctx,
+		`SELECT v.id, v.title, v.part_title, v.creator_id, COALESCE(c.platform, ''),
+		        COALESCE(UNIX_TIMESTAMP(v.pub_time), 0)
+		   FROM video_item v LEFT JOIN creator c ON c.id = v.creator_id`)
+	if err != nil {
+		return 0, err
+	}
+	defer rs.Close()
+	n := 0
+	for rs.Next() {
+		var (
+			id        uint64
+			title     string
+			partTitle string
+			creatorID uint64
+			platform  string
+			pubTS     int64
+		)
+		if err := rs.Scan(&id, &title, &partTitle, &creatorID, &platform, &pubTS); err != nil {
+			return n, err
+		}
+		if err := s.IndexMeta(id, title, partTitle, Meta{CreatorID: creatorID, Platform: platform, PubTS: pubTS}); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, rs.Err()
 }
 
 func (s *Service) recall(ctx context.Context, terms []string, limit int, f Filters) ([]string, error) {

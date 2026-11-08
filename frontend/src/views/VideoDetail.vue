@@ -167,17 +167,7 @@ watch(
   },
 )
 
-const tagList = computed(() => {
-  const raw = video.value?.tags_json
-  if (!raw) return []
-  try {
-    const parsed = JSON.parse(raw)
-    if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === 'string').slice(0, 12)
-  } catch {
-    // fall through to a comma-separated legacy value
-  }
-  return raw.split(/[,\s]+/).filter(Boolean).slice(0, 12)
-})
+const tagList = computed(() => video.value?.tags ?? [])
 
 watch(
   () => snapshot.value?.summary_ver,

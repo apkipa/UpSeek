@@ -1,21 +1,19 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, type Component } from 'vue'
-import { api, fmtSeconds, type Creator, type Video } from '../api'
+import { api, fmtSeconds, type Video } from '../api'
 import VideoCover from '../components/VideoCover.vue'
+import FilterDialog, { type FilterState } from '../components/FilterDialog.vue'
 import { friendlyError } from '../errors'
-import { LibraryBig, Search, X, Users, UserRound, Clock3, CalendarDays, Upload, Link2, ChevronLeft, ChevronRight, Inbox, Captions, AudioLines, TextSearch, ScanSearch, Sparkles, Ban, Film, LoaderCircle, TriangleAlert } from '@lucide/vue'
+import { LibraryBig, Search, X, SlidersHorizontal, UserRound, Clock3, CalendarDays, Upload, Link2, ChevronLeft, ChevronRight, Inbox, Captions, AudioLines, TextSearch, ScanSearch, Sparkles, Ban, Film, LoaderCircle, TriangleAlert } from '@lucide/vue'
 
 const emit = defineEmits<{ open: [id: number]; openCreator: [id: number] }>()
 
 const PAGE_SIZE = 20
 const videos = ref<Video[]>([])
-const creators = ref<Creator[]>([])
-const creatorTotal = ref(0)
-const videoTotal = ref(0)
 const platformOptions = ref<string[]>([])
-const creatorLoading = ref(false)
-const creatorPage = ref(1)
+const filterOpen = ref(false)
 const selected = ref<number | null>(null)
+const tags = ref<string[]>([])
 const q = ref('')
 const status = ref('')
 const platform = ref('')
@@ -24,19 +22,29 @@ const loading = ref(true)
 const total = ref(0)
 const page = ref(1)
 const error = ref('')
-const creatorError = ref('')
 let loadSeq = 0
-let creatorSeq = 0
 let debounceTimer: number | undefined
 
 const platforms = computed(() => platformOptions.value)
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
-const creatorPageCount = computed(() => Math.max(1, Math.ceil(creatorTotal.value / PAGE_SIZE)))
-const hasFilters = computed(() => Boolean(q.value.trim() || status.value || platform.value || sort.value !== 'newest'))
+const hasFilters = computed(() =>
+  Boolean(q.value.trim() || status.value || platform.value || sort.value !== 'newest' || tags.value.length),
+)
+const filterCount = computed(
+  () => (q.value.trim() ? 1 : 0) + (status.value ? 1 : 0) + (platform.value ? 1 : 0) + (sort.value !== 'newest' ? 1 : 0) + tags.value.length + (selected.value ? 1 : 0),
+)
+const filterState = computed<FilterState>(() => ({
+  creatorId: selected.value,
+  q: q.value,
+  status: status.value,
+  platform: platform.value,
+  sort: sort.value,
+  tags: tags.value,
+}))
 const emptyText = computed(() => (hasFilters.value || selected.value ? '没有符合筛选条件的条目。' : '还没有归档条目。'))
 
 onMounted(() => {
-  void loadCreators()
+  void loadMeta()
   void load(1)
 })
 onUnmounted(() => {
@@ -46,39 +54,19 @@ onUnmounted(() => {
 // The shell keeps this view mounted with v-show, so a completed upload or a
 // deletion in the detail view would otherwise leave stale rows and counts.
 async function reload() {
-  await Promise.all([loadCreators(creatorPage.value), load(1)])
+  await Promise.all([loadMeta(), load(1)])
 }
 defineExpose({ reload })
 
-async function loadCreators(target = creatorPage.value) {
-  const seq = ++creatorSeq
-  creatorError.value = ''
-  creatorLoading.value = true
+// The creator list now lives in the filter dialog; the library only needs the
+// platform vocabulary for its own selects, which comes from the same endpoint.
+async function loadMeta() {
   try {
-    const res = await api.creators({ page: target, size: PAGE_SIZE })
-    if (seq !== creatorSeq) return
-    creators.value = res.items
-    creatorTotal.value = res.total
-    videoTotal.value = res.video_total
+    const res = await api.creators({ page: 1, size: 1 })
     platformOptions.value = res.platforms
-    creatorPage.value = res.page
-  } catch (e) {
-    // The video request below has its own error; keeping this separate prevents
-    // a successful reload from hiding a failed creator navigation.
-    if (seq !== creatorSeq) return
-    creatorError.value = friendlyError(e)
-  } finally {
-    if (seq === creatorSeq) creatorLoading.value = false
+  } catch {
+    // Platform options are optional; a failure must not block the video list.
   }
-}
-
-function retryCreators() {
-  void loadCreators(creatorPage.value)
-}
-
-function gotoCreatorPage(target: number) {
-  if (creatorLoading.value || target < 1 || target > creatorPageCount.value || target === creatorPage.value) return
-  void loadCreators(target)
 }
 
 async function load(target = page.value) {
@@ -94,6 +82,7 @@ async function load(target = page.value) {
       status: status.value,
       platform: platform.value,
       sort: sort.value,
+      tags: tags.value,
     })
     if (seq !== loadSeq) return
     videos.value = list.items
@@ -122,15 +111,28 @@ function clearFilters() {
   status.value = ''
   platform.value = ''
   sort.value = 'newest'
+  tags.value = []
   applyFilters()
 }
 
-function select(id: number | null) {
-  // Allow retrying the same filter after a failed request; otherwise the only
-  // way out of the empty error state is to pick a different creator.
-  if (selected.value === id && !error.value) return
-  selected.value = id
+function applyFilterState(next: FilterState) {
+  selected.value = next.creatorId
+  q.value = next.q
+  status.value = next.status
+  platform.value = next.platform
+  sort.value = next.sort
+  tags.value = [...next.tags]
+  filterOpen.value = false
+  // Applying replaces a pending debounce: the dialog's state is the new truth.
+  if (debounceTimer) window.clearTimeout(debounceTimer)
   void load(1)
+}
+
+// The dialog's creator rows link straight to the in-site creator page; the
+// filter itself stays untouched so the user can come back to it.
+function openCreatorFromDialog(id: number) {
+  filterOpen.value = false
+  emit('openCreator', id)
 }
 
 function gotoPage(target: number) {
@@ -155,10 +157,6 @@ function modeText(value: string): string {
 
 function modeIcon(value: string) {
   return value === 'URL_FETCH' ? Link2 : Upload
-}
-
-function creatorInitial(name: string): string {
-  return name.trim().slice(0, 1).toUpperCase() || '?'
 }
 
 // 0 and NULL both mean "this track has no asset" once the pipeline settles, so
@@ -203,43 +201,6 @@ function openCreatorDetail() {
 
 <template>
   <div class="library">
-    <aside class="nav" aria-label="创作者筛选">
-      <div class="nav-head"><Users :size="14" /><span>创作者</span><span class="nav-total">{{ creatorTotal }}</span></div>
-      <button class="creator" :class="{ active: selected === null }" @click="select(null)">
-        <span class="creator-avatar all-icon"><Users :size="15" /></span>
-        <span class="creator-copy"><span class="name">全部</span><span class="platform">所有创作者</span></span>
-        <span class="count">{{ videoTotal }}</span>
-      </button>
-      <button v-for="c in creators" :key="c.id" class="creator" :class="{ active: selected === c.id }" @click="select(c.id)">
-        <span class="creator-avatar">{{ creatorInitial(c.name) }}</span>
-        <span class="creator-copy"><span class="name">{{ c.name }}</span><span class="platform">{{ c.platform }}</span></span>
-        <span class="count">{{ c.video_count }}</span>
-      </button>
-      <div v-if="creatorPageCount > 1" class="nav-pager">
-        <button
-          type="button"
-          class="link"
-          :disabled="creatorLoading || creatorPage <= 1"
-          @click="gotoCreatorPage(creatorPage - 1)"
-        >
-          <ChevronLeft :size="14" />上一页
-        </button>
-        <span class="muted small">{{ creatorPage }} / {{ creatorPageCount }}</span>
-        <button
-          type="button"
-          class="link"
-          :disabled="creatorLoading || creatorPage >= creatorPageCount"
-          @click="gotoCreatorPage(creatorPage + 1)"
-        >
-          下一页<ChevronRight :size="14" />
-        </button>
-      </div>
-      <p v-if="creatorError" class="error small">
-        {{ creatorError }} <button class="link" @click="retryCreators">重试</button>
-      </p>
-      <p v-else-if="!creators.length && !loading" class="muted small">暂无创作者</p>
-    </aside>
-
     <section class="main">
       <header class="page-head">
         <div class="title">
@@ -262,23 +223,9 @@ function openCreatorDetail() {
           <Search :size="15" />
           <input v-model="q" placeholder="搜索标题、分 P" aria-label="搜索标题" @input="scheduleLoad" />
         </div>
-        <select v-model="status" aria-label="状态" @change="applyFilters">
-          <option value="">全部状态</option>
-          <option value="ready">已就绪</option>
-          <option value="processing">处理中</option>
-          <option value="failed">有失败</option>
-          <option value="cancelled">已取消</option>
-        </select>
-        <select v-model="platform" aria-label="平台" @change="applyFilters">
-          <option value="">全部平台</option>
-          <option v-for="p in platforms" :key="p" :value="p">{{ p }}</option>
-        </select>
-        <select v-model="sort" aria-label="排序" @change="applyFilters">
-          <option value="newest">最新归档</option>
-          <option value="oldest">最早归档</option>
-          <option value="updated">最近更新</option>
-          <option value="title">标题</option>
-        </select>
+        <button type="button" class="filter-btn" :class="{ active: filterCount > 0 }" @click="filterOpen = true">
+          <SlidersHorizontal :size="14" />筛选<span v-if="filterCount" class="filter-count">{{ filterCount }}</span>
+        </button>
         <button v-if="hasFilters || selected" type="button" class="clear-btn" @click="clearFilters">
           <X :size="14" />清空筛选
         </button>
@@ -339,6 +286,15 @@ function openCreatorDetail() {
         <button v-if="hasFilters || selected" type="button" class="ghost" @click="clearFilters">清空筛选</button>
       </div>
 
+      <FilterDialog
+        :open="filterOpen"
+        :state="filterState"
+        :platforms="platforms"
+        @close="filterOpen = false"
+        @apply="applyFilterState"
+        @open-creator="openCreatorFromDialog"
+      />
+
       <div v-if="pageCount > 1" class="pager">
         <button type="button" :disabled="loading || page <= 1" @click="gotoPage(page - 1)">
           <ChevronLeft :size="14" />上一页
@@ -353,48 +309,7 @@ function openCreatorDetail() {
 </template>
 
 <style scoped>
-.library { display: grid; grid-template-columns: 224px minmax(0, 1fr); gap: 24px; align-items: start; }
-.nav {
-  display: grid; gap: 4px; position: sticky; top: 20px;
-  padding: 9px; border: 1px solid var(--line); border-radius: 14px;
-  background: var(--panel-glass);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, .02);
-}
-.nav-head {
-  display: flex; align-items: center; gap: 7px;
-  padding: 3px 7px 8px; font-size: 10px; font-weight: 600;
-  letter-spacing: .13em; text-transform: uppercase; color: var(--muted);
-}
-.nav-head .nav-total { margin-left: auto; letter-spacing: 0; font-weight: 500; }
-.nav button.creator {
-  display: grid; grid-template-columns: 28px minmax(0, 1fr) auto;
-  align-items: center; gap: 8px; width: 100%; text-align: left;
-  padding: 6px 7px; border-color: transparent; background: transparent; border-radius: 9px;
-}
-.nav button.creator:hover:not(:disabled) { background: var(--hover-soft); border-color: transparent; }
-.nav button.creator.active {
-  background: var(--accent-soft); border-color: rgba(124, 150, 255, .16); color: var(--text);
-  box-shadow: inset 2px 0 0 var(--accent);
-}
-.creator-avatar {
-  display: grid; place-items: center; width: 28px; height: 28px;
-  border-radius: 8px; font-size: 11px; font-weight: 650; color: var(--avatar-text);
-  background: linear-gradient(145deg, rgba(124, 150, 255, .24), rgba(124, 150, 255, .07));
-  border: 1px solid rgba(124, 150, 255, .17);
-}
-.creator-avatar.all-icon { color: var(--accent); }
-.creator-copy { display: grid; gap: 1px; min-width: 0; }
-.nav .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--text); font-weight: 500; }
-.nav .platform { font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.nav .count {
-  align-self: center; font-size: 10.5px; font-variant-numeric: tabular-nums;
-  color: var(--muted); background: var(--badge-bg);
-  padding: 2px 6px; border-radius: 999px;
-}
-.nav button.active .count { color: var(--accent); background: rgba(124, 150, 255, .13); }
-.nav-pager { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 3px 1px; }
-.nav-pager .link { gap: 2px; padding: 2px 4px; font-size: 11px; }
-.nav-pager .link:disabled { opacity: .4; cursor: default; }
+.library { display: block; }
 .main { display: grid; gap: 16px; min-width: 0; }
 .head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .creator-link {
@@ -408,7 +323,13 @@ function openCreatorDetail() {
   background: var(--panel-glass-soft);
 }
 .search-box { flex: 1 1 240px; min-width: 180px; }
-.filters select { min-width: 118px; background: var(--panel); }
+.filter-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; }
+.filter-btn.active { color: var(--accent); border-color: rgba(124, 150, 255, .3); background: var(--accent-soft); }
+.filter-count {
+  display: inline-grid; place-items: center; min-width: 16px; height: 16px; padding: 0 4px;
+  border-radius: 999px; font-size: 10px; font-variant-numeric: tabular-nums;
+  color: var(--bg); background: var(--accent);
+}
 .clear-btn { color: var(--muted); }
 .list { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; }
 .row {
@@ -454,13 +375,6 @@ function openCreatorDetail() {
 }
 @keyframes pulse { to { background-position: -200% 0; } }
 @media (max-width: 940px) {
-  .library { grid-template-columns: 1fr; }
-  /* A vertical creator list would push the archive below the fold on phones;
-     turn it into one horizontally scrollable strip instead. */
-  .nav { position: static; display: flex; gap: 6px; overflow-x: auto; padding: 7px; }
-  .nav-head { display: none; }
-  .nav button.creator { flex: 0 0 172px; }
-  .nav-pager { flex: 0 0 auto; flex-direction: column; justify-content: center; padding: 0 4px; }
   .cover-wrap { width: 118px; height: 66px; }
 }
 @media (max-width: 560px) {
@@ -469,6 +383,5 @@ function openCreatorDetail() {
   .cover-empty small { display: none; }
   .filters { padding: 9px; }
   .search-box { flex-basis: 100%; }
-  .filters select { flex: 1 1 30%; min-width: 0; }
 }
 </style>

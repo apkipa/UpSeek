@@ -14,6 +14,7 @@ import (
 
 	"upseek/internal/blob"
 	"upseek/internal/providers"
+	"upseek/internal/search"
 )
 
 type creatorView struct {
@@ -59,11 +60,12 @@ type videoView struct {
 	Title           string  `json:"title"`
 	PartTitle       string  `json:"part_title"`
 	Description     *string `json:"description"`
-	TagsJSON        *string `json:"tags_json"`
-	DurationSec     uint32  `json:"duration_sec"`
-	PubTime         *string `json:"pub_time"`
-	CoverKey        string  `json:"cover_key"`
-	SourceURL       string  `json:"source_url"`
+	// Tags is populated by getVideo only; the list view would need one query per row.
+	Tags        []string `json:"tags,omitempty"`
+	DurationSec uint32   `json:"duration_sec"`
+	PubTime     *string  `json:"pub_time"`
+	CoverKey    string   `json:"cover_key"`
+	SourceURL   string   `json:"source_url"`
 
 	MediaVer   *uint64 `json:"media_ver"`
 	CCVer      *uint64 `json:"cc_ver"`
@@ -82,10 +84,54 @@ type videoView struct {
 }
 
 const videoColumns = `v.id, v.creator_id, COALESCE(c.name, ''), c.platform, c.space_url, v.external_id, v.part_id, v.page_no, v.ingest_mode,
-	v.title, v.part_title, v.description, v.tags_json, v.duration_sec, v.pub_time,
+	v.title, v.part_title, v.description, v.duration_sec, v.pub_time,
 	v.cover_key, v.source_url, v.media_ver, v.cc_ver, v.asr_ver, v.visual_ver, v.summary_ver,
 	v.norm_version, v.visual_model, v.created_at, v.updated_at,
 	COALESCE((SELECT t.status FROM video_task t WHERE t.video_item_id = v.id ORDER BY t.id DESC LIMIT 1), '')`
+
+// listTags returns tag suggestions for the library filter dialog, ordered by
+// how many archived items carry each tag.
+func (s *Server) listTags(c *gin.Context) {
+	ctx := c.Request.Context()
+	limit := intParam(c, "limit", 50)
+	if limit < 1 || limit > 200 {
+		limit = 50
+	}
+	args := make([]any, 0, 2)
+	where := "1 = 1"
+	if q := strings.TrimSpace(c.Query("q")); q != "" {
+		// Match the tag itself, not "any tag of an item whose tags match": the
+		// latter would surface unrelated tags from the same video.
+		where = "tag_norm LIKE ?"
+		args = append(args, "%"+strings.ToLower(q)+"%")
+	}
+	// Binary MIN: tag_raw itself is _ai_ci, where "Redis" and "redis" compare
+	// equal, so a plain MIN may return either one on each run.
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT MIN(tag_raw COLLATE utf8mb4_0900_bin), tag_norm, COUNT(*) FROM video_tag WHERE "+where+
+			" GROUP BY tag_norm ORDER BY COUNT(*) DESC, tag_norm ASC LIMIT ?", append(args, limit)...)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+	defer rows.Close()
+
+	type tagCount struct {
+		Tag   string `json:"tag"`
+		Count int    `json:"count"`
+	}
+	items := make([]tagCount, 0, limit)
+	for rows.Next() {
+		var t tagCount
+		var norm string
+		if err := rows.Scan(&t.Tag, &norm, &t.Count); err != nil {
+			fail(c, http.StatusInternalServerError, "db_error")
+			return
+		}
+		items = append(items, t)
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items})
+}
 
 func (s *Server) listCreators(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -243,9 +289,42 @@ func (s *Server) listVideos(c *gin.Context) {
 		args = append(args, creatorID)
 	}
 	if q := strings.TrimSpace(c.Query("q")); q != "" {
-		like := "%" + q + "%"
-		where = append(where, "(v.title LIKE ? OR v.part_title LIKE ?)")
-		args = append(args, like, like)
+		// Title matching comes from the meta documents: a phrase query over the
+		// positional n-gram fields already enforces a contiguous run, so the
+		// substring semantics of LIKE survive without scanning video_item.
+		ids, err := s.search.RecallMeta(ctx, search.SplitTerms(q))
+		if err != nil {
+			fail(c, http.StatusInternalServerError, "search_error")
+			return
+		}
+		// The tag branch stays on the dictionary; its correlated EXISTS hits the
+		// (video_item_id, tag_norm) primary key, one lookup per row.
+		branch := "EXISTS (SELECT 1 FROM video_tag vt WHERE vt.video_item_id = v.id AND vt.tag_norm LIKE ?)"
+		qArgs := []any{"%" + strings.ToLower(q) + "%"}
+		if len(ids) > 0 {
+			ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+			branch = "v.id IN (" + ph + ") OR " + branch
+			qArgs = make([]any, 0, len(ids)+1)
+			for _, id := range ids {
+				qArgs = append(qArgs, id)
+			}
+			qArgs = append(qArgs, "%"+strings.ToLower(q)+"%")
+		}
+		where = append(where, "("+branch+")")
+		args = append(args, qArgs...)
+	}
+	// Repeated ?tag= values are ANDed: each one adds an independent EXISTS, so
+	// two tags mean "carries both".
+	for _, tag := range c.QueryArray("tag") {
+		tag = strings.TrimSpace(tag)
+		if tag == "" {
+			continue
+		}
+		// Matching on tag_norm keeps the filter case-insensitive and index-backed;
+		// the fold happens in db.InsertVideoTags, so the parameter gets the same
+		// one here.
+		where = append(where, "EXISTS (SELECT 1 FROM video_tag vt WHERE vt.video_item_id = v.id AND vt.tag_norm = ?)")
+		args = append(args, strings.ToLower(tag))
 	}
 	if platform := strings.TrimSpace(c.Query("platform")); platform != "" {
 		where = append(where, "c.platform = ?")
@@ -426,9 +505,32 @@ func (s *Server) getVideo(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
+	if err := s.loadVideoTags(c.Request.Context(), &v); err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
 	active, aerr := providers.LoadVisual(c.Request.Context(), s.cfg)
 	s.markVisualState(c.Request.Context(), &v, active.Space, aerr == nil)
 	c.JSON(http.StatusOK, v)
+}
+
+// loadVideoTags fills the dictionary rows for one item. tag_norm is the primary
+// key prefix, so the rows already come back in a stable order.
+func (s *Server) loadVideoTags(ctx context.Context, v *videoView) error {
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT tag_raw FROM video_tag WHERE video_item_id = ? ORDER BY tag_norm", v.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var tag string
+		if err := rows.Scan(&tag); err != nil {
+			return err
+		}
+		v.Tags = append(v.Tags, tag)
+	}
+	return rows.Err()
 }
 
 // markVisualState derives OUTDATED when the archived generation belongs to a
@@ -452,7 +554,6 @@ func scanVideo(sc rowScanner) (videoView, error) {
 	var (
 		v        videoView
 		desc     sql.NullString
-		tags     sql.NullString
 		pub      sql.NullTime
 		mediaVer sql.NullInt64
 		ccVer    sql.NullInt64
@@ -463,16 +564,13 @@ func scanVideo(sc rowScanner) (videoView, error) {
 		updated  time.Time
 	)
 	if err := sc.Scan(&v.ID, &v.CreatorID, &v.CreatorName, &v.Platform, &v.CreatorSpaceURL, &v.ExternalID, &v.PartID, &v.PageNo, &v.IngestMode,
-		&v.Title, &v.PartTitle, &desc, &tags, &v.DurationSec, &pub,
+		&v.Title, &v.PartTitle, &desc, &v.DurationSec, &pub,
 		&v.CoverKey, &v.SourceURL, &mediaVer, &ccVer, &asrVer, &visVer, &sumVer,
 		&v.NormVersion, &v.VisualModel, &created, &updated, &v.TaskStatus); err != nil {
 		return videoView{}, err
 	}
 	if desc.Valid {
 		v.Description = &desc.String
-	}
-	if tags.Valid {
-		v.TagsJSON = &tags.String
 	}
 	if pub.Valid {
 		s := pub.Time.Format("2006-01-02T15:04:05Z07:00")
