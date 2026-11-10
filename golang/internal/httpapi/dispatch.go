@@ -3,7 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
-	"log"
+	"log/slog"
 
 	"upseek/internal/queue"
 	"upseek/internal/tasks"
@@ -16,10 +16,10 @@ func (s *Server) dispatchGroup(ctx context.Context, groupID uint64) {
 		"SELECT id, video_item_id, task_type, payload_json, retry_count FROM video_task WHERE group_id = ? AND status = ?",
 		groupID, tasks.StatusPending)
 	if err != nil {
-		log.Printf("dispatch group %d: %v", groupID, err)
+		slog.Error("dispatch group query", "group_id", groupID, "err", err)
 		return
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	type job struct {
 		id      uint64
@@ -35,6 +35,10 @@ func (s *Server) dispatchGroup(ctx context.Context, groupID uint64) {
 			return
 		}
 		jobs = append(jobs, j)
+	}
+	if err := rows.Err(); err != nil {
+		slog.Error("dispatch group scan", "group_id", groupID, "err", err)
+		return
 	}
 
 	var (
@@ -68,13 +72,13 @@ func (s *Server) dispatchGroup(ctx context.Context, groupID uint64) {
 			Stage:       queue.TagForType(j.task),
 			Attempt:     j.attempt,
 		}); err != nil {
-			log.Printf("dispatch group %d task %d: %v", groupID, j.id, err)
+			slog.Error("dispatch publish", "group_id", groupID, "task_id", j.id, "err", err)
 			if s.orch != nil {
 				if ferr := s.orch.FailPendingTask(ctx, j.id, publishFailure(err)); ferr != nil {
-					log.Printf("dispatch group %d task %d: mark failed: %v", groupID, j.id, ferr)
+					slog.Error("dispatch mark failed", "group_id", groupID, "task_id", j.id, "err", ferr)
 				}
 			} else if ferr := tasks.FailIfPending(ctx, s.db, j.id, publishFailure(err)); ferr != nil {
-				log.Printf("dispatch group %d task %d: mark failed: %v", groupID, j.id, ferr)
+				slog.Error("dispatch mark failed", "group_id", groupID, "task_id", j.id, "err", ferr)
 			}
 		}
 	}

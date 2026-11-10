@@ -396,7 +396,7 @@ onUnmounted(() => {
         </div>
       </div>
     </aside>
-    <main :class="{ wide: activeTab === 'admin' || activeTab === 'tasks' }">
+    <main>
       <CreatorDetail v-if="creatorId" :id="creatorId" @back="backFromCreator" @open="openVideo" />
       <VideoDetail v-else-if="videoId" :id="videoId" :role="me.role" @back="backFromVideo" @deleted="onVideoDeleted" @open-creator="openCreator" />
       <template v-else>
@@ -407,7 +407,7 @@ onUnmounted(() => {
           @open="openVideo"
           @open-creator="openCreator"
         />
-        <Search v-show="activeTab === 'search'" />
+        <Search v-show="activeTab === 'search'" @open-creator="openCreator" />
         <Tasks v-if="activeTab === 'tasks'" @open="openFromTasks" />
         <Admin v-if="activeTab === 'admin' && isAdmin" />
       </template>
@@ -446,11 +446,12 @@ onUnmounted(() => {
 }
 aside {
   border-right: 1px solid var(--line); padding: 22px 14px 18px;
+  overflow-x: clip; overflow-y: auto; white-space: nowrap;
   display: flex; flex-direction: column; gap: 10px;
   background: var(--aside-bg);
   position: sticky; top: 0; height: 100vh; box-sizing: border-box;
 }
-.brand { display: flex; align-items: center; gap: 10px; padding: 2px 8px 18px; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 2px 0 18px; }
 .brand-mark {
   display: grid; place-items: center; width: 38px; height: 38px; flex: 0 0 auto;
   border-radius: 11px; color: #fff;
@@ -467,10 +468,11 @@ aside {
 .collapse-btn:hover:not(:disabled) { color: var(--text); background: var(--hover); border-color: transparent; }
 nav { display: grid; gap: 5px; }
 aside nav button {
-  width: 100%; justify-content: flex-start; gap: 10px; text-align: left;
+  width: 100%; min-width: 0; justify-content: flex-start; gap: 10px; text-align: left;
   border-color: transparent; background: transparent; color: var(--muted);
   padding: 9px 11px; font-weight: 500;
 }
+aside nav button span { transition: opacity .16s ease; }
 aside nav button:hover:not(:disabled) { background: var(--hover); border-color: transparent; color: var(--text); }
 aside nav button.active {
   background: var(--accent-soft); border-color: rgba(124, 150, 255, .18); color: var(--text);
@@ -481,7 +483,7 @@ aside nav button svg { flex: 0 0 auto; }
 aside .upload { justify-content: center; width: 100%; margin-top: 4px; }
 .spacer { flex: 1; }
 .account {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 8px 0;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 0 0;
   border-top: 1px solid var(--line); margin-top: 6px;
 }
 .account-link {
@@ -510,8 +512,7 @@ aside .upload { justify-content: center; width: 100%; margin-top: 4px; }
 }
 .theme-btn:hover:not(:disabled) { color: var(--text); border-color: var(--line-strong); background: var(--panel-2); }
 .icon-btn:hover:not(:disabled) { color: var(--text); background: var(--hover); border-color: transparent; }
-main { padding: 34px 40px 100px; max-width: 1180px; width: 100%; box-sizing: border-box; }
-main.wide { max-width: 1440px; }
+main { padding: 34px 40px 100px; max-width: 1440px; width: 100%; margin: 0 auto; box-sizing: border-box; }
 .offline {
   position: fixed; left: 0; right: 0; top: 0; z-index: 60;
   display: flex; align-items: center; justify-content: center; gap: 8px;
@@ -538,13 +539,14 @@ main.wide { max-width: 1440px; }
   .shell.is-collapsed aside { padding: 16px 8px 14px; align-items: center; }
   .shell.is-collapsed .brand { flex-direction: column; gap: 8px; padding: 2px 0 12px; }
   .shell.is-collapsed .brand-copy,
-  .shell.is-collapsed aside nav button span,
   .shell.is-collapsed aside .upload span,
   .shell.is-collapsed .account-copy,
   .shell.is-collapsed .theme-btn span { display: none; }
   .shell.is-collapsed .collapse-btn { margin-left: 0; }
-  .shell.is-collapsed aside nav button { justify-content: center; padding: 9px 0; }
-  .shell.is-collapsed aside .upload { width: 100%; min-height: 38px; padding: 0; }
+  .shell.is-collapsed aside nav { width: 100%; max-width: 56px; align-self: flex-start; justify-items: center; }
+  .shell.is-collapsed aside nav button { width: 38px; height: 38px; padding: 0 0 0 9.5px; }
+  .shell.is-collapsed aside nav button span { opacity: 0; }
+  .shell.is-collapsed aside .upload { width: 38px; height: 38px; padding: 0; align-self: flex-start; margin-left: 8.5px; }
   .shell.is-collapsed .account { flex-direction: column; align-items: center; gap: 7px; padding: 12px 0 0; }
   .shell.is-collapsed .account-link { flex: 0 0 auto; width: 100%; justify-content: center; }
   .shell.is-collapsed .account-actions { flex-direction: column; align-items: center; width: 100%; gap: 4px; }

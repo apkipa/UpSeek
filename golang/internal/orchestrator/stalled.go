@@ -29,12 +29,16 @@ func (s *Service) FailStalledMedia(ctx context.Context) ([]uint64, error) {
 	for rows.Next() {
 		var id uint64
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, err
 		}
 		ids = append(ids, id)
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
 
 	failed := make([]uint64, 0, len(ids))
 	for _, id := range ids {

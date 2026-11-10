@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strconv"
 	"strings"
 
@@ -68,7 +68,7 @@ func (s *Service) WithDocCache(c *redis.Client) *Service {
 func (s *Service) Close(ctx context.Context, taskID uint64, taskErr error, res Result) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("Close: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -77,17 +77,17 @@ func (s *Service) Close(ctx context.Context, taskID uint64, taskErr error, res R
 	// paths that already hold the video lock and then lock group rows.
 	row, err := tasks.GetByID(ctx, tx, taskID, false)
 	if err != nil {
-		return err
+		return fmt.Errorf("Close: %w", err)
 	}
 	if row == nil {
 		return nil
 	}
 	if err := tasks.LockVideo(ctx, tx, row.VideoItemID); err != nil {
-		return err
+		return fmt.Errorf("Close: %w", err)
 	}
 	row, err = tasks.GetByID(ctx, tx, taskID, true)
 	if err != nil {
-		return err
+		return fmt.Errorf("Close: %w", err)
 	}
 	if row == nil || row.Status != tasks.StatusRunning {
 		return nil
@@ -97,27 +97,27 @@ func (s *Service) Close(ctx context.Context, taskID uint64, taskErr error, res R
 		if _, err := tx.ExecContext(ctx,
 			"UPDATE video_task SET status = ?, error_msg = ? WHERE id = ?",
 			tasks.StatusFailed, trimErr(taskErr), row.ID); err != nil {
-			return err
+			return fmt.Errorf("Close: %w", err)
 		}
 		if err := s.failDescendants(ctx, tx, row); err != nil {
-			return err
+			return fmt.Errorf("Close: %w", err)
 		}
 		return tx.Commit()
 	}
 
 	if err := s.applyFacts(ctx, tx, row, res); err != nil {
-		return err
+		return fmt.Errorf("Close: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
 		"UPDATE video_task SET status = ?, error_msg = NULL WHERE id = ?", tasks.StatusDone, row.ID); err != nil {
-		return err
+		return fmt.Errorf("Close: %w", err)
 	}
 	promoted, err := s.promote(ctx, tx, row)
 	if err != nil {
-		return err
+		return fmt.Errorf("Close: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return fmt.Errorf("Close: %w", err)
 	}
 
 	// A settled INDEX points at freshly rebuilt docs; drop both cached tracks so
@@ -139,22 +139,22 @@ func (s *Service) Close(ctx context.Context, taskID uint64, taskErr error, res R
 func (s *Service) FailTask(ctx context.Context, taskID uint64, reason string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("FailTask: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	row, err := tasks.GetByID(ctx, tx, taskID, false)
 	if err != nil {
-		return err
+		return fmt.Errorf("FailTask: %w", err)
 	}
 	if row == nil || tasks.IsTerminal(row.Status) {
 		return nil
 	}
 	if err := tasks.LockVideo(ctx, tx, row.VideoItemID); err != nil {
-		return err
+		return fmt.Errorf("FailTask: %w", err)
 	}
 	row, err = tasks.GetByID(ctx, tx, taskID, true)
 	if err != nil {
-		return err
+		return fmt.Errorf("FailTask: %w", err)
 	}
 	if row == nil || tasks.IsTerminal(row.Status) {
 		return nil
@@ -162,10 +162,10 @@ func (s *Service) FailTask(ctx context.Context, taskID uint64, reason string) er
 	if _, err := tx.ExecContext(ctx,
 		"UPDATE video_task SET status = ?, error_msg = ? WHERE id = ?",
 		tasks.StatusFailed, trimErr(errors.New(reason)), row.ID); err != nil {
-		return err
+		return fmt.Errorf("FailTask: %w", err)
 	}
 	if err := s.failDescendants(ctx, tx, row); err != nil {
-		return err
+		return fmt.Errorf("FailTask: %w", err)
 	}
 	return tx.Commit()
 }
@@ -176,23 +176,23 @@ func (s *Service) FailTask(ctx context.Context, taskID uint64, reason string) er
 func (s *Service) FailPendingTask(ctx context.Context, taskID uint64, reason string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("FailPendingTask: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	row, err := tasks.GetByID(ctx, tx, taskID, false)
 	if err != nil {
-		return err
+		return fmt.Errorf("FailPendingTask: %w", err)
 	}
 	if row == nil || row.Status != tasks.StatusPending {
 		return nil
 	}
 	if err := tasks.LockVideo(ctx, tx, row.VideoItemID); err != nil {
-		return err
+		return fmt.Errorf("FailPendingTask: %w", err)
 	}
 	row, err = tasks.GetByID(ctx, tx, taskID, true)
 	if err != nil {
-		return err
+		return fmt.Errorf("FailPendingTask: %w", err)
 	}
 	if row == nil || row.Status != tasks.StatusPending {
 		return nil
@@ -200,10 +200,10 @@ func (s *Service) FailPendingTask(ctx context.Context, taskID uint64, reason str
 	if _, err := tx.ExecContext(ctx,
 		"UPDATE video_task SET status = ?, error_msg = ? WHERE id = ?",
 		tasks.StatusFailed, trimErr(errors.New(reason)), row.ID); err != nil {
-		return err
+		return fmt.Errorf("FailPendingTask: %w", err)
 	}
 	if err := s.failDescendants(ctx, tx, row); err != nil {
-		return err
+		return fmt.Errorf("FailPendingTask: %w", err)
 	}
 	return tx.Commit()
 }
@@ -316,9 +316,9 @@ func (s *Service) publishTask(ctx context.Context, taskID uint64) {
 		Attempt:     row.RetryCount,
 	}
 	if err := s.pub.PublishWork(ctx, msg); err != nil {
-		log.Printf("orchestrator: publish task %d: %v", taskID, err)
+		slog.Error("orchestrator publish", "task_id", taskID, "err", err)
 		if ferr := s.FailPendingTask(ctx, taskID, "publish_failed: "+err.Error()); ferr != nil {
-			log.Printf("orchestrator: mark task %d failed: %v", taskID, ferr)
+			slog.Error("orchestrator mark failed", "task_id", taskID, "err", ferr)
 		}
 	}
 }
@@ -330,7 +330,7 @@ func (s *Service) applyFacts(ctx context.Context, tx *sql.Tx, row *tasks.Row, re
 		mediaKey := fmt.Sprintf("media/%d/video.m4s", row.VideoItemID)
 		exists, err := s.headFact(ctx, mediaKey)
 		if err != nil {
-			return err
+			return fmt.Errorf("applyFacts: %w", err)
 		}
 		mediaVer := uint64(0)
 		if exists {
@@ -338,20 +338,20 @@ func (s *Service) applyFacts(ctx context.Context, tx *sql.Tx, row *tasks.Row, re
 		}
 		if _, err := tx.ExecContext(ctx,
 			"UPDATE video_item SET media_ver = ? WHERE id = ?", mediaVer, row.VideoItemID); err != nil {
-			return err
+			return fmt.Errorf("applyFacts: %w", err)
 		}
 		// The platform cover/avatar are archived with the media package; MEDIA
 		// settles them before FRAMES, whose fallback only fills an empty cover_key
 		// (§3.1 ④). ASR/SUMMARY repeat the same idempotent backfill below because
 		// the design names all three settling nodes.
 		if err := s.backfillCoverAvatar(ctx, tx, row.VideoItemID); err != nil {
-			return err
+			return fmt.Errorf("applyFacts: %w", err)
 		}
 		if space, _ := payload["owner_space"].(string); space != "" {
 			if _, err := tx.ExecContext(ctx,
 				"UPDATE creator c JOIN video_item v ON v.creator_id = c.id SET c.space_url = ? WHERE v.id = ? AND c.space_url = ''",
 				space, row.VideoItemID); err != nil {
-				return err
+				return fmt.Errorf("applyFacts: %w", err)
 			}
 		}
 		ccState, _ := payload["cc_state"].(string)
@@ -370,12 +370,12 @@ func (s *Service) applyFacts(ctx context.Context, tx *sql.Tx, row *tasks.Row, re
 			}
 			if _, err := tx.ExecContext(ctx,
 				"UPDATE video_item SET cc_ver = ? WHERE id = ?", row.ID, row.VideoItemID); err != nil {
-				return err
+				return fmt.Errorf("applyFacts: %w", err)
 			}
 		case "absent":
 			if _, err := tx.ExecContext(ctx,
 				"UPDATE video_item SET cc_ver = 0 WHERE id = ?", row.VideoItemID); err != nil {
-				return err
+				return fmt.Errorf("applyFacts: %w", err)
 			}
 		case "unknown":
 			// No credentials / no interface / suspected stale: only a first-time
@@ -387,16 +387,16 @@ func (s *Service) applyFacts(ctx context.Context, tx *sql.Tx, row *tasks.Row, re
 		if res.DurationSec != nil {
 			if _, err := tx.ExecContext(ctx,
 				"UPDATE video_item SET duration_sec = ? WHERE id = ?", uint32(*res.DurationSec), row.VideoItemID); err != nil {
-				return err
+				return fmt.Errorf("applyFacts: %w", err)
 			}
 		}
 		coverKey := fmt.Sprintf("covers/%d.webp", row.VideoItemID)
 		if ok, err := s.headFact(ctx, coverKey); err != nil {
-			return err
+			return fmt.Errorf("applyFacts: %w", err)
 		} else if ok {
 			if _, err := tx.ExecContext(ctx,
 				"UPDATE video_item SET cover_key = ? WHERE id = ? AND cover_key = ''", coverKey, row.VideoItemID); err != nil {
-				return err
+				return fmt.Errorf("applyFacts: %w", err)
 			}
 		}
 	case tasks.TypeASR, tasks.TypeSummary:
@@ -406,7 +406,7 @@ func (s *Service) applyFacts(ctx context.Context, tx *sql.Tx, row *tasks.Row, re
 		key := fmt.Sprintf("content/%d/%s.%d.json", row.VideoItemID, objectNoun(row.Type), row.ID)
 		exists, err := s.headFact(ctx, key)
 		if err != nil {
-			return err
+			return fmt.Errorf("applyFacts: %w", err)
 		}
 		ver := uint64(0)
 		if exists {
@@ -418,10 +418,10 @@ func (s *Service) applyFacts(ctx context.Context, tx *sql.Tx, row *tasks.Row, re
 		}
 		if _, err := tx.ExecContext(ctx,
 			"UPDATE video_item SET "+column+" = ? WHERE id = ?", ver, row.VideoItemID); err != nil {
-			return err
+			return fmt.Errorf("applyFacts: %w", err)
 		}
 		if err := s.backfillCoverAvatar(ctx, tx, row.VideoItemID); err != nil {
-			return err
+			return fmt.Errorf("applyFacts: %w", err)
 		}
 	case tasks.TypeVisual:
 		// The generation is stamped from the claim-time payload space (§3.1 ④).
@@ -434,12 +434,12 @@ func (s *Service) applyFacts(ctx context.Context, tx *sql.Tx, row *tasks.Row, re
 		if _, err := tx.ExecContext(ctx,
 			"UPDATE video_item SET visual_ver = ?, visual_model = ? WHERE id = ?",
 			ver, space, row.VideoItemID); err != nil {
-			return err
+			return fmt.Errorf("applyFacts: %w", err)
 		}
 	case tasks.TypeIndex:
 		if _, err := tx.ExecContext(ctx,
 			"UPDATE video_item SET norm_version = ? WHERE id = ?", CurrentNormVersion, row.VideoItemID); err != nil {
-			return err
+			return fmt.Errorf("applyFacts: %w", err)
 		}
 	}
 	return nil
@@ -451,25 +451,25 @@ func (s *Service) applyFacts(ctx context.Context, tx *sql.Tx, row *tasks.Row, re
 func (s *Service) backfillCoverAvatar(ctx context.Context, tx *sql.Tx, videoID uint64) error {
 	coverKey := fmt.Sprintf("covers/%d.webp", videoID)
 	if ok, err := s.headFact(ctx, coverKey); err != nil {
-		return err
+		return fmt.Errorf("backfillCoverAvatar: %w", err)
 	} else if ok {
 		if _, err := tx.ExecContext(ctx,
 			"UPDATE video_item SET cover_key = ? WHERE id = ? AND cover_key = ''", coverKey, videoID); err != nil {
-			return err
+			return fmt.Errorf("backfillCoverAvatar: %w", err)
 		}
 	}
 	var creatorID uint64
 	if err := tx.QueryRowContext(ctx,
 		"SELECT creator_id FROM video_item WHERE id = ?", videoID).Scan(&creatorID); err != nil {
-		return err
+		return fmt.Errorf("backfillCoverAvatar: %w", err)
 	}
 	avatarKey := fmt.Sprintf("avatars/%d.webp", creatorID)
 	if ok, err := s.headFact(ctx, avatarKey); err != nil {
-		return err
+		return fmt.Errorf("backfillCoverAvatar: %w", err)
 	} else if ok {
 		if _, err := tx.ExecContext(ctx,
 			"UPDATE creator SET avatar_key = ? WHERE id = ? AND avatar_key = ''", avatarKey, creatorID); err != nil {
-			return err
+			return fmt.Errorf("backfillCoverAvatar: %w", err)
 		}
 	}
 	return nil
@@ -500,7 +500,7 @@ func (s *Service) promote(ctx context.Context, tx *sql.Tx, parent *tasks.Row) ([
 		err := tx.QueryRowContext(ctx,
 			"SELECT id, status FROM video_task WHERE group_id = ? AND task_type = ? ORDER BY id DESC LIMIT 1",
 			parent.GroupID, child).Scan(&childID, &childStatus)
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
@@ -554,11 +554,11 @@ func (s *Service) failDescendants(ctx context.Context, tx *sql.Tx, parent *tasks
 		err := tx.QueryRowContext(ctx,
 			"SELECT id, status FROM video_task WHERE group_id = ? AND task_type = ? ORDER BY id DESC LIMIT 1",
 			parent.GroupID, child).Scan(&childID, &childStatus)
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("failDescendants: %w", err)
 		}
 		if tasks.IsTerminal(childStatus) {
 			continue
@@ -566,10 +566,10 @@ func (s *Service) failDescendants(ctx context.Context, tx *sql.Tx, parent *tasks
 		if _, err := tx.ExecContext(ctx,
 			"UPDATE video_task SET status = ?, error_msg = ? WHERE id = ?",
 			tasks.StatusFailed, "upstream_failed", childID); err != nil {
-			return err
+			return fmt.Errorf("failDescendants: %w", err)
 		}
 		if err := s.failDescendants(ctx, tx, &tasks.Row{Type: child, GroupID: parent.GroupID}); err != nil {
-			return err
+			return fmt.Errorf("failDescendants: %w", err)
 		}
 	}
 	return nil
@@ -580,7 +580,7 @@ func memberStatus(ctx context.Context, tx *sql.Tx, groupID uint64, taskType stri
 	err := tx.QueryRowContext(ctx,
 		"SELECT status FROM video_task WHERE group_id = ? AND task_type = ? ORDER BY id DESC LIMIT 1",
 		groupID, taskType).Scan(&status)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
 	return status, err

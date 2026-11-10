@@ -5,11 +5,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
 
+	"upseek/internal/db"
 	"upseek/internal/infer"
 	"upseek/internal/orchestrator"
 	"upseek/internal/providers"
@@ -63,8 +64,8 @@ func (d *Dispatcher) runSummary(ctx context.Context, row *tasks.Row) (orchestrat
 		creatorName string
 	)
 	if err := d.db.QueryRowContext(ctx,
-		"SELECT v.title, v.part_title, v.description, v.cc_ver, v.asr_ver, v.duration_sec, v.cover_key, c.name "+
-			"FROM video_item v JOIN creator c ON c.id = v.creator_id WHERE v.id = ?",
+		"SELECT v.title, v.part_title, v.description, v.cc_ver, v.asr_ver, v.duration_sec, v.cover_key, c.name"+
+			db.VideoJoin+" WHERE v.id = ?",
 		row.VideoItemID).Scan(&title, &partTitle, &desc, &ccVer, &asrVer, &durationSec, &coverKey, &creatorName); err != nil {
 		return orchestrator.Result{}, err
 	}
@@ -106,7 +107,7 @@ func (d *Dispatcher) runSummary(ctx context.Context, row *tasks.Row) (orchestrat
 					return orchestrator.Result{}, err
 				}
 			} else {
-				log.Printf("summary %d: presign cover %s: %v; falling back to text", row.ID, coverKey, perr)
+				slog.Warn("presign cover failed, falling back to text", "task_id", row.ID, "cover", coverKey, "err", perr)
 			}
 		}
 	}
@@ -156,11 +157,11 @@ func (d *Dispatcher) subtitleText(ctx context.Context, videoID uint64, ccVer, as
 		key := fmt.Sprintf("content/%d/%s.%d.json", videoID, track, ver.Int64)
 		raw, err := d.blob.GetBytes(ctx, d.blob.Perm, key)
 		if err != nil {
-			return err
+			return fmt.Errorf("subtitleText: %w", err)
 		}
 		var segs []search.Segment
 		if err := json.Unmarshal(raw, &segs); err != nil {
-			return err
+			return fmt.Errorf("subtitleText: %w", err)
 		}
 		for _, s := range segs {
 			sec := s.StartMs / 1000

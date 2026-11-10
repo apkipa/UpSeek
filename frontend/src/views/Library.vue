@@ -2,9 +2,11 @@
 import { computed, onMounted, onUnmounted, ref, type Component } from 'vue'
 import { api, fmtSeconds, type Video } from '../api'
 import VideoCover from '../components/VideoCover.vue'
-import FilterDialog, { type FilterState } from '../components/FilterDialog.vue'
+import LibraryFilterDrawer, { type FilterState } from '../components/LibraryFilterDrawer.vue'
+import Pager from '../components/Pager.vue'
 import { friendlyError } from '../errors'
-import { LibraryBig, Search, X, SlidersHorizontal, UserRound, Clock3, CalendarDays, Upload, Link2, ChevronLeft, ChevronRight, Inbox, Captions, AudioLines, TextSearch, ScanSearch, Sparkles, Ban, Film, LoaderCircle, TriangleAlert } from '@lucide/vue'
+import { dayEndUnix, dayStartUnix, fmtDay } from '../dates'
+import { LibraryBig, Search, X, SlidersHorizontal, UserRound, Clock3, CalendarDays, Upload, Link2, ChevronRight, Inbox, Captions, AudioLines, TextSearch, ScanSearch, Sparkles, Ban, Film, LoaderCircle, TriangleAlert } from '@lucide/vue'
 
 const emit = defineEmits<{ open: [id: number]; openCreator: [id: number] }>()
 
@@ -13,11 +15,12 @@ const videos = ref<Video[]>([])
 const platformOptions = ref<string[]>([])
 const filterOpen = ref(false)
 const selected = ref<number | null>(null)
-const tags = ref<string[]>([])
 const q = ref('')
 const status = ref('')
 const platform = ref('')
 const sort = ref('newest')
+const fromDate = ref('')
+const toDate = ref('')
 const loading = ref(true)
 const total = ref(0)
 const page = ref(1)
@@ -28,18 +31,23 @@ let debounceTimer: number | undefined
 const platforms = computed(() => platformOptions.value)
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
 const hasFilters = computed(() =>
-  Boolean(q.value.trim() || status.value || platform.value || sort.value !== 'newest' || tags.value.length),
+  Boolean(q.value.trim() || status.value || platform.value || sort.value !== 'newest' || fromDate.value || toDate.value),
 )
 const filterCount = computed(
-  () => (q.value.trim() ? 1 : 0) + (status.value ? 1 : 0) + (platform.value ? 1 : 0) + (sort.value !== 'newest' ? 1 : 0) + tags.value.length + (selected.value ? 1 : 0),
+  () =>
+    (q.value.trim() ? 1 : 0) + (status.value ? 1 : 0) + (platform.value ? 1 : 0) +
+    (sort.value !== 'newest' ? 1 : 0) + (selected.value ? 1 : 0) +
+    (fromDate.value ? 1 : 0) + (toDate.value ? 1 : 0),
 )
+
 const filterState = computed<FilterState>(() => ({
   creatorId: selected.value,
   q: q.value,
   status: status.value,
   platform: platform.value,
   sort: sort.value,
-  tags: tags.value,
+  fromDate: fromDate.value,
+  toDate: toDate.value,
 }))
 const emptyText = computed(() => (hasFilters.value || selected.value ? '没有符合筛选条件的条目。' : '还没有归档条目。'))
 
@@ -82,7 +90,8 @@ async function load(target = page.value) {
       status: status.value,
       platform: platform.value,
       sort: sort.value,
-      tags: tags.value,
+      fromUnix: dayStartUnix(fromDate.value),
+      toUnix: dayEndUnix(toDate.value),
     })
     if (seq !== loadSeq) return
     videos.value = list.items
@@ -111,7 +120,8 @@ function clearFilters() {
   status.value = ''
   platform.value = ''
   sort.value = 'newest'
-  tags.value = []
+  fromDate.value = ''
+  toDate.value = ''
   applyFilters()
 }
 
@@ -121,7 +131,8 @@ function applyFilterState(next: FilterState) {
   status.value = next.status
   platform.value = next.platform
   sort.value = next.sort
-  tags.value = [...next.tags]
+  fromDate.value = next.fromDate
+  toDate.value = next.toDate
   filterOpen.value = false
   // Applying replaces a pending debounce: the dialog's state is the new truth.
   if (debounceTimer) window.clearTimeout(debounceTimer)
@@ -130,7 +141,7 @@ function applyFilterState(next: FilterState) {
 
 // The dialog's creator rows link straight to the in-site creator page; the
 // filter itself stays untouched so the user can come back to it.
-function openCreatorFromDialog(id: number) {
+function openCreatorFromDrawer(id: number) {
   filterOpen.value = false
   emit('openCreator', id)
 }
@@ -221,7 +232,7 @@ function openCreatorDetail() {
       <form class="filters" role="search" @submit.prevent="applyFilters">
         <div class="input-wrap search-box">
           <Search :size="15" />
-          <input v-model="q" placeholder="搜索标题、分 P" aria-label="搜索标题" @input="scheduleLoad" />
+          <input v-model="q" placeholder="搜索标题、分 P、标签" aria-label="搜索标题" @input="scheduleLoad" />
         </div>
         <button type="button" class="filter-btn" :class="{ active: filterCount > 0 }" @click="filterOpen = true">
           <SlidersHorizontal :size="14" />筛选<span v-if="filterCount" class="filter-count">{{ filterCount }}</span>
@@ -260,7 +271,7 @@ function openCreatorDetail() {
             <div class="title-row">
               <div class="title">
                 <strong>{{ v.title }}</strong>
-                <span v-if="v.part_title" class="muted"> · {{ v.part_title }}</span>
+                <span v-if="v.part_title && v.part_title !== v.title" class="muted"> · {{ v.part_title }}</span>
               </div>
               <ChevronRight class="row-arrow" :size="17" />
             </div>
@@ -268,7 +279,7 @@ function openCreatorDetail() {
               <span><UserRound :size="13" />{{ v.creator_name }}</span>
               <span><component :is="modeIcon(v.ingest_mode)" :size="13" />{{ modeText(v.ingest_mode) }}</span>
               <span><Clock3 :size="13" />{{ fmtSeconds(v.duration_sec) }}</span>
-              <span v-if="v.pub_time"><CalendarDays :size="13" />{{ v.pub_time.slice(0, 10) }}</span>
+              <span v-if="v.pub_time"><CalendarDays :size="13" />{{ fmtDay(v.pub_time) }}</span>
             </div>
             <div class="badges">
               <span v-for="b in badges(v)" :key="b.text" class="badge" :class="b.cls">
@@ -286,24 +297,16 @@ function openCreatorDetail() {
         <button v-if="hasFilters || selected" type="button" class="ghost" @click="clearFilters">清空筛选</button>
       </div>
 
-      <FilterDialog
+      <LibraryFilterDrawer
         :open="filterOpen"
         :state="filterState"
         :platforms="platforms"
         @close="filterOpen = false"
         @apply="applyFilterState"
-        @open-creator="openCreatorFromDialog"
+        @open-creator="openCreatorFromDrawer"
       />
 
-      <div v-if="pageCount > 1" class="pager">
-        <button type="button" :disabled="loading || page <= 1" @click="gotoPage(page - 1)">
-          <ChevronLeft :size="14" />上一页
-        </button>
-        <span class="count-pill">第 {{ page }} / {{ pageCount }} 页</span>
-        <button type="button" :disabled="loading || page >= pageCount" @click="gotoPage(page + 1)">
-          下一页<ChevronRight :size="14" />
-        </button>
-      </div>
+      <Pager v-if="total > 0" :page="page" :page-count="pageCount" :disabled="loading" @change="gotoPage" />
     </section>
   </div>
 </template>
@@ -331,7 +334,11 @@ function openCreatorDetail() {
   color: var(--bg); background: var(--accent);
 }
 .clear-btn { color: var(--muted); }
-.list { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; }
+/* A page flip rebuilds every row, so the element the browser had chosen as its
+   scroll anchor is destroyed and anchoring is skipped for that frame. Excluding
+   the rows leaves the pager as the only eligible anchor, which keeps it in place
+   when the next page is a different height. */
+.list { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; overflow-anchor: none; }
 .row {
   position: relative;
   background: var(--row-bg);
@@ -362,8 +369,6 @@ function openCreatorDetail() {
 .meta svg { opacity: .72; flex: 0 0 auto; }
 .badges { display: flex; gap: 5px; flex-wrap: wrap; }
 .badges .badge { padding: 2px 7px; font-size: 10.5px; }
-.pager { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 8px; }
-.pager button { min-width: 94px; }
 .error { color: var(--err); font-size: 13px; }
 .error .link { color: var(--accent); }
 .small { font-size: 12px; }

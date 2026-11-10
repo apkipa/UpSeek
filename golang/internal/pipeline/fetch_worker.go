@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
 	blobpkg "upseek/internal/blob"
+	"upseek/internal/db"
 	"upseek/internal/extractor"
 	"upseek/internal/imageio"
 	"upseek/internal/orchestrator"
@@ -85,7 +86,7 @@ func (d *Dispatcher) runMedia(ctx context.Context, row *tasks.Row) (orchestrator
 	if err != nil {
 		return orchestrator.Result{}, err
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 
 	hc := &http.Client{Timeout: 30 * time.Minute}
 	audioKey := fmt.Sprintf("media/%d/audio.m4s", row.VideoItemID)
@@ -134,7 +135,7 @@ func (d *Dispatcher) runMedia(ctx context.Context, row *tasks.Row) (orchestrator
 				if webp, werr := imageio.Thumbnail(raw, 640, 80); werr == nil {
 					key := fmt.Sprintf("covers/%d.webp", row.VideoItemID)
 					if uerr := d.blob.PutBytes(ctx, d.blob.Perm, key, webp, "image/webp"); uerr != nil {
-						log.Printf("media %d: cover upload: %v", row.VideoItemID, uerr)
+						slog.Warn("cover upload", "video_id", row.VideoItemID, "err", uerr)
 					}
 				}
 			}
@@ -147,7 +148,7 @@ func (d *Dispatcher) runMedia(ctx context.Context, row *tasks.Row) (orchestrator
 			avatarKey string
 		)
 		if err := d.db.QueryRowContext(ctx,
-			"SELECT v.creator_id, c.avatar_key FROM video_item v JOIN creator c ON c.id = v.creator_id WHERE v.id = ?",
+			"SELECT v.creator_id, c.avatar_key"+db.VideoJoin+" WHERE v.id = ?",
 			row.VideoItemID).Scan(&creatorID, &avatarKey); err != nil {
 			return orchestrator.Result{}, err
 		}
@@ -158,7 +159,7 @@ func (d *Dispatcher) runMedia(ctx context.Context, row *tasks.Row) (orchestrator
 					if webp, werr := imageio.Thumbnail(raw, 256, 80); werr == nil {
 						key := fmt.Sprintf("avatars/%d.webp", creatorID)
 						if uerr := d.blob.PutBytes(ctx, d.blob.Perm, key, webp, "image/webp"); uerr != nil {
-							log.Printf("media %d: avatar upload: %v", row.VideoItemID, uerr)
+							slog.Warn("avatar upload", "video_id", row.VideoItemID, "err", uerr)
 						}
 					}
 				}

@@ -99,7 +99,7 @@ func CurrentRow(ctx context.Context, q Queryer, videoID uint64, taskType string,
 		query += " FOR UPDATE"
 	}
 	r, err := scanRow(q.QueryRowContext(ctx, query, videoID, taskType))
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
@@ -115,7 +115,7 @@ func GetByID(ctx context.Context, q Queryer, id uint64, forUpdate bool) (*Row, e
 		query += " FOR UPDATE"
 	}
 	r, err := scanRow(q.QueryRowContext(ctx, query, id))
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
@@ -149,7 +149,10 @@ func FailIfPending(ctx context.Context, q Execer, taskID uint64, reason string) 
 	_, err := q.ExecContext(ctx,
 		"UPDATE video_task SET status = ?, error_msg = ? WHERE id = ? AND status = ?",
 		StatusFailed, reason, taskID, StatusPending)
-	return err
+	if err != nil {
+		return fmt.Errorf("FailIfPending: %w", err)
+	}
+	return nil
 }
 
 // Node is one member of a dispatch group. Status overrides the anchor-first
@@ -218,8 +221,11 @@ var ErrVideoNotFound = errors.New("video_item not found")
 func LockVideo(ctx context.Context, tx *sql.Tx, videoID uint64) error {
 	var id uint64
 	err := tx.QueryRowContext(ctx, "SELECT id FROM video_item WHERE id = ? FOR UPDATE", videoID).Scan(&id)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: %d", ErrVideoNotFound, videoID)
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("LockVideo: %w", err)
+	}
+	return nil
 }

@@ -11,7 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
@@ -167,16 +167,28 @@ func (s *Server) createVideo(c *gin.Context) {
 		partID = externalID
 	}
 
-	var desc any
+	normalized := db.NormalizeTags(req.Tags)
+	var (
+		desc any
+		tags any
+	)
 	if req.Description != "" {
 		desc = req.Description
+	}
+	if len(normalized) > 0 {
+		raw, err := json.Marshal(normalized)
+		if err != nil {
+			fail(c, http.StatusBadRequest, "invalid_tags")
+			return
+		}
+		tags = string(raw)
 	}
 
 	sess := currentSession(c)
 	res, err := tx.ExecContext(ctx, `INSERT INTO video_item
-		(creator_id, external_id, part_id, page_no, ingest_mode, created_by, title, part_title, description, source_url, cc_ver)
-		VALUES (?, ?, ?, ?, 'FILE_UPLOAD', ?, ?, ?, ?, ?, 0)`,
-		creatorID, externalID, partID, pageNo, sess.UserID, req.Title, req.PartTitle, desc, req.SourceURL)
+		(creator_id, external_id, part_id, page_no, ingest_mode, created_by, title, part_title, description, tags_json, source_url, cc_ver)
+		VALUES (?, ?, ?, ?, 'FILE_UPLOAD', ?, ?, ?, ?, ?, ?, 0)`,
+		creatorID, externalID, partID, pageNo, sess.UserID, req.Title, req.PartTitle, desc, tags, req.SourceURL)
 	if err != nil {
 		var me *mysql.MySQLError
 		if errors.As(err, &me) && me.Number == 1062 {
@@ -191,13 +203,10 @@ func (s *Server) createVideo(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
-	if err := db.InsertVideoTags(ctx, tx, uint64(videoID), req.Tags); err != nil {
-		fail(c, http.StatusInternalServerError, "db_error")
-		return
-	}
 	// Indexed before the commit: an orphan meta document is harmless (no row
-	// matches it), while a committed row without one would be unsearchable.
-	if err := s.search.IndexMeta(uint64(videoID), req.Title, req.PartTitle,
+	// matches it), while a committed row without one would be unsearchable. The
+	// document carries the tags too, so keyword search reaches them.
+	if err := s.search.IndexMeta(uint64(videoID), req.Title, req.PartTitle, normalized,
 		search.Meta{CreatorID: creatorID, Platform: creatorPlatform}); err != nil {
 		fail(c, http.StatusInternalServerError, "search_error")
 		return
@@ -476,7 +485,7 @@ func (s *Server) uploadChunk(c *gin.Context) {
 	}
 	etag, err := s.blob.UploadPart(ctx, s.blob.Tmp, uploadStagingKey(videoID), payload.UploadID, int32(part), bytes.NewReader(buf))
 	if err != nil {
-		log.Printf("upload part %d (video %d): %v", part, videoID, err)
+		slog.Error("upload part", "part", part, "video_id", videoID, "err", err)
 		fail(c, http.StatusBadGateway, "storage_error")
 		return
 	}
@@ -618,7 +627,7 @@ func (s *Server) uploadComplete(c *gin.Context) {
 		} else if digest, size, oerr := s.blob.ObjectSHA256(ctx, s.blob.Tmp, staging); oerr == nil &&
 			size == payload.TotalSize && digest == payload.FileSHA256 {
 			if cerr := s.blob.CopyObject(ctx, s.blob.Tmp, staging, s.blob.Perm, finalKey); cerr != nil {
-				log.Printf("upload complete video %d: recover staging copy: %v", videoID, cerr)
+				slog.Error("upload complete recover staging copy", "video_id", videoID, "err", cerr)
 				fail(c, http.StatusBadGateway, "storage_error")
 				return
 			}
@@ -631,7 +640,7 @@ func (s *Server) uploadComplete(c *gin.Context) {
 		_ = s.blob.Delete(ctx, s.blob.Tmp, staging)
 		_ = s.blob.AbortMultipart(ctx, s.blob.Tmp, staging, payload.UploadID)
 		assembled = true
-		log.Printf("upload complete video %d: recovered already-assembled object", videoID)
+		slog.Info("upload complete recovered assembled object", "video_id", videoID)
 	}
 	if !assembled {
 		var got int64
@@ -658,7 +667,7 @@ func (s *Server) uploadComplete(c *gin.Context) {
 					return
 				}
 				preVerified = true
-				log.Printf("upload complete video %d: sha256 verified before multipart completion", videoID)
+				slog.Info("upload complete sha256 verified pre-assembly", "video_id", videoID)
 			}
 		}
 
@@ -715,7 +724,7 @@ func (s *Server) uploadComplete(c *gin.Context) {
 	if err := s.orch.Close(ctx, row.ID, nil, orchestrator.Result{}); err != nil {
 		// Close already rolled back its own transaction; mark the row FAILED through
 		// the same settlement path so FRAMES/ASR do not wait forever (§3.1⑤).
-		log.Printf("upload complete close task %d: %v", row.ID, err)
+		slog.Error("upload complete close task", "task_id", row.ID, "err", err)
 		s.failUploadMedia(ctx, row.ID, videoID, "close_failed")
 		fail(c, http.StatusInternalServerError, "close_failed")
 		return
@@ -759,7 +768,7 @@ func (s *Server) failUploadMedia(ctx context.Context, taskID, videoID uint64, re
 		return
 	}
 	if err := s.orch.Close(ctx, taskID, errors.New(reason), orchestrator.Result{}); err != nil {
-		log.Printf("upload failure close task %d: %v", taskID, err)
+		slog.Error("upload failure close task", "task_id", taskID, "err", err)
 		// Last-resort settlement: a retry can still recover the group from a
 		// FAILED MEDIA row, but leaving it RUNNING would block both retry and
 		// delete until the 24h stale sweep.
@@ -848,13 +857,17 @@ func (s *Server) listTasks(c *gin.Context) {
 	for idRows.Next() {
 		var gid uint64
 		if err := idRows.Scan(&gid); err != nil {
-			idRows.Close()
+			_ = idRows.Close()
 			fail(c, http.StatusInternalServerError, "db_error")
 			return
 		}
 		groupIDs = append(groupIDs, gid)
 	}
-	idRows.Close()
+	_ = idRows.Close()
+	if err := idRows.Err(); err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
 	if len(groupIDs) == 0 {
 		c.JSON(http.StatusOK, gin.H{"items": []taskGroupView{}, "total": total, "page": page, "size": size})
 		return
@@ -877,7 +890,7 @@ func (s *Server) listTasks(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	order := make([]uint64, 0, len(groupIDs))
 	groups := make(map[uint64]*taskGroupView, len(groupIDs))
@@ -909,6 +922,10 @@ func (s *Server) listTasks(c *gin.Context) {
 			g.UpdatedAt = updated.Format(time.RFC3339)
 		}
 		g.Members = append(g.Members, m)
+	}
+	if err := rows.Err(); err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
 	}
 
 	taskIDs := make([]uint64, 0, len(groups)*3)
@@ -954,7 +971,10 @@ func (s *Server) listTasks(c *gin.Context) {
 					current[fmt.Sprintf("%d:%s", vid, typ)] = mid
 				}
 			}
-			slotRows.Close()
+			if rerr := slotRows.Err(); rerr != nil {
+				slog.Warn("task slot scan", "err", rerr)
+			}
+			_ = slotRows.Close()
 		}
 	}
 

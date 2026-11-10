@@ -11,11 +11,12 @@ export const uploadState = reactive({
   cancel: null as null | (() => void),
 })
 
-export function beginUpload(title: string) {
+export function beginUpload(title: string, cancel: null | (() => void) = null) {
   uploadState.busy = true
   uploadState.title = title
   uploadState.phase = '准备中'
   uploadState.progress = 0
+  uploadState.cancel = cancel
 }
 
 export function updateUpload(phase: string, progress: number) {

@@ -8,7 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -21,6 +21,7 @@ import (
 	"upseek/internal/imageio"
 	"upseek/internal/media"
 	"upseek/internal/orchestrator"
+	"upseek/internal/search"
 	"upseek/internal/tasks"
 	"upseek/internal/vector"
 )
@@ -62,7 +63,7 @@ func (d *Dispatcher) runVisual(ctx context.Context, row *tasks.Row) (orchestrato
 			return orchestrator.Result{}, fmt.Errorf("manifest: %w", err)
 		}
 		// tmp expired: rebuild the anchor frames from the permanent media (§3.3).
-		log.Printf("visual %d: frame manifest expired, regenerating from media", row.ID)
+		slog.Info("frame manifest expired, regenerating from media", "task_id", row.ID)
 		raw, err = d.regenerateFrames(ctx, row)
 		if err != nil {
 			return orchestrator.Result{}, fmt.Errorf("regenerate frames: %w", err)
@@ -128,7 +129,7 @@ func (d *Dispatcher) runVisual(ctx context.Context, row *tasks.Row) (orchestrato
 		return orchestrator.Result{}, err
 	}
 	if len(cached) > 0 {
-		log.Printf("visual %d: resuming %d/%d cached embedding batch(es)", row.ID, len(cached), batchCount)
+		slog.Info("resuming cached embedding batches", "task_id", row.ID, "cached", len(cached), "batches", batchCount)
 	}
 	d.report(ctx, row, 30, fmt.Sprintf("开始向量化（%d 批）", batchCount))
 	vecs := make([][]float32, 0, len(urls))
@@ -207,15 +208,17 @@ func (d *Dispatcher) runVisual(ctx context.Context, row *tasks.Row) (orchestrato
 		points = append(points, vector.Point{
 			ID:     uuidV4(),
 			Vector: vecs[c.Medoid],
-			Payload: map[string]any{
-				"video_item_id": row.VideoItemID,
-				"visual_ver":    row.ID,
-				"creator_id":    creatorID,
-				"platform":      platform,
-				"pub_ts":        pubTS,
-				"frame_count":   len(c.Members),
-				"rep_sec":       m.Frames[c.Medoid].StartSec,
-				"intervals":     intervalsOf(c.Members, m.Frames),
+			// The searcher decodes exactly this type; keeping the literal and the
+			// reader on one struct is what makes a field rename fail to compile.
+			Payload: search.VisualFramePayload{
+				VideoItemID: row.VideoItemID,
+				VisualVer:   row.ID,
+				CreatorID:   creatorID,
+				Platform:    platform,
+				PubTS:       pubTS,
+				FrameCount:  len(c.Members),
+				RepSec:      m.Frames[c.Medoid].StartSec,
+				Intervals:   intervalsOf(c.Members, m.Frames),
 			},
 		})
 	}
@@ -293,20 +296,15 @@ func (d *Dispatcher) loadVecBatches(ctx context.Context, prefix string, dim int)
 	return out, nil
 }
 
-type interval struct {
-	StartSec float64 `json:"start_sec"`
-	EndSec   float64 `json:"end_sec"`
-}
-
 // intervalsOf merges member frame spans that are adjacent within one second.
-func intervalsOf(members []int, frames []manifestFrame) []interval {
-	spans := make([]interval, 0, len(members))
+func intervalsOf(members []int, frames []manifestFrame) []search.Interval {
+	spans := make([]search.Interval, 0, len(members))
 	for _, m := range members {
-		spans = append(spans, interval{StartSec: frames[m].StartSec, EndSec: frames[m].EndSec})
+		spans = append(spans, search.Interval{StartSec: frames[m].StartSec, EndSec: frames[m].EndSec})
 	}
 	sort.Slice(spans, func(i, j int) bool { return spans[i].StartSec < spans[j].StartSec })
 
-	out := make([]interval, 0, len(spans))
+	out := make([]search.Interval, 0, len(spans))
 	for _, s := range spans {
 		if n := len(out); n > 0 && s.StartSec-out[n-1].EndSec <= 1.0 {
 			if s.EndSec > out[n-1].EndSec {
@@ -336,7 +334,7 @@ func (d *Dispatcher) regenerateFrames(ctx context.Context, row *tasks.Row) ([]by
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	src := filepath.Join(dir, "video.m4s")
 	if err := d.blob.DownloadTo(ctx, d.blob.Perm, fmt.Sprintf("media/%d/video.m4s", row.VideoItemID), src); err != nil {
 		return nil, err
@@ -354,15 +352,15 @@ func (d *Dispatcher) regenerateFrames(ctx context.Context, row *tasks.Row) ([]by
 		w, h := fitLongSide(info.Width, info.Height, 640)
 		rgb, err := render(w, h)
 		if err != nil {
-			return err
+			return fmt.Errorf("regenerateFrames: %w", err)
 		}
 		buf, err := imageio.EncodeWebP(rgbaFromRGB(rgb), w, h, w*4, 80)
 		if err != nil {
-			return err
+			return fmt.Errorf("regenerateFrames: %w", err)
 		}
 		key := fmt.Sprintf("%s/%d.webp", prefix, seq)
 		if err := d.blob.PutBytes(ctx, d.blob.Tmp, key, buf, "image/webp"); err != nil {
-			return err
+			return fmt.Errorf("regenerateFrames: %w", err)
 		}
 		keys[seq] = key
 		return nil

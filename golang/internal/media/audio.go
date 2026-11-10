@@ -91,7 +91,7 @@ func ExtractAudio(path, outPath string) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer out.Close()
+	defer func() { _ = out.Close() }()
 
 	// Placeholder WAV header, patched once the data length is known.
 	if _, err := out.Write(make([]byte, 44)); err != nil {
@@ -123,7 +123,7 @@ func ExtractAudio(path, outPath string) (float64, error) {
 		for {
 			chunk, n, err := swrDrain(swr, 4096)
 			if err != nil {
-				return err
+				return fmt.Errorf("ExtractAudio: %w", err)
 			}
 			if n <= 0 {
 				return nil
@@ -228,8 +228,10 @@ func writeWAVHeader(f *os.File, samples int) error {
 	copy(hdr[36:], "data")
 	binary.LittleEndian.PutUint32(hdr[40:], dataLen)
 	if _, err := f.Seek(0, 0); err != nil {
-		return err
+		return fmt.Errorf("writeWAVHeader: %w", err)
 	}
-	_, err := f.Write(hdr)
-	return err
+	if _, err := f.Write(hdr); err != nil {
+		return fmt.Errorf("writeWAVHeader: %w", err)
+	}
+	return nil
 }

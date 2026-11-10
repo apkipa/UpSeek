@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"upseek/internal/db"
 	"upseek/internal/extractor"
 	"upseek/internal/tasks"
 )
@@ -107,8 +108,8 @@ func (s *Server) getSummary(c *gin.Context) {
 		sourceURL  string
 	)
 	if err := s.db.QueryRowContext(ctx,
-		"SELECT v.summary_ver, v.asr_ver, v.cc_ver, c.platform, v.external_id, v.page_no, v.source_url "+
-			"FROM video_item v JOIN creator c ON c.id = v.creator_id WHERE v.id = ?", videoID).
+		"SELECT v.summary_ver, v.asr_ver, v.cc_ver, c.platform, v.external_id, v.page_no, v.source_url"+
+			db.VideoJoin+" WHERE v.id = ?", videoID).
 		Scan(&summaryVer, &asrVer, &ccVer, &platform, &externalID, &pageNo, &sourceURL); err != nil {
 		fail(c, http.StatusNotFound, "not_found")
 		return

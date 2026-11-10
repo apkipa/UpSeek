@@ -38,7 +38,7 @@ from .common import (
     vram_used_mib,
     with_cancel,
 )
-from .visual_engine import MODEL_ID, MRL_DIMS, VisualEngine
+from .visual_engine import MRL_DIMS, VisualEngine
 
 MAX_ITEMS = 64
 log = logging.getLogger("uvicorn")  # uvicorn-configured handler; own logger would drop INFO

@@ -3,7 +3,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
-	"log"
+	"log/slog"
 
 	"upseek/internal/db"
 	"upseek/internal/orchestrator"
@@ -19,10 +19,10 @@ func ReconcilePending(ctx context.Context, database *db.DB, pub queue.Publisher,
 			"v.creator_id, v.external_id, v.part_id FROM video_task t "+
 			"JOIN video_item v ON v.id = t.video_item_id WHERE t.status = ?", tasks.StatusPending)
 	if err != nil {
-		log.Printf("reconcile: %v", err)
+		slog.Error("reconcile scan", "err", err)
 		return
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	type job struct {
 		id         uint64
@@ -42,6 +42,10 @@ func ReconcilePending(ctx context.Context, database *db.DB, pub queue.Publisher,
 			return
 		}
 		jobs = append(jobs, j)
+	}
+	if err := rows.Err(); err != nil {
+		slog.Error("reconcile scan rows", "err", err)
+		return
 	}
 
 	sent := 0
@@ -65,20 +69,20 @@ func ReconcilePending(ctx context.Context, database *db.DB, pub queue.Publisher,
 			Stage:       queue.TagForType(j.task),
 			Attempt:     j.attempt,
 		}); err != nil {
-			log.Printf("reconcile task %d: %v", j.id, err)
+			slog.Error("reconcile publish", "task_id", j.id, "err", err)
 			if orch != nil {
 				if ferr := orch.FailPendingTask(ctx, j.id, publishFailure(err)); ferr != nil {
-					log.Printf("reconcile task %d: mark failed: %v", j.id, ferr)
+					slog.Error("reconcile mark failed", "task_id", j.id, "err", ferr)
 				}
 			} else if ferr := tasks.FailIfPending(ctx, database, j.id, publishFailure(err)); ferr != nil {
-				log.Printf("reconcile task %d: mark failed: %v", j.id, ferr)
+				slog.Error("reconcile mark failed", "task_id", j.id, "err", ferr)
 			}
 			continue
 		}
 		sent++
 	}
 	if sent > 0 {
-		log.Printf("reconcile: republished %d pending task(s)", sent)
+		slog.Info("reconcile republished", "tasks", sent)
 	}
 }
 

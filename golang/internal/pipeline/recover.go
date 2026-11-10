@@ -2,7 +2,7 @@ package pipeline
 
 import (
 	"context"
-	"log"
+	"log/slog"
 
 	"upseek/internal/db"
 	"upseek/internal/orchestrator"
@@ -19,26 +19,31 @@ func RecoverStale(ctx context.Context, database *db.DB, orch *orchestrator.Servi
 		"SELECT id FROM video_task WHERE status = ? AND updated_at < NOW() - INTERVAL 24 HOUR",
 		tasks.StatusRunning)
 	if err != nil {
-		log.Printf("recover: %v", err)
+		slog.Error("recover stale scan", "err", err)
 		return
 	}
 	var ids []uint64
 	for rows.Next() {
 		var id uint64
 		if err := rows.Scan(&id); err != nil {
-			log.Printf("recover: %v", err)
+			slog.Error("recover stale scan row", "err", err)
 			break
 		}
 		ids = append(ids, id)
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		slog.Error("recover stale scan rows", "err", err)
+		_ = rows.Close()
+		return
+	}
+	_ = rows.Close()
 	for _, id := range ids {
 		if err := orch.FailTask(ctx, id, "stale_running"); err != nil {
-			log.Printf("recover task %d: %v", id, err)
+			slog.Error("recover fail task", "task_id", id, "err", err)
 		}
 	}
 	if len(ids) > 0 {
-		log.Printf("recover: failed %d stale running task(s)", len(ids))
+		slog.Warn("recovered stale running tasks", "tasks", len(ids))
 	}
 }
 
@@ -62,7 +67,7 @@ func RebuildIndexes(ctx context.Context, database *db.DB, pub queue.Publisher, o
 
 	rows, err := database.QueryContext(ctx, query, args...)
 	if err != nil {
-		log.Printf("rebuild index: %v", err)
+		slog.Error("rebuild index scan", "err", err)
 		return
 	}
 	type rebuildItem struct {
@@ -75,19 +80,24 @@ func RebuildIndexes(ctx context.Context, database *db.DB, pub queue.Publisher, o
 	for rows.Next() {
 		var it rebuildItem
 		if err := rows.Scan(&it.id, &it.creatorID, &it.externalID, &it.partID); err != nil {
-			log.Printf("rebuild index: %v", err)
+			slog.Error("rebuild index scan row", "err", err)
 			break
 		}
 		items = append(items, it)
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		slog.Error("rebuild index scan rows", "err", err)
+		_ = rows.Close()
+		return
+	}
+	_ = rows.Close()
 
 	queued := 0
 	for _, it := range items {
 		id := it.id
 		groupID, rowIDs, err := appendIndexGroup(ctx, database, id)
 		if err != nil {
-			log.Printf("rebuild index %d: %v", id, err)
+			slog.Error("rebuild index", "video_id", id, "err", err)
 			continue
 		}
 		taskID := rowIDs[tasks.TypeIndex]
@@ -107,19 +117,19 @@ func RebuildIndexes(ctx context.Context, database *db.DB, pub queue.Publisher, o
 			PartID:      it.partID,
 			Stage:       queue.TagForType(tasks.TypeIndex),
 		}); err != nil {
-			log.Printf("rebuild index %d publish: %v", id, err)
+			slog.Error("rebuild index publish", "video_id", id, "err", err)
 			if orch != nil {
 				if ferr := orch.FailPendingTask(ctx, taskID, publishFailure(err)); ferr != nil {
-					log.Printf("rebuild index %d mark failed: %v", id, ferr)
+					slog.Error("rebuild index mark failed", "video_id", id, "err", ferr)
 				}
 			} else if ferr := tasks.FailIfPending(ctx, database, taskID, publishFailure(err)); ferr != nil {
-				log.Printf("rebuild index %d mark failed: %v", id, ferr)
+				slog.Error("rebuild index mark failed", "video_id", id, "err", ferr)
 			}
 		}
 		_ = groupID
 	}
 	if queued > 0 {
-		log.Printf("rebuild index: queued %d item(s)", queued)
+		slog.Info("rebuild index queued", "items", queued)
 	}
 }
 

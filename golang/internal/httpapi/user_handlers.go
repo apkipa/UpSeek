@@ -71,7 +71,7 @@ func (s *Server) listUsers(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	items := make([]userView, 0, size)
 	for rows.Next() {
@@ -85,6 +85,10 @@ func (s *Server) listUsers(c *gin.Context) {
 		}
 		u.CreatedAt = created.Format(time.RFC3339)
 		items = append(items, u)
+	}
+	if err := rows.Err(); err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
 }

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"database/sql"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -57,7 +58,7 @@ func (s *Server) redoVideo(c *gin.Context) {
 	)
 	err = tx.QueryRowContext(ctx,
 		"SELECT source_url, ingest_mode FROM video_item WHERE id = ? FOR UPDATE", videoID).Scan(&sourceURL, &ingestMode)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "video_not_found")
 		return
 	}

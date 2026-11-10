@@ -21,16 +21,19 @@ func New(base string) *Client {
 	return &Client{base: base, hc: &http.Client{Timeout: 60 * time.Second}}
 }
 
+// Point and ScoredPoint carry the payload as raw JSON: each collection has its
+// own schema, so the vector client has no business decoding it into a map first
+// and forcing every caller to re-assert types afterwards.
 type Point struct {
-	ID      string         `json:"id"`
-	Vector  []float32      `json:"vector"`
-	Payload map[string]any `json:"payload"`
+	ID      string    `json:"id"`
+	Vector  []float32 `json:"vector"`
+	Payload any       `json:"payload"`
 }
 
 type ScoredPoint struct {
-	ID      string         `json:"id"`
-	Score   float64        `json:"score"`
-	Payload map[string]any `json:"payload"`
+	ID      string          `json:"id"`
+	Score   float64         `json:"score"`
+	Payload json.RawMessage `json:"payload"`
 }
 
 type Filter struct {
@@ -96,7 +99,7 @@ func (c *Client) EnsureCollection(ctx context.Context, name string, dim int) err
 		"on_disk_payload": true,
 	}
 	if code, raw, err := c.do(ctx, http.MethodPut, "/collections/"+name, body); err != nil {
-		return err
+		return fmt.Errorf("EnsureCollection: %w", err)
 	} else if code != http.StatusOK {
 		return fmt.Errorf("create collection: %d %s", code, raw)
 	}
@@ -114,7 +117,7 @@ func (c *Client) EnsureCollection(ctx context.Context, name string, dim int) err
 	for _, idx := range indexes {
 		payload := map[string]any{"field_name": idx.field, "field_schema": idx.schema}
 		if code, raw, err := c.do(ctx, http.MethodPut, "/collections/"+name+"/index", payload); err != nil {
-			return err
+			return fmt.Errorf("EnsureCollection: %w", err)
 		} else if code != http.StatusOK {
 			return fmt.Errorf("index %s: %d %s", idx.field, code, raw)
 		}
@@ -135,7 +138,7 @@ func (c *Client) Upsert(ctx context.Context, name string, points []Point) error 
 		body := map[string]any{"points": points[start:end]}
 		code, raw, err := c.do(ctx, http.MethodPut, "/collections/"+name+"/points?wait=true", body)
 		if err != nil {
-			return err
+			return fmt.Errorf("Upsert: %w", err)
 		}
 		if code != http.StatusOK {
 			return fmt.Errorf("upsert: %d %s", code, raw)
@@ -148,7 +151,7 @@ func (c *Client) DeleteByFilter(ctx context.Context, name string, filter Filter)
 	body := map[string]any{"filter": filter}
 	code, raw, err := c.do(ctx, http.MethodPost, "/collections/"+name+"/points/delete?wait=true", body)
 	if err != nil {
-		return err
+		return fmt.Errorf("DeleteByFilter: %w", err)
 	}
 	// A collection that was never created holds no points, so archiving must not
 	// fail on a registered-but-unused model space.
@@ -215,7 +218,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any) (int, []
 	if err != nil {
 		return 0, nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	return resp.StatusCode, raw, nil
 }

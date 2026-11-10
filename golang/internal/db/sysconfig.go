@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -60,7 +62,7 @@ func (c *SysConfig) Get(ctx context.Context, key string) (json.RawMessage, error
 
 	var raw []byte
 	err := c.db.QueryRowContext(ctx, "SELECT cfg_value FROM sys_config WHERE cfg_key = ?", key).Scan(&raw)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrConfigNotFound
 	}
 	if err != nil {
@@ -82,7 +84,7 @@ func (c *SysConfig) Set(ctx context.Context, key string, value json.RawMessage) 
 	if _, err := c.db.ExecContext(ctx,
 		"INSERT INTO sys_config (cfg_key, cfg_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE cfg_value = VALUES(cfg_value)",
 		key, []byte(value)); err != nil {
-		return err
+		return fmt.Errorf("Set: %w", err)
 	}
 	if c.rdb != nil {
 		_ = c.rdb.Set(ctx, c.redisKey(key), []byte(value), c.ttl).Err()

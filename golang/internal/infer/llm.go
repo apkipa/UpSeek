@@ -100,7 +100,7 @@ func (c *HTTPLLM) complete(ctx context.Context, system, user, imageURL string, s
 	if err != nil {
 		return nil, fmt.Errorf("llm: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, retry.After(fmt.Errorf("llm: 429 %s", strings.TrimSpace(string(raw[:min(len(raw), 300)]))), retryAfter(resp))
@@ -145,11 +145,4 @@ func (s *StubLLM) CompleteJSON(context.Context, string, string, map[string]any) 
 		},
 	}
 	return json.Marshal(doc)
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

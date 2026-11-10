@@ -1,7 +1,6 @@
 package search
 
 import (
-	"math"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -202,18 +201,14 @@ func scoreWindow(win []Fragment, denom float64) Hit {
 	// Ties for the heaviest fragment are resolved by the total window score: the
 	// occurrence closest to its partners wins, which is what "得分最大的一组片段"
 	// asks for when a term repeats inside one window.
-	best, bestNum := -1, -1.0
+	bestNum := -1.0
 	for i, f := range win {
 		if f.Weight != maxWeight {
 			continue
 		}
-		num := windowScore(win, i)
-		if num > bestNum {
-			best, bestNum = i, num
+		if num := windowScore(win, i); num > bestNum {
+			bestNum = num
 		}
-	}
-	if best < 0 {
-		best = 0
 	}
 	score := bestNum / denom
 	if score > 1 {
@@ -349,8 +344,3 @@ func gapDistance(a, b Fragment) int {
 	}
 	return 0
 }
-
-// RuneLen is a small helper used by callers that slice the normalized text.
-func RuneLen(s string) int { return len([]rune(s)) }
-
-var _ = math.Abs

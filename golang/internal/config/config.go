@@ -146,7 +146,12 @@ func defaults() Config {
 	return Config{
 		HTTPAddr: ":8090",
 
-		MySQLDSN: "root:upseek@tcp(127.0.0.1:3307)/upseek?parseTime=true&charset=utf8mb4&collation=utf8mb4_0900_ai_ci&loc=Local",
+		// The DATETIME columns hold UTC wall-clock, written by CURRENT_TIMESTAMP
+		// and NOW, and the API renders that same value as UTC (loc=UTC). The
+		// session time zone is pinned to +00:00 so this holds whatever the
+		// server's system or global zone is: the app must not inherit the
+		// database container's clock configuration.
+		MySQLDSN: "root:upseek@tcp(127.0.0.1:3307)/upseek?parseTime=true&charset=utf8mb4&collation=utf8mb4_0900_ai_ci&loc=UTC&time_zone=%27%2B00%3A00%27",
 
 		RedisCoreAddr:  "127.0.0.1:6380",
 		RedisCacheAddr: "127.0.0.1:6381",

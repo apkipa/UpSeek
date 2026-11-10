@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -79,6 +80,16 @@ func (s *Server) createFromURL(c *gin.Context, req createVideoRequest) {
 		partID = ids.BVID
 	}
 
+	normalized := db.NormalizeTags(meta.Tags)
+	var tags any
+	if len(normalized) > 0 {
+		raw, err := json.Marshal(normalized)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, "db_error")
+			return
+		}
+		tags = string(raw)
+	}
 	var desc any
 	if meta.Description != "" {
 		desc = meta.Description
@@ -91,10 +102,10 @@ func (s *Server) createFromURL(c *gin.Context, req createVideoRequest) {
 	sess := currentSession(c)
 	res, err := tx.ExecContext(ctx, `INSERT INTO video_item
 		(creator_id, external_id, part_id, page_no, ingest_mode, created_by, title, part_title,
-		 description, duration_sec, pub_time, source_url, cc_ver)
-		VALUES (?, ?, ?, ?, 'URL_FETCH', ?, ?, ?, ?, ?, ?, ?, NULL)`,
+		 description, tags_json, duration_sec, pub_time, source_url, cc_ver)
+		VALUES (?, ?, ?, ?, 'URL_FETCH', ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
 		creatorID, ids.BVID, partID, ids.PageNo, sess.UserID, title, meta.PartTitle,
-		desc, meta.DurationSec, pub, sourceURL)
+		desc, tags, meta.DurationSec, pub, sourceURL)
 	if err != nil {
 		var me *mysql.MySQLError
 		if errors.As(err, &me) && me.Number == 1062 {
@@ -109,15 +120,11 @@ func (s *Server) createFromURL(c *gin.Context, req createVideoRequest) {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
-	if err := db.InsertVideoTags(ctx, tx, uint64(videoID), meta.Tags); err != nil {
-		fail(c, http.StatusInternalServerError, "db_error")
-		return
-	}
 	var pubTS int64
 	if meta.PubTime != nil {
 		pubTS = meta.PubTime.Unix()
 	}
-	if err := s.search.IndexMeta(uint64(videoID), title, meta.PartTitle,
+	if err := s.search.IndexMeta(uint64(videoID), title, meta.PartTitle, normalized,
 		search.Meta{CreatorID: creatorID, Platform: ids.Platform, PubTS: pubTS}); err != nil {
 		fail(c, http.StatusInternalServerError, "search_error")
 		return

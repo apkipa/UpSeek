@@ -150,7 +150,7 @@ onBeforeUnmount(() => {
       </option>
       <option v-for="c in items" :key="c.id" :value="c.id">{{ c.name }}（{{ c.platform }}）</option>
     </select>
-    <div class="cp-foot">
+    <div class="cp-foot" :class="{ 'is-empty': !error && !loading && items.length >= total }">
       <span v-if="error" class="error">
         {{ error }}
         <button type="button" class="link" @click="retry">重试</button>
@@ -173,6 +173,9 @@ onBeforeUnmount(() => {
 .creator-picker { display: grid; gap: 4px; min-width: 0; }
 .cp-search, .cp-select { width: 100%; min-width: 0; }
 .cp-foot { min-height: 18px; }
+/* An empty foot only reserved height; hide it so the picker matches the height of
+   the select/input it sits next to. */
+.cp-foot.is-empty { display: none; }
 .cp-foot .error, .cp-foot .muted { font-size: 12px; }
 .cp-foot .link { background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; font-size: 12px; }
 </style>

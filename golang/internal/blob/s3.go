@@ -95,7 +95,7 @@ func (c *Client) ListParts(ctx context.Context, bucket, key, uploadID string) ([
 func (c *Client) CompleteMultipart(ctx context.Context, bucket, key, uploadID string) error {
 	parts, err := c.ListParts(ctx, bucket, key, uploadID)
 	if err != nil {
-		return err
+		return fmt.Errorf("CompleteMultipart: %w", err)
 	}
 	if len(parts) == 0 {
 		return errors.New("no parts uploaded")
@@ -113,7 +113,10 @@ func (c *Client) CompleteMultipart(ctx context.Context, bucket, key, uploadID st
 		UploadId:        aws.String(uploadID),
 		MultipartUpload: &types.CompletedMultipartUpload{Parts: completed},
 	})
-	return err
+	if err != nil {
+		return fmt.Errorf("CompleteMultipart: %w", err)
+	}
+	return nil
 }
 
 func (c *Client) AbortMultipart(ctx context.Context, bucket, key, uploadID string) error {
@@ -122,7 +125,10 @@ func (c *Client) AbortMultipart(ctx context.Context, bucket, key, uploadID strin
 		Key:      aws.String(key),
 		UploadId: aws.String(uploadID),
 	})
-	return err
+	if err != nil {
+		return fmt.Errorf("AbortMultipart: %w", err)
+	}
+	return nil
 }
 
 // ObjectSHA256 streams the object and returns its SHA-256 hex digest and size.
@@ -134,7 +140,7 @@ func (c *Client) ObjectSHA256(ctx context.Context, bucket, key string) (string, 
 	if err != nil {
 		return "", 0, err
 	}
-	defer out.Body.Close()
+	defer func() { _ = out.Body.Close() }()
 
 	h := sha256.New()
 	n, err := io.Copy(h, out.Body)
@@ -166,7 +172,7 @@ func (c *Client) GetBytes(ctx context.Context, bucket, key string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	defer out.Body.Close()
+	defer func() { _ = out.Body.Close() }()
 	return io.ReadAll(io.LimitReader(out.Body, 64<<20))
 }
 
@@ -177,17 +183,17 @@ func (c *Client) DownloadTo(ctx context.Context, bucket, key, path string) error
 		Key:    aws.String(key),
 	})
 	if err != nil {
-		return err
+		return fmt.Errorf("DownloadTo: %w", err)
 	}
-	defer out.Body.Close()
+	defer func() { _ = out.Body.Close() }()
 
 	f, err := os.Create(path)
 	if err != nil {
-		return err
+		return fmt.Errorf("DownloadTo: %w", err)
 	}
 	if _, err := io.Copy(f, out.Body); err != nil {
-		f.Close()
-		return err
+		_ = f.Close()
+		return fmt.Errorf("DownloadTo: %w", err)
 	}
 	return f.Close()
 }
@@ -199,7 +205,10 @@ func (c *Client) PutBytes(ctx context.Context, bucket, key string, data []byte, 
 		Body:        bytes.NewReader(data),
 		ContentType: aws.String(contentType),
 	})
-	return err
+	if err != nil {
+		return fmt.Errorf("PutBytes: %w", err)
+	}
+	return nil
 }
 
 // DownloadURLToFile streams an HTTP resource to disk, honouring per-platform
@@ -216,7 +225,7 @@ func DownloadURLToFile(ctx context.Context, hc *http.Client, target string, head
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("download %s: http %d", target, resp.StatusCode)
 	}
@@ -238,19 +247,22 @@ func (c *Client) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, d
 		Key:        aws.String(dstKey),
 		CopySource: aws.String(srcBucket + "/" + srcKey),
 	})
-	return err
+	if err != nil {
+		return fmt.Errorf("CopyObject: %w", err)
+	}
+	return nil
 }
 
 // UploadFileMultipart streams a local file into S3 with fixed-size parts.
 func (c *Client) UploadFileMultipart(ctx context.Context, bucket, key, path string, partSize int64) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return fmt.Errorf("UploadFileMultipart: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	uploadID, err := c.CreateMultipart(ctx, bucket, key)
 	if err != nil {
-		return err
+		return fmt.Errorf("UploadFileMultipart: %w", err)
 	}
 	chunk := make([]byte, partSize)
 	var part int32
@@ -260,10 +272,10 @@ func (c *Client) UploadFileMultipart(ctx context.Context, bucket, key, path stri
 			part++
 			if _, err := c.UploadPart(ctx, bucket, key, uploadID, part, bytes.NewReader(chunk[:n])); err != nil {
 				c.abortDetached(ctx, bucket, key, uploadID)
-				return err
+				return fmt.Errorf("UploadFileMultipart: %w", err)
 			}
 		}
-		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
 			break
 		}
 		if rerr != nil {
@@ -277,7 +289,7 @@ func (c *Client) UploadFileMultipart(ctx context.Context, bucket, key, path stri
 	}
 	if err := c.CompleteMultipart(ctx, bucket, key, uploadID); err != nil {
 		c.abortDetached(ctx, bucket, key, uploadID)
-		return err
+		return fmt.Errorf("UploadFileMultipart: %w", err)
 	}
 	return nil
 }
@@ -310,7 +322,7 @@ func (c *Client) AbortMultipartUploads(ctx context.Context, bucket, prefix strin
 		}
 		out, err := c.s3.ListMultipartUploads(ctx, in)
 		if err != nil {
-			return err
+			return fmt.Errorf("AbortMultipartUploads: %w", err)
 		}
 		for _, up := range out.Uploads {
 			if up.Key == nil || up.UploadId == nil {
@@ -321,7 +333,7 @@ func (c *Client) AbortMultipartUploads(ctx context.Context, bucket, prefix strin
 				Key:      up.Key,
 				UploadId: up.UploadId,
 			}); err != nil {
-				return err
+				return fmt.Errorf("AbortMultipartUploads: %w", err)
 			}
 		}
 		if !aws.ToBool(out.IsTruncated) {
@@ -369,7 +381,7 @@ func (c *Client) DeletePrefix(ctx context.Context, bucket, prefix string) error 
 			ContinuationToken: token,
 		})
 		if err != nil {
-			return err
+			return fmt.Errorf("DeletePrefix: %w", err)
 		}
 		for _, obj := range out.Contents {
 			if obj.Key == nil {
@@ -379,7 +391,7 @@ func (c *Client) DeletePrefix(ctx context.Context, bucket, prefix string) error 
 				Bucket: aws.String(bucket),
 				Key:    obj.Key,
 			}); err != nil {
-				return err
+				return fmt.Errorf("DeletePrefix: %w", err)
 			}
 		}
 		if !aws.ToBool(out.IsTruncated) {
@@ -394,7 +406,10 @@ func (c *Client) Delete(ctx context.Context, bucket, key string) error {
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
 	})
-	return err
+	if err != nil {
+		return fmt.Errorf("Delete: %w", err)
+	}
+	return nil
 }
 
 func (c *Client) Head(ctx context.Context, bucket, key string) (int64, error) {
@@ -408,16 +423,11 @@ func (c *Client) Head(ctx context.Context, bucket, key string) (int64, error) {
 	return aws.ToInt64(out.ContentLength), nil
 }
 
-var ErrNotExist = errors.New("object not found")
-
 // IsNotFound reports whether an S3 error means the object is absent (as opposed
 // to a timeout or an ambiguous failure).
 func IsNotFound(err error) bool {
 	if err == nil {
 		return false
-	}
-	if errors.Is(err, ErrNotExist) {
-		return true
 	}
 	var nf *types.NotFound
 	if errors.As(err, &nf) {
@@ -425,16 +435,4 @@ func IsNotFound(err error) bool {
 	}
 	var sne *types.NoSuchKey
 	return errors.As(err, &sne)
-}
-
-func WrapNotFound(err error) error {
-	var nf *types.NotFound
-	if errors.As(err, &nf) {
-		return ErrNotExist
-	}
-	var sne *types.NoSuchKey
-	if errors.As(err, &sne) {
-		return ErrNotExist
-	}
-	return fmt.Errorf("s3: %w", err)
 }

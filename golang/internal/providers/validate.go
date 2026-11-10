@@ -21,6 +21,7 @@ const probeTimeout = 3 * time.Second
 func Validate(ctx context.Context, key string, raw json.RawMessage) error {
 	cfg, err := parse(raw)
 	if err != nil {
+		// Surfaced verbatim as the invalid_config detail, so keep it readable.
 		return err
 	}
 	if cfg.ActiveModel == "" {
@@ -138,16 +139,16 @@ func probeModel(ctx context.Context, key, name string, m Model) error {
 func getJSON(ctx context.Context, client *http.Client, endpoint, credential string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("getJSON: %w", err)
 	}
 	if credential != "" {
 		req.Header.Set("Authorization", "Bearer "+credential)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("getJSON: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("status %d", resp.StatusCode)
 	}

@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -47,7 +47,7 @@ func (d *Dispatcher) runASR(ctx context.Context, row *tasks.Row) (orchestrator.R
 	if err != nil {
 		return orchestrator.Result{}, err
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 
 	audioKey := fmt.Sprintf("media/%d/audio.m4s", row.VideoItemID)
 	src := filepath.Join(dir, "audio.m4s")
@@ -140,14 +140,14 @@ func (d *Dispatcher) transcribe(ctx context.Context, client *infer.ASRClient, sr
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 
 	call := func(idx int, startMs, endMs int64) ([]infer.Segment, error) {
 		cacheKey := fmt.Sprintf("%s/%d.json", prefix, idx)
 		if raw, err := d.blob.GetBytes(ctx, d.blob.Tmp, cacheKey); err == nil {
 			var cached []infer.Segment
 			if json.Unmarshal(raw, &cached) == nil {
-				log.Printf("asr %d: reusing cached segment %d (%d cues)", row.ID, idx, len(cached))
+				slog.Info("reusing cached ASR segment", "task_id", row.ID, "segment", idx, "cues", len(cached))
 				return cached, nil
 			}
 		}
@@ -318,27 +318,23 @@ func wavFile(pcm []byte) []byte {
 
 // hotwords mirrors §4.2: creator name plus short tags, never long text.
 func (d *Dispatcher) hotwords(ctx context.Context, creatorID, videoID uint64) []string {
-	var name string
+	var (
+		name string
+		raw  []byte
+	)
 	_ = d.db.QueryRowContext(ctx, "SELECT name FROM creator WHERE id = ?", creatorID).Scan(&name)
+	_ = d.db.QueryRowContext(ctx, "SELECT tags_json FROM video_item WHERE id = ?", videoID).Scan(&raw)
 
 	out := make([]string, 0, 8)
 	if name != "" {
 		out = append(out, name)
 	}
-	// video_tag already holds trimmed, de-duplicated tags, so only the length
-	// ceiling from §4.2 is left to apply.
-	rows, err := d.db.QueryContext(ctx, "SELECT tag_raw FROM video_tag WHERE video_item_id = ? ORDER BY tag_norm", videoID)
-	if err != nil {
-		return out
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var tag string
-		if rows.Scan(&tag) != nil {
-			continue
-		}
-		if tag != "" && utf8.RuneCountInString(tag) <= 15 {
-			out = append(out, tag)
+	var tags []string
+	if len(raw) > 0 && json.Unmarshal(raw, &tags) == nil {
+		for _, tag := range tags {
+			if tag != "" && utf8.RuneCountInString(tag) <= 15 {
+				out = append(out, tag)
+			}
 		}
 	}
 	return out

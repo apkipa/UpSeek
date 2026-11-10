@@ -331,7 +331,7 @@ func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]sub
 	if err != nil {
 		return nil, err
 	}
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 	idf := s.idfFunc(ctx, reader)
 
 	// §5.1 keeps only the Top-M hits before grouping; the cap is per request and
@@ -404,13 +404,20 @@ func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]sub
 func (s *Service) RemoveVideo(ctx context.Context, videoID uint64) error {
 	for _, track := range []string{"cc", "asr", MetaTrack} {
 		if err := Remove(s.idx, videoID, track); err != nil {
-			return err
+			return fmt.Errorf("RemoveVideo: %w", err)
 		}
 		if s.cache != nil {
 			_ = s.cache.Del(ctx, fmt.Sprintf("upseek:subdoc:%d:%s", videoID, track)).Err()
 		}
 	}
 	return nil
+}
+
+// termQuery builds an exact term lookup on one keyword field.
+func termQuery(field, value string) query.Query {
+	q := bleve.NewTermQuery(value)
+	q.SetField(field)
+	return q
 }
 
 // maxMetaIDs bounds one meta recall. A broader query returns a truncated set
@@ -420,12 +427,19 @@ const maxMetaIDs = 20000
 
 // IndexMeta writes the recall-only document for one video. title and partTitle
 // are joined with NUL so a phrase can never match across that boundary.
-func (s *Service) IndexMeta(videoID uint64, title, partTitle string, m Meta) error {
-	text := Normalize(strings.TrimSpace(title))
-	if pt := strings.TrimSpace(partTitle); pt != "" {
-		text += "\x00" + Normalize(pt)
+func (s *Service) IndexMeta(videoID uint64, title, partTitle string, tags []string, m Meta) error {
+	parts := make([]string, 0, 2+len(tags))
+	add := func(raw string) {
+		if text := Normalize(strings.TrimSpace(raw)); text != "" {
+			parts = append(parts, text)
+		}
 	}
-	return Upsert(s.idx, Doc{VideoItemID: videoID, Track: MetaTrack, NormSeq: text}, m)
+	add(title)
+	add(partTitle)
+	for _, tag := range tags {
+		add(tag)
+	}
+	return UpsertMeta(s.idx, videoID, parts, m)
 }
 
 // RecallMeta returns the videos whose meta document contains every term as a
@@ -456,9 +470,8 @@ func (s *Service) RecallMeta(ctx context.Context, terms []string) ([]uint64, err
 	if len(clause) == 0 {
 		return nil, nil
 	}
-	track := bleve.NewTermQuery(MetaTrack)
-	track.SetField("track")
-	req := bleve.NewSearchRequestOptions(bleve.NewConjunctionQuery(append(clause, track)...), maxMetaIDs, 0, false)
+	req := bleve.NewSearchRequestOptions(
+		bleve.NewConjunctionQuery(append(clause, termQuery("track", MetaTrack))...), maxMetaIDs, 0, false)
 	res, err := s.idx.SearchInContext(ctx, req)
 	if err != nil {
 		return nil, err
@@ -486,9 +499,7 @@ func (s *Service) SyncMeta(ctx context.Context) (int, error) {
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM video_item").Scan(&rows); err != nil {
 		return 0, err
 	}
-	track := bleve.NewTermQuery(MetaTrack)
-	track.SetField("track")
-	res, err := s.idx.SearchInContext(ctx, bleve.NewSearchRequestOptions(track, 0, 0, false))
+	res, err := s.idx.SearchInContext(ctx, bleve.NewSearchRequestOptions(termQuery("track", MetaTrack), 0, 0, false))
 	if err != nil {
 		return 0, err
 	}
@@ -496,27 +507,32 @@ func (s *Service) SyncMeta(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	rs, err := s.db.QueryContext(ctx,
-		`SELECT v.id, v.title, v.part_title, v.creator_id, COALESCE(c.platform, ''),
+		`SELECT v.id, v.title, v.part_title, v.tags_json, v.creator_id, COALESCE(c.platform, ''),
 		        COALESCE(UNIX_TIMESTAMP(v.pub_time), 0)
 		   FROM video_item v LEFT JOIN creator c ON c.id = v.creator_id`)
 	if err != nil {
 		return 0, err
 	}
-	defer rs.Close()
+	defer func() { _ = rs.Close() }()
 	n := 0
 	for rs.Next() {
 		var (
 			id        uint64
 			title     string
 			partTitle string
+			tagsJSON  []byte
 			creatorID uint64
 			platform  string
 			pubTS     int64
 		)
-		if err := rs.Scan(&id, &title, &partTitle, &creatorID, &platform, &pubTS); err != nil {
+		if err := rs.Scan(&id, &title, &partTitle, &tagsJSON, &creatorID, &platform, &pubTS); err != nil {
 			return n, err
 		}
-		if err := s.IndexMeta(id, title, partTitle, Meta{CreatorID: creatorID, Platform: platform, PubTS: pubTS}); err != nil {
+		var tags []string
+		if len(tagsJSON) > 0 {
+			_ = json.Unmarshal(tagsJSON, &tags)
+		}
+		if err := s.IndexMeta(id, title, partTitle, tags, Meta{CreatorID: creatorID, Platform: platform, PubTS: pubTS}); err != nil {
 			return n, err
 		}
 		n++
@@ -557,10 +573,13 @@ func (s *Service) recall(ctx context.Context, terms []string, limit int, f Filte
 		return nil, nil
 	}
 
-	disj := bleve.NewDisjunctionQuery(clause...)
-	final := query.Query(disj)
+	// The track restriction is part of the query, not a post-filter: meta
+	// documents carry title text under the same n-gram fields, and a hit there
+	// would be scored against a transcript it does not belong to.
+	tracks := bleve.NewDisjunctionQuery(termQuery("track", "asr"), termQuery("track", "cc"))
+	final := query.Query(bleve.NewConjunctionQuery(bleve.NewDisjunctionQuery(clause...), tracks))
 	if m := filterQuery(f); m != nil {
-		final = bleve.NewConjunctionQuery(disj, m)
+		final = bleve.NewConjunctionQuery(final, m)
 	}
 	req := bleve.NewSearchRequestOptions(final, limit, 0, false)
 	res, err := s.idx.SearchInContext(ctx, req)
@@ -574,50 +593,10 @@ func (s *Service) recall(ctx context.Context, terms []string, limit int, f Filte
 	return out, nil
 }
 
+// loadVideos applies the request filters in SQL, then hands the ids to the
+// shared reader both search paths use.
 func (s *Service) loadVideos(ctx context.Context, ids []uint64, f Filters) (map[uint64]videoRow, error) {
-	if len(ids) == 0 {
-		return map[uint64]videoRow{}, nil
-	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-	args := make([]any, 0, len(ids)+4)
-	for _, id := range ids {
-		args = append(args, id)
-	}
-
-	sqlText := "SELECT v.id, v.title, v.cover_key, c.name, c.platform, v.external_id, v.page_no, v.source_url, v.cc_ver, v.asr_ver, v.media_ver " +
-		"FROM video_item v JOIN creator c ON c.id = v.creator_id WHERE v.id IN (" + placeholders + ")"
-	if f.CreatorID != nil {
-		sqlText += " AND v.creator_id = ?"
-		args = append(args, *f.CreatorID)
-	}
-	if f.Platform != "" {
-		sqlText += " AND c.platform = ?"
-		args = append(args, f.Platform)
-	}
-	if f.FromUnix != nil {
-		sqlText += " AND v.pub_time >= FROM_UNIXTIME(?)"
-		args = append(args, *f.FromUnix)
-	}
-	if f.ToUnix != nil {
-		sqlText += " AND v.pub_time <= FROM_UNIXTIME(?)"
-		args = append(args, *f.ToUnix)
-	}
-
-	rows, err := s.db.QueryContext(ctx, sqlText, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make(map[uint64]videoRow, len(ids))
-	for rows.Next() {
-		var v videoRow
-		if err := rows.Scan(&v.id, &v.title, &v.coverKey, &v.creator, &v.platform, &v.externalID, &v.pageNo, &v.sourceURL, &v.ccVer, &v.asrVer, &v.mediaVer); err != nil {
-			return nil, err
-		}
-		out[v.id] = v
-	}
-	return out, rows.Err()
+	return loadVideoRows(ctx, s.db, ids, &f)
 }
 
 func (s *Service) newReader() (index.IndexReader, error) {

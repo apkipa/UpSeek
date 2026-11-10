@@ -3,6 +3,7 @@ package httpapi
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -54,7 +55,7 @@ func (s *Server) videoSnapshot(c *gin.Context) {
 	}
 	snap, err := s.readSnapshot(c, videoID)
 	if err != nil {
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			fail(c, http.StatusNotFound, "not_found")
 			return
 		}
@@ -103,7 +104,7 @@ func (s *Server) videoEvents(c *gin.Context) {
 			}
 			writeSSE(c, "snapshot", next)
 		case <-ticker.C:
-			fmt.Fprint(c.Writer, ": ping\n\n")
+			_, _ = fmt.Fprint(c.Writer, ": ping\n\n")
 			c.Writer.Flush()
 		}
 	}
@@ -114,7 +115,7 @@ func writeSSE(c *gin.Context, event string, payload any) {
 	if err != nil {
 		return
 	}
-	fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", event, string(raw))
+	_, _ = fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", event, string(raw))
 	c.Writer.Flush()
 }
 
@@ -147,7 +148,7 @@ func (s *Server) readSnapshot(c *gin.Context, videoID uint64) (videoSnapshot, er
 	if err != nil {
 		return snap, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	snap.Tasks = make([]taskSnapshot, 0, 6)
 	failedGroups := map[uint64]bool{}

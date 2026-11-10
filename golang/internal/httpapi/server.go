@@ -2,8 +2,12 @@ package httpapi
 
 import (
 	"context"
-	"log"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -49,26 +53,69 @@ func New(database *db.DB, cfg *db.SysConfig, sess *auth.Sessions, core *redis.Cl
 }
 
 // requestLogger never prints raw Cookie/Authorization values; only their
-// presence is recorded (§2.3).
+// presence is recorded (§2.3). Every request gets an id that is echoed back in
+// the response and attached to each record it writes, so one request can be
+// followed across the lines it produced.
 func requestLogger() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
+		id := newRequestID()
+		c.Writer.Header().Set("X-Request-Id", id)
 		c.Next()
-		mask := func(v string) string {
+		presence := func(v string) string {
 			if v == "" {
 				return "-"
 			}
 			return "***"
 		}
-		log.Printf("%s %s %d %s auth=%s cookie=%s", c.Request.Method, c.Request.URL.Path,
-			c.Writer.Status(), time.Since(start), mask(c.GetHeader("Authorization")), mask(c.GetHeader("Cookie")))
+		slog.Info("http request",
+			"request_id", id,
+			"method", c.Request.Method,
+			"path", c.Request.URL.Path,
+			"status", c.Writer.Status(),
+			"dur_ms", time.Since(start).Milliseconds(),
+			"auth", presence(c.GetHeader("Authorization")),
+			"cookie", presence(c.GetHeader("Cookie")),
+		)
 	}
+}
+
+// middlewares is the handler chain every request runs. requestLogger is the
+// outer one: a panic unwinds through Context.Next, so a logger nested inside the
+// recovery would lose the access record for the one request that crashed.
+func middlewares() []gin.HandlerFunc {
+	return []gin.HandlerFunc{requestLogger(), recoveryLogger()}
+}
+
+// recoveryLogger keeps a panic in the same log stream: gin.Recovery logs a
+// coloured plain-text block through its own stdlib logger, so the writer is nil
+// and the record below is the only output.
+func recoveryLogger() gin.HandlerFunc {
+	return gin.CustomRecoveryWithWriter(nil, func(c *gin.Context, recovered any) {
+		slog.Error("panic recovered",
+			"method", c.Request.Method,
+			"path", c.Request.URL.Path,
+			"panic", fmt.Sprint(recovered),
+			"stack", string(debug.Stack()),
+		)
+		if !c.Writer.Written() {
+			c.AbortWithStatus(http.StatusInternalServerError)
+			return
+		}
+		c.Abort()
+	})
+}
+
+func newRequestID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 func (s *Server) Router() *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(gin.Recovery(), requestLogger())
+	r.Use(middlewares()...)
 	// ClientIP must reflect the TCP peer, not a spoofable X-Forwarded-For
 	// (the login limiter keys on it).
 	_ = r.SetTrustedProxies(nil)
@@ -87,7 +134,6 @@ func (s *Server) Router() *gin.Engine {
 	authed.GET("/creators", s.requireRole("VIEWER"), s.listCreators)
 	authed.GET("/creators/:id", s.requireRole("VIEWER"), s.getCreator)
 	authed.GET("/creators/:id/avatar", s.requireRole("VIEWER"), s.getCreatorAvatar)
-	authed.GET("/tags", s.requireRole("VIEWER"), s.listTags)
 	authed.GET("/videos", s.requireRole("VIEWER"), s.listVideos)
 	authed.GET("/videos/:id", s.requireRole("VIEWER"), s.getVideo)
 	authed.GET("/videos/:id/cover", s.requireRole("VIEWER"), s.getCover)

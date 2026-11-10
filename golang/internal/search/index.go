@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/blevesearch/bleve/v2"
 	"github.com/blevesearch/bleve/v2/analysis"
@@ -40,22 +41,30 @@ func (t *RuneNGramTokenizer) Tokenize(input []byte) analysis.TokenStream {
 	return stream
 }
 
-func init() {
-	for n := 1; n <= 3; n++ {
-		nn := n
-		_ = registry.RegisterTokenizer(fmt.Sprintf("rune_ngram_%d", nn),
-			func(_ map[string]interface{}, _ *registry.Cache) (analysis.Tokenizer, error) {
-				return &RuneNGramTokenizer{N: nn}, nil
-			})
-		_ = registry.RegisterAnalyzer(fmt.Sprintf("rune%d", nn),
-			func(_ map[string]interface{}, cache *registry.Cache) (analysis.Analyzer, error) {
-				tok, err := cache.TokenizerNamed(fmt.Sprintf("rune_ngram_%d", nn))
-				if err != nil {
-					return nil, err
-				}
-				return &runeAnalyzer{tok: tok}, nil
-			})
-	}
+var analyzersOnce sync.Once
+
+// registerAnalyzers installs rune1..rune3 in Bleve's process-global registry.
+// It runs on open rather than from init because a stored index resolves its
+// recorded analyzer names during Open: whatever opens an index has to have
+// registered them first.
+func registerAnalyzers() {
+	analyzersOnce.Do(func() {
+		for n := 1; n <= 3; n++ {
+			nn := n
+			_ = registry.RegisterTokenizer(fmt.Sprintf("rune_ngram_%d", nn),
+				func(_ map[string]interface{}, _ *registry.Cache) (analysis.Tokenizer, error) {
+					return &RuneNGramTokenizer{N: nn}, nil
+				})
+			_ = registry.RegisterAnalyzer(fmt.Sprintf("rune%d", nn),
+				func(_ map[string]interface{}, cache *registry.Cache) (analysis.Analyzer, error) {
+					tok, err := cache.TokenizerNamed(fmt.Sprintf("rune_ngram_%d", nn))
+					if err != nil {
+						return nil, err
+					}
+					return &runeAnalyzer{tok: tok}, nil
+				})
+		}
+	})
 }
 
 func buildMapping() *mapping.IndexMappingImpl {
@@ -64,6 +73,8 @@ func buildMapping() *mapping.IndexMappingImpl {
 	kw := bleve.NewKeywordFieldMapping()
 	kw.Store = false
 	kw.IncludeInAll = false
+	// A keyword value is one term per document, so positions are dead weight.
+	kw.IncludeTermVectors = false
 
 	num := bleve.NewNumericFieldMapping()
 	num.Store = false
@@ -81,6 +92,9 @@ func buildMapping() *mapping.IndexMappingImpl {
 		f.Store = false
 		f.IncludeTermVectors = true
 		f.IncludeInAll = false
+		// Doc values are the reverse map used for sorting and faceting; nothing
+		// sorts on an n-gram field.
+		f.DocValues = false
 		dm.AddFieldMappingsAt(fmt.Sprintf("g%d", n), f)
 	}
 	im.DefaultMapping = dm
@@ -90,6 +104,7 @@ func buildMapping() *mapping.IndexMappingImpl {
 // OpenIndex opens (or creates) subtitles_v{version}.bleve and drops stale
 // version directories, per DESIGN_v2 §6.2.
 func OpenIndex(root string, version int) (bleve.Index, error) {
+	registerAnalyzers()
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return nil, err
 	}
@@ -114,6 +129,14 @@ func OpenIndex(root string, version int) (bleve.Index, error) {
 	return bleve.New(path, buildMapping())
 }
 
+// OpenExisting opens an index that was already built, without touching the
+// mapping. Tools use it instead of bleve.Open so they cannot open an index whose
+// analyzer names (rune1..rune3) are not registered yet.
+func OpenExisting(dir string) (bleve.Index, error) {
+	registerAnalyzers()
+	return bleve.Open(dir)
+}
+
 // Meta carries the filter dimensions stored next to the n-grams.
 type Meta struct {
 	CreatorID uint64
@@ -126,6 +149,22 @@ type Meta struct {
 // the n-grams at their absolute codepoint positions.
 func Upsert(index bleve.Index, doc Doc, meta Meta) error {
 	return index.Index(DocumentID(doc.VideoItemID, doc.Track), docFields(doc, meta))
+}
+
+// UpsertMeta writes the recall-only document for one video. Title, part title
+// and each tag are separate values of the same field: Bleve advances the
+// position between values, so a phrase never matches across them and no
+// separator rune is needed.
+func UpsertMeta(index bleve.Index, videoID uint64, parts []string, meta Meta) error {
+	return index.Index(DocumentID(videoID, MetaTrack), map[string]interface{}{
+		"track":      MetaTrack,
+		"platform":   meta.Platform,
+		"creator_id": float64(meta.CreatorID),
+		"pub_ts":     float64(meta.PubTS),
+		"g1":         parts,
+		"g2":         parts,
+		"g3":         parts,
+	})
 }
 
 func docFields(doc Doc, meta Meta) map[string]interface{} {
@@ -145,7 +184,11 @@ func docFields(doc Doc, meta Meta) map[string]interface{} {
 func BatchUpdate(index bleve.Index, videoID uint64, docs []Doc, removeTracks []string, meta Meta) error {
 	b := index.NewBatch()
 	for _, doc := range docs {
-		b.Index(DocumentID(doc.VideoItemID, doc.Track), docFields(doc, meta))
+		// A failed Index leaves the batch one document short while the batch
+		// itself would still commit, so the error has to stop the update here.
+		if err := b.Index(DocumentID(doc.VideoItemID, doc.Track), docFields(doc, meta)); err != nil {
+			return fmt.Errorf("batch index %s: %w", DocumentID(doc.VideoItemID, doc.Track), err)
+		}
 	}
 	for _, track := range removeTracks {
 		b.Delete(DocumentID(videoID, track))

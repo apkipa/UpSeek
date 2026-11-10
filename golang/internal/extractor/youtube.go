@@ -141,7 +141,7 @@ func (y *YouTube) Subtitles(ctx context.Context, ids IDs) ([]Segment, CCState, e
 	if err != nil {
 		return nil, CCUnknown, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, CCUnknown, fmt.Errorf("youtube subtitles: http %d", resp.StatusCode)
 	}

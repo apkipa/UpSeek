@@ -2,8 +2,12 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { api, fmtSeconds, type SubtitleHit, type SubtitleVideo, type VisualVideo } from '../api'
 import { friendlyError } from '../errors'
-import CreatorPicker from '../components/CreatorPicker.vue'
-import { Search as SearchIcon, Captions, AudioLines, ScanSearch, ImagePlus, History, X, LoaderCircle, Gauge, Inbox, ChevronLeft, ChevronRight, SlidersHorizontal } from '@lucide/vue'
+import SearchFilterDrawer, { type SearchFilterState } from '../components/SearchFilterDrawer.vue'
+import Pager from '../components/Pager.vue'
+import { dayEndUnix, dayStartUnix } from '../dates'
+import { Search as SearchIcon, Captions, AudioLines, ScanSearch, ImagePlus, History, X, LoaderCircle, Gauge, Inbox, SlidersHorizontal } from '@lucide/vue'
+
+const emit = defineEmits<{ openCreator: [id: number] }>()
 
 const mode = ref<'subtitle' | 'visual'>('subtitle')
 const query = ref('')
@@ -32,6 +36,34 @@ const filters = reactive({
   to_date: '',
   track: '',
 })
+
+const filterOpen = ref(false)
+const filterDrawerState = computed<SearchFilterState>(() => ({
+  creatorId: Number(filters.creator_id) || null,
+  platform: filters.platform,
+  track: filters.track,
+  videoId: filters.video_item_id,
+  fromDate: filters.from_date,
+  toDate: filters.to_date,
+}))
+const filterCount = computed(
+  () =>
+    (filters.creator_id ? 1 : 0) + (filters.platform ? 1 : 0) + (filters.track ? 1 : 0) +
+    (filters.video_item_id ? 1 : 0) + (filters.from_date ? 1 : 0) + (filters.to_date ? 1 : 0),
+)
+
+function applyFilters(next: SearchFilterState) {
+  filters.creator_id = next.creatorId ? String(next.creatorId) : ''
+  filters.platform = next.platform
+  filters.track = next.track
+  filters.video_item_id = next.videoId
+  filters.from_date = next.fromDate
+  filters.to_date = next.toDate
+  filterOpen.value = false
+  // 应用 is a commit, not a draft: re-run so the visible results match the
+  // conditions the user just confirmed.
+  if (canSearch()) void run(1)
+}
 
 let drag: { x: number; y: number } | null = null
 let runSeq = 0
@@ -114,8 +146,8 @@ function buildFilters(): Record<string, unknown> {
   if (filters.creator_id) out.creator_id = Number(filters.creator_id)
   if (filters.platform) out.platform = filters.platform
   if (filters.video_item_id) out.video_item_id = Number(filters.video_item_id)
-  if (filters.from_date) out.from_unix = Math.floor(new Date(filters.from_date + 'T00:00:00').getTime() / 1000)
-  if (filters.to_date) out.to_unix = Math.floor(new Date(filters.to_date + 'T23:59:59').getTime() / 1000)
+  if (filters.from_date) out.from_unix = dayStartUnix(filters.from_date)
+  if (filters.to_date) out.to_unix = dayEndUnix(filters.to_date)
   if (mode.value === 'subtitle' && filters.track) out.track = filters.track
   return out
 }
@@ -395,16 +427,15 @@ function trackIcon(track: string) {
       <span v-if="searched && !busy" class="count-pill"><Gauge :size="13" />{{ total }} 个视频</span>
     </header>
 
-    <div class="tabs">
-      <button :class="{ active: mode === 'subtitle' }" @click="switchMode('subtitle')">
-        <Captions :size="15" />搜台词
-      </button>
-      <button :class="{ active: mode === 'visual' }" @click="switchMode('visual')">
-        <ScanSearch :size="15" />搜画面
-      </button>
-    </div>
-
     <div class="bar">
+      <div class="seg">
+        <button :class="{ active: mode === 'subtitle' }" @click="switchMode('subtitle')">
+          <Captions :size="15" />搜台词
+        </button>
+        <button :class="{ active: mode === 'visual' }" @click="switchMode('visual')">
+          <ScanSearch :size="15" />搜画面
+        </button>
+      </div>
       <div class="input-wrap query-input">
         <SearchIcon :size="16" />
         <input v-model="query" aria-label="检索台词或画面" maxlength="64" @keyup.enter="run(1)"
@@ -426,6 +457,10 @@ function trackIcon(track: string) {
         <input ref="fileInput" type="file" accept="image/*" class="hidden-file" @change="onFile" />
         <button :disabled="busy" @click="pickImage"><ImagePlus :size="15" />选择图片</button>
       </template>
+      <button type="button" class="filter-btn" :class="{ active: filterCount > 0 }" @click="filterOpen = true">
+        <SlidersHorizontal :size="14" />筛选<span v-if="filterCount" class="filter-count">{{ filterCount }}</span>
+      </button>
+      <button v-if="hasFilters" type="button" class="clear-btn" @click="clearFilters"><X :size="14" />清空筛选</button>
     </div>
 
     <div v-if="recent.length" class="recent" aria-label="最近检索">
@@ -449,30 +484,6 @@ function trackIcon(track: string) {
           <button class="link danger-link" @click="clearImage"><X :size="13" />移除图片</button>
         </div>
       </div>
-    </div>
-
-    <div class="filters">
-      <span class="filter-label"><SlidersHorizontal :size="14" />筛选</span>
-      <CreatorPicker
-        :model-value="Number(filters.creator_id) || 0"
-        allow-all
-        label="按创作者筛选"
-        placeholder="搜索创作者"
-        @update:model-value="(v) => (filters.creator_id = v ? String(v) : '')"
-      />
-      <select v-model="filters.platform" aria-label="按平台筛选">
-        <option value="">全部站点</option>
-        <option v-for="p in platforms" :key="p" :value="p">{{ p }}</option>
-      </select>
-      <select v-if="mode === 'subtitle'" v-model="filters.track" aria-label="按字幕轨筛选">
-        <option value="">全部字幕轨</option>
-        <option value="cc">仅 CC</option>
-        <option value="asr">仅 ASR</option>
-      </select>
-      <input v-model="filters.video_item_id" class="num" type="number" min="1" step="1" placeholder="视频 ID" inputmode="numeric" aria-label="按视频 ID 筛选" />
-      <input v-model="filters.from_date" type="date" aria-label="起始日期" title="起始日期" />
-      <input v-model="filters.to_date" type="date" aria-label="结束日期" title="结束日期" />
-      <button v-if="hasFilters" type="button" class="link clear-filters" @click="clearFilters"><X :size="13" />清空筛选</button>
     </div>
 
     <div v-if="mode === 'visual'" class="advanced">
@@ -573,37 +584,40 @@ function trackIcon(track: string) {
       <button class="link" @click="run(1)">检索当前条件</button>
     </p>
 
-    <div v-if="!busy && searched && total > 0" class="pager">
-      <button :disabled="busy || filtersDirty || page <= 1" @click="run(page - 1)"><ChevronLeft :size="14" />上一页</button>
-      <span class="count-pill">第 {{ page }} / {{ pageCount }} 页 · 共 {{ total }} 个视频</span>
-      <button :disabled="busy || filtersDirty || page >= pageCount" @click="run(page + 1)">下一页<ChevronRight :size="14" /></button>
-    </div>
+    <Pager
+      v-if="!busy && searched && total > 0"
+      :page="page"
+      :page-count="pageCount"
+      :disabled="busy || filtersDirty"
+      @change="run"
+    />
 
     <div v-if="!busy && searched && !subtitleHits.length && !visualHits.length" class="empty-state">
       <Inbox :size="28" />
       <strong>没有命中</strong>
       <p>可以换个说法，或清空筛选后重试。</p>
     </div>
+
+    <SearchFilterDrawer
+      :open="filterOpen"
+      :state="filterDrawerState"
+      :platforms="platforms"
+      :track-visible="mode === 'subtitle'"
+      @close="filterOpen = false"
+      @apply="applyFilters"
+      @open-creator="emit('openCreator', $event)"
+    />
   </div>
 </template>
 
 <style scoped>
 .search { display: grid; gap: 16px; }
-.tabs {
-  display: inline-flex; gap: 3px; width: max-content; padding: 4px;
-  border: 1px solid var(--line); border-radius: 11px; background: var(--panel-glass);
-}
-.tabs button { min-height: 32px; padding: 6px 13px; border: 0; background: transparent; color: var(--muted); }
-.tabs button.active {
-  background: var(--accent-soft); color: var(--text);
-  box-shadow: inset 0 0 0 1px rgba(124, 150, 255, .16);
-}
 .bar {
   display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
   padding: 11px; border: 1px solid var(--line); border-radius: 13px;
   background: var(--panel-glass-soft);
 }
-.query-input { flex: 1 1 300px; min-width: 200px; }
+.query-input { flex: 1 1 200px; min-width: 200px; }
 .query-input > input { padding-right: 46px; }
 .query-input button.query-submit {
   position: absolute; right: 4px; top: 4px; bottom: 4px;
@@ -624,21 +638,15 @@ function trackIcon(track: string) {
 .crop-name svg { color: var(--accent); }
 .crop-actions { display: flex; gap: 12px; flex-wrap: wrap; }
 .crop-actions .link { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
-.danger-link { color: var(--err) !important; }
-.filters {
-  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
-  padding: 10px 11px; border: 1px solid var(--line); border-radius: 13px;
-  background: var(--panel-glass-soft);
+.crop-actions .danger-link { color: var(--err); }
+.filter-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; }
+.filter-btn.active { color: var(--accent); border-color: rgba(124, 150, 255, .3); background: var(--accent-soft); }
+.filter-count {
+  display: inline-grid; place-items: center; min-width: 16px; height: 16px; padding: 0 4px;
+  border-radius: 999px; font-size: 10px; font-variant-numeric: tabular-nums;
+  color: var(--bg); background: var(--accent);
 }
-.filter-label {
-  display: inline-flex; align-items: center; gap: 6px;
-  font-size: 10px; font-weight: 600; letter-spacing: .12em; text-transform: uppercase;
-  color: var(--muted); padding-right: 2px;
-}
-.filters :deep(.creator-picker) { min-width: 190px; }
-.filters select, .filters input { min-width: 118px; width: auto; background: var(--panel); }
-.filters .num { width: 96px; }
-.clear-filters { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+.clear-btn { color: var(--muted); }
 .advanced { display: flex; flex-direction: column; gap: 9px; }
 .advanced-toggle {
   position: relative; align-self: flex-start;
@@ -684,8 +692,6 @@ function trackIcon(track: string) {
 .link { display: inline-flex; align-items: center; gap: 4px; background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; text-align: left; }
 .small { font-size: 12px; }
 .dirty-hint { flex-basis: 100%; margin: 0; font-size: 13px; }
-.pager { display: flex; align-items: center; justify-content: center; gap: 12px; flex-wrap: wrap; margin-top: 4px; }
-.pager button { min-width: 94px; }
 .skeleton-list { display: grid; gap: 10px; }
 .skeleton {
   height: 96px; border-radius: 12px; border: 1px solid var(--line);
@@ -697,10 +703,11 @@ function trackIcon(track: string) {
 .results .card { padding: 16px 18px; }
 .results .card.has-cover { position: relative; min-height: 80px; padding-left: 126px; }
 .results .thumb { position: absolute; left: 14px; top: 14px; width: 96px; height: 54px; object-fit: cover; border-radius: 7px; border: 1px solid rgba(255, 255, 255, .06); }
-.results header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.results header { display: flex; align-items: baseline; gap: 4px; flex-wrap: wrap; }
 .results header a { color: inherit; text-decoration: none; font-size: 14px; }
 .results header a:hover { color: var(--accent); }
 .score {
+  margin-left: auto;
   display: inline-flex; align-items: center; gap: 4px;
   color: var(--accent); font-size: 11px; font-variant-numeric: tabular-nums;
   background: var(--accent-soft); border: 1px solid rgba(124, 150, 255, .16);
@@ -727,8 +734,6 @@ function trackIcon(track: string) {
   .bar button { flex: 1 1 auto; }
   .crop { flex-direction: column; }
   .crop-frame { max-width: 100%; }
-  .filters :deep(.creator-picker) { min-width: 0; flex: 1 1 100%; }
-  .filters select, .filters input { flex: 1 1 30%; min-width: 0; }
   .results .card.has-cover { padding-left: 16px; padding-top: 84px; }
   .results .thumb { width: calc(100% - 32px); height: 66px; }
 }

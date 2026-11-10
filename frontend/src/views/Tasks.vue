@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
-import { ListTodo, RefreshCw, LoaderCircle, CircleCheck, CircleX, Clock3, Ban, X, RotateCcw, Trash2, ExternalLink, ListChecks, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, ScrollText } from '@lucide/vue'
+import { ListTodo, RefreshCw, LoaderCircle, CircleCheck, CircleX, Clock3, Ban, X, RotateCcw, Trash2, ExternalLink, ListChecks, ChevronDown, ChevronUp, ScrollText } from '@lucide/vue'
 import { api, type TaskGroup, type TaskLog, type TaskRow } from '../api'
 import { toast } from '../toast'
 import { friendlyError } from '../errors'
 import { confirmDialog } from '../dialog'
+import Pager from '../components/Pager.vue'
 
 const props = defineProps<{ videoId?: number | null }>()
 const emit = defineEmits<{ open: [id: number] }>()
@@ -27,17 +28,10 @@ const total = ref(0)
 const PAGE_SIZE = 20
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
 
-function prevPage() {
-  if (page.value > 1) {
-    page.value--
-    void load()
-  }
-}
-function nextPage() {
-  if (page.value < totalPages.value) {
-    page.value++
-    void load()
-  }
+function goPage(target: number) {
+  if (target < 1 || target > totalPages.value || target === page.value) return
+  page.value = target
+  void load()
 }
 
 let timer: number | undefined
@@ -398,20 +392,25 @@ watch(
         </div>
       </li>
     </ul>
-    <div v-if="totalPages > 1" class="pager">
-      <button :disabled="page <= 1" @click="prevPage"><ChevronLeft :size="14" />上一页</button>
-      <span class="count-pill">第 {{ page }} / {{ totalPages }} 页 · 共 {{ total }} 组</span>
-      <button :disabled="page >= totalPages" @click="nextPage">下一页<ChevronRight :size="14" /></button>
-    </div>
+    <Pager
+      v-if="total > 0"
+      :page="page"
+      :page-count="totalPages"
+      :disabled="loading"
+      :summary="'共 ' + total + ' 组'"
+      @change="goPage"
+    />
   </section>
 </template>
 
 <style scoped>
 .tasks { display: grid; gap: 16px; }
 .head-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.group-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
-.pager { display: flex; justify-content: center; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 4px; }
-.pager button { min-width: 94px; }
+/* A page flip rebuilds every row, so the element the browser had chosen as its
+   scroll anchor is destroyed and anchoring is skipped for that frame. Excluding
+   the rows leaves the pager as the only eligible anchor, which keeps it in place
+   when the next page is a different height. */
+.group-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; overflow-anchor: none; }
 .group { display: grid; gap: 12px; padding: 16px 18px; }
 .group-head { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .group-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -440,9 +439,9 @@ watch(
 .log-list time { color: var(--muted); font-variant-numeric: tabular-nums; }
 .log-type { color: var(--accent); white-space: nowrap; }
 .log-msg { color: var(--text); word-break: break-word; }
-.log-warn { background: rgba(242,193,92,.07) !important; }
+.log-list li.log-warn { background: rgba(242,193,92,.07); }
 .log-warn .log-msg { color: var(--warn); }
-.log-error { background: rgba(255,122,138,.07) !important; }
+.log-list li.log-error { background: rgba(255,122,138,.07); }
 .log-error .log-msg { color: #ffb3bc; }
 .status-processing { border-color: rgba(124, 150, 255, .34); color: var(--accent); background: var(--accent-soft); }
 .status-done { border-color: rgba(76, 214, 160, .28); color: var(--ok); background: rgba(76, 214, 160, .06); }

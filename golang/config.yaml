@@ -11,7 +11,7 @@ http:
   addr: ":8090"
 
 mysql:
-  dsn: "root:upseek@tcp(127.0.0.1:3307)/upseek?parseTime=true&charset=utf8mb4&collation=utf8mb4_0900_ai_ci&loc=Local"
+  dsn: "root:upseek@tcp(127.0.0.1:3307)/upseek?parseTime=true&charset=utf8mb4&collation=utf8mb4_0900_ai_ci&loc=UTC&time_zone=%27%2B00%3A00%27"
 
 redis:
   core_addr: "127.0.0.1:6380"

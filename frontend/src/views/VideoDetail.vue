@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
 import { ArrowLeft, RefreshCw, Copy, Sparkles, Search as SearchIcon, Ban, RotateCcw, Wand2, Trash2, X, LoaderCircle, Captions, AudioLines, ScanSearch, Gauge, ExternalLink, Clock3, CalendarDays, Film, Images, TextSearch, Play, UserRound } from '@lucide/vue'
 import { api, fmtSeconds, type Snapshot, type SubtitleHit, type Video, type VisualHit } from '../api'
+import { fmtDay } from '../dates'
 import { friendlyError } from '../errors'
 import { toast } from '../toast'
 import { confirmDialog } from '../dialog'
@@ -597,7 +598,7 @@ function jump(url: string | undefined) {
         </span>
         <span class="meta-item"><Clock3 :size="13" />{{ fmtSeconds(video.duration_sec) }}</span>
         <span class="meta-item">{{ video.ingest_mode === 'FILE_UPLOAD' ? '本地上传' : video.ingest_mode === 'URL_FETCH' ? '链接抓取' : ingestLabel(video.ingest_mode) }}</span>
-        <span v-if="video.pub_time" class="meta-item"><CalendarDays :size="13" />{{ video.pub_time.slice(0, 10) }}</span>
+        <span v-if="video.pub_time" class="meta-item"><CalendarDays :size="13" />{{ fmtDay(video.pub_time) }}</span>
         <a v-if="video.source_url" :href="video.source_url" target="_blank" rel="noreferrer" class="src"><ExternalLink :size="13" />原片</a>
       </p>
       <p v-if="video.visual_state === 'OUTDATED'" class="warn">

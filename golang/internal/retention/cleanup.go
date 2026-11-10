@@ -3,8 +3,7 @@ package retention
 import (
 	"context"
 	"database/sql"
-	"log"
-	"strings"
+	"log/slog"
 	"time"
 
 	"upseek/internal/db"
@@ -30,11 +29,11 @@ func sweep(ctx context.Context, database *db.DB, cfg *db.SysConfig) {
 	failedDays := cfg.Int(ctx, "task.retention", "failed_days", 90)
 	n, err := Cleanup(ctx, database.DB, doneDays, failedDays)
 	if err != nil {
-		log.Printf("retention: %v", err)
+		slog.Error("retention sweep", "err", err)
 		return
 	}
 	if n > 0 {
-		log.Printf("retention: removed %d dispatch group(s)", n)
+		slog.Info("retention removed groups", "groups", n)
 	}
 }
 
@@ -54,7 +53,7 @@ func Cleanup(ctx context.Context, db *sql.DB, doneDays, failedDays int) (int, er
 	if err != nil {
 		return 0, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	now := time.Now()
 	var stale []groupAge
@@ -107,7 +106,7 @@ func memberIDs(ctx context.Context, db *sql.DB, groupID uint64) ([]uint64, error
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []uint64
 	for rows.Next() {
 		var id uint64
@@ -117,21 +116,4 @@ func memberIDs(ctx context.Context, db *sql.DB, groupID uint64) ([]uint64, error
 		out = append(out, id)
 	}
 	return out, rows.Err()
-}
-
-func isReferenced(ctx context.Context, db *sql.DB, ids []uint64) (bool, error) {
-	holds := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-	args := make([]any, 0, len(ids)*5)
-	for i := 0; i < 5; i++ {
-		for _, id := range ids {
-			args = append(args, id)
-		}
-	}
-	q := "SELECT COUNT(*) FROM video_item WHERE media_ver IN (" + holds + ") OR cc_ver IN (" + holds +
-		") OR asr_ver IN (" + holds + ") OR visual_ver IN (" + holds + ") OR summary_ver IN (" + holds + ")"
-	var n int
-	if err := db.QueryRowContext(ctx, q, args...).Scan(&n); err != nil {
-		return false, err
-	}
-	return n > 0, nil
 }

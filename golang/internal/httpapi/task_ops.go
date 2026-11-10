@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"strconv"
 
@@ -38,7 +38,7 @@ func loadGroup(ctx context.Context, tx *sql.Tx, groupID uint64) ([]groupMember, 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	out := make([]groupMember, 0, 6)
 	for rows.Next() {
@@ -233,7 +233,7 @@ func (s *Server) cancelTaskGroup(c *gin.Context) {
 			continue
 		}
 		if err := s.blob.AbortMultipart(ctx, s.blob.Tmp, uploadStagingKey(m.VideoID), p.UploadID); err != nil {
-			log.Printf("cancel group %d: abort multipart video %d: %v", groupID, m.VideoID, err)
+			slog.Warn("cancel group: abort multipart", "group_id", groupID, "video_id", m.VideoID, "err", err)
 		}
 	}
 

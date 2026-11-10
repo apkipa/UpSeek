@@ -20,7 +20,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from .asr_engine import MODEL_ID, AsrEngine
+from .asr_engine import AsrEngine
 from .common import (
     InferenceCancelled,
     check_cancel,

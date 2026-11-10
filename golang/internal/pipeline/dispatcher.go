@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -100,7 +100,7 @@ func (d *Dispatcher) tick(ctx context.Context) {
 	for i := 0; i < 4; i++ {
 		row, err := d.claim(ctx)
 		if err != nil {
-			log.Printf("claim: %v", err)
+			slog.Warn("claim lease", "err", err)
 			return
 		}
 		if row == nil {
@@ -236,7 +236,7 @@ func (d *Dispatcher) execute(ctx context.Context, row *tasks.Row) {
 					row.RetryCount = next
 					d.report(ctx, row, 5, fmt.Sprintf("等待重试（%s）", delay))
 					d.log(ctx, row, "warn", fmt.Sprintf("将在 %s 后重试（第 %d 次）", delay, next))
-					log.Printf("dispatch: task %d (%s) retry in %s (attempt %d): %v", row.ID, row.Type, delay, next, err)
+					slog.Warn("task retry", "task_id", row.ID, "type", row.Type, "delay_ms", delay.Milliseconds(), "attempt", next, "err", err)
 					d.publish(row.VideoItemID)
 					select {
 					case <-time.After(delay):
@@ -252,7 +252,7 @@ func (d *Dispatcher) execute(ctx context.Context, row *tasks.Row) {
 		}
 		if cerr := d.orch.Close(ctx, row.ID, err, res); cerr != nil {
 			d.log(ctx, row, "error", "写入任务结果失败："+trimErrText(cerr.Error()))
-			log.Printf("close task %d: %v", row.ID, cerr)
+			slog.Error("close task", "task_id", row.ID, "err", cerr)
 			return
 		}
 		if err == nil {
@@ -285,7 +285,7 @@ func (d *Dispatcher) mergePayload(ctx context.Context, taskID uint64, kv map[str
 	var raw []byte
 	if err := d.db.QueryRowContext(ctx,
 		"SELECT payload_json FROM video_task WHERE id = ?", taskID).Scan(&raw); err != nil {
-		return err
+		return fmt.Errorf("mergePayload: %w", err)
 	}
 	m := map[string]any{}
 	if len(raw) > 0 {
@@ -296,7 +296,7 @@ func (d *Dispatcher) mergePayload(ctx context.Context, taskID uint64, kv map[str
 	}
 	b, err := json.Marshal(m)
 	if err != nil {
-		return err
+		return fmt.Errorf("mergePayload: %w", err)
 	}
 	return d.updateRunningPayload(ctx, taskID, b)
 }
@@ -310,13 +310,13 @@ func (d *Dispatcher) updateRunningPayload(ctx context.Context, taskID uint64, ra
 		"UPDATE video_task SET payload_json = ? WHERE id = ? AND status = ?",
 		string(raw), taskID, tasks.StatusRunning)
 	if err != nil {
-		log.Printf("task %d payload: %v", taskID, err)
-		return err
+		slog.Error("update task payload", "task_id", taskID, "err", err)
+		return fmt.Errorf("updateRunningPayload: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		// The row left RUNNING under us (cancel or close); the fact is stale, not
 		// an error the worker should retry against a settled row.
-		log.Printf("task %d payload: skipped, row is no longer RUNNING", taskID)
+		slog.Info("update task payload skipped", "task_id", taskID, "reason", "row left RUNNING")
 	}
 	return nil
 }
@@ -355,7 +355,7 @@ func (d *Dispatcher) cleanupVisual(ctx context.Context, videoID, taskID uint64, 
 		taskID, videoID).Scan(&current, &status); err != nil {
 		return
 	}
-	if current != taskID && !(current == 0 && status == tasks.StatusDone) {
+	if current != taskID && (current != 0 || status != tasks.StatusDone) {
 		return
 	}
 	collection := "visual_frames_" + model
@@ -373,13 +373,20 @@ func (d *Dispatcher) cleanupVisual(ctx context.Context, videoID, taskID uint64, 
 				keep = append(keep, vector.Eq("visual_ver", id))
 			}
 		}
-		rows.Close()
+		if rerr := rows.Err(); rerr != nil {
+			// A partial keep-list would delete the points of a generation that
+			// is still unsettled, so skip the cleanup rather than run it short.
+			slog.Warn("cleanup vectors skipped: generation scan failed", "video_id", videoID, "err", rerr)
+			_ = rows.Close()
+			return
+		}
+		_ = rows.Close()
 	}
 	if derr := d.vectors.DeleteByFilter(ctx, collection, vector.Filter{
 		Must:    []vector.Condition{vector.Eq("video_item_id", videoID)},
 		MustNot: keep,
 	}); derr != nil {
-		log.Printf("cleanup vectors for video %d: %v", videoID, derr)
+		slog.Warn("cleanup vectors", "video_id", videoID, "err", derr)
 	}
 }
 
@@ -429,7 +436,7 @@ func (d *Dispatcher) runFrames(ctx context.Context, row *tasks.Row) (orchestrato
 	if err != nil {
 		return orchestrator.Result{}, err
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	local := filepath.Join(dir, "video.m4s")
 	if err := d.blob.DownloadTo(ctx, d.blob.Perm, fmt.Sprintf("media/%d/video.m4s", row.VideoItemID), local); err != nil {
 		return orchestrator.Result{}, fmt.Errorf("download media: %w", err)
@@ -475,16 +482,16 @@ func (d *Dispatcher) runFrames(ctx context.Context, row *tasks.Row) (orchestrato
 		w, h := fitLongSide(info.Width, info.Height, 640)
 		rgb, err := render(w, h)
 		if err != nil {
-			return err
+			return fmt.Errorf("runFrames: %w", err)
 		}
 		rgba := rgbaFromRGB(rgb)
 		buf, err := imageio.EncodeWebP(rgba, w, h, w*4, 80)
 		if err != nil {
-			return err
+			return fmt.Errorf("runFrames: %w", err)
 		}
 		key := fmt.Sprintf("%s/%d.webp", prefix, seq)
 		if err := d.blob.PutBytes(ctx, d.blob.Tmp, key, buf, "image/webp"); err != nil {
-			return err
+			return fmt.Errorf("runFrames: %w", err)
 		}
 		keys[seq] = key
 		if firstArtifact.IsZero() {

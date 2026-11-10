@@ -79,7 +79,7 @@ func normalizeMasked(s string) (string, string) {
 
 	out := make([]rune, 0, len(s))
 	mask := make([]byte, 0, len(s))
-	for _, r := range []rune(s) {
+	for _, r := range s {
 		up := byte('0')
 		if unicode.IsUpper(r) {
 			up = '1'

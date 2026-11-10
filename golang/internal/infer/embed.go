@@ -122,7 +122,7 @@ func (e *HTTPEmbedder) call(ctx context.Context, input any, fusion *bool) ([][]f
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, retry.After(fmt.Errorf("embeddings: 429 %s", string(raw[:min(len(raw), 300)])), retryAfter(resp))

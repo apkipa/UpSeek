@@ -97,5 +97,5 @@ label { display: grid; gap: 7px; font-size: 12px; color: var(--muted); font-weig
 }
 .notice { color: var(--warn); font-size: 12px; }
 .error { color: var(--err); font-size: 12.5px; background: rgba(255, 122, 138, .07); border: 1px solid rgba(255, 122, 138, .18); border-radius: 9px; padding: 9px 11px; }
-.login-submit { height: 40px; margin-top: 3px; font-size: 13.5px; }
+.login-submit { height: 36px; margin-top: 3px; font-size: 13.5px; }
 </style>

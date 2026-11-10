@@ -13,6 +13,9 @@ services:
   mysql:
     image: mysql:8.4.13
     restart: "no"
+    # 容器保持 UTC：DATETIME 列存的是 UTC 墙钟，时区转换只发生在读取端
+    # （DSN 的 loc=UTC，前端按浏览器时区显示）。给容器设时区会让历史行和
+    # 新行的含义悄悄分叉。
     command: --character-set-server=utf8mb4 --collation-server=utf8mb4_0900_ai_ci
     environment:
       MYSQL_ROOT_PASSWORD: upseek  # TODO(2): 明文 dev 凭据，出 git

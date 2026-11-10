@@ -56,7 +56,7 @@ func (s *Sessions) Get(ctx context.Context, id string) (Session, error) {
 		return Session{}, ErrSessionNotFound
 	}
 	raw, err := s.rdb.Get(ctx, sessionPrefix+id).Bytes()
-	if err == redis.Nil {
+	if errors.Is(err, redis.Nil) {
 		return Session{}, ErrSessionNotFound
 	}
 	if err != nil {

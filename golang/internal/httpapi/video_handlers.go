@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"upseek/internal/blob"
+	"upseek/internal/db"
 	"upseek/internal/providers"
 	"upseek/internal/search"
 )
@@ -89,60 +91,12 @@ const videoColumns = `v.id, v.creator_id, COALESCE(c.name, ''), c.platform, c.sp
 	v.norm_version, v.visual_model, v.created_at, v.updated_at,
 	COALESCE((SELECT t.status FROM video_task t WHERE t.video_item_id = v.id ORDER BY t.id DESC LIMIT 1), '')`
 
-// listTags returns tag suggestions for the library filter dialog, ordered by
-// how many archived items carry each tag.
-func (s *Server) listTags(c *gin.Context) {
-	ctx := c.Request.Context()
-	limit := intParam(c, "limit", 50)
-	if limit < 1 || limit > 200 {
-		limit = 50
-	}
-	args := make([]any, 0, 2)
-	where := "1 = 1"
-	if q := strings.TrimSpace(c.Query("q")); q != "" {
-		// Match the tag itself, not "any tag of an item whose tags match": the
-		// latter would surface unrelated tags from the same video.
-		where = "tag_norm LIKE ?"
-		args = append(args, "%"+strings.ToLower(q)+"%")
-	}
-	// Binary MIN: tag_raw itself is _ai_ci, where "Redis" and "redis" compare
-	// equal, so a plain MIN may return either one on each run.
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT MIN(tag_raw COLLATE utf8mb4_0900_bin), tag_norm, COUNT(*) FROM video_tag WHERE "+where+
-			" GROUP BY tag_norm ORDER BY COUNT(*) DESC, tag_norm ASC LIMIT ?", append(args, limit)...)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "db_error")
-		return
-	}
-	defer rows.Close()
-
-	type tagCount struct {
-		Tag   string `json:"tag"`
-		Count int    `json:"count"`
-	}
-	items := make([]tagCount, 0, limit)
-	for rows.Next() {
-		var t tagCount
-		var norm string
-		if err := rows.Scan(&t.Tag, &norm, &t.Count); err != nil {
-			fail(c, http.StatusInternalServerError, "db_error")
-			return
-		}
-		items = append(items, t)
-	}
-	c.JSON(http.StatusOK, gin.H{"items": items})
-}
-
 func (s *Server) listCreators(c *gin.Context) {
 	ctx := c.Request.Context()
 	page := intParam(c, "page", 1)
 	size := intParam(c, "size", 20)
 	if size < 1 || size > 100 {
 		size = 20
-	}
-	offset := (page - 1) * size
-	if offset < 0 {
-		offset = 0
 	}
 	q := strings.TrimSpace(c.Query("q"))
 	where := ""
@@ -169,7 +123,7 @@ func (s *Server) listCreators(c *gin.Context) {
 	if page > maxPage {
 		page = maxPage
 	}
-	offset = (page - 1) * size
+	offset := (page - 1) * size
 	var videoTotal int
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM video_item").Scan(&videoTotal); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
@@ -184,13 +138,17 @@ func (s *Server) listCreators(c *gin.Context) {
 	for platformRows.Next() {
 		var p string
 		if err := platformRows.Scan(&p); err != nil {
-			platformRows.Close()
+			_ = platformRows.Close()
 			fail(c, http.StatusInternalServerError, "db_error")
 			return
 		}
 		platforms = append(platforms, p)
 	}
-	platformRows.Close()
+	_ = platformRows.Close()
+	if err := platformRows.Err(); err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
 
 	rows, err := s.db.QueryContext(ctx,
 		"SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_key, c.space_url, COUNT(v.id) "+
@@ -202,7 +160,7 @@ func (s *Server) listCreators(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	items := make([]creatorView, 0, size)
 	for rows.Next() {
@@ -212,6 +170,10 @@ func (s *Server) listCreators(c *gin.Context) {
 			return
 		}
 		items = append(items, v)
+	}
+	if err := rows.Err(); err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size, "video_total": videoTotal, "platforms": platforms})
 }
@@ -297,38 +259,31 @@ func (s *Server) listVideos(c *gin.Context) {
 			fail(c, http.StatusInternalServerError, "search_error")
 			return
 		}
-		// The tag branch stays on the dictionary; its correlated EXISTS hits the
-		// (video_item_id, tag_norm) primary key, one lookup per row.
-		branch := "EXISTS (SELECT 1 FROM video_tag vt WHERE vt.video_item_id = v.id AND vt.tag_norm LIKE ?)"
-		qArgs := []any{"%" + strings.ToLower(q) + "%"}
-		if len(ids) > 0 {
+		// Tags live in the same meta document, so this one branch covers title,
+		// part title and tags; an empty recall means nothing matched.
+		if len(ids) == 0 {
+			where = append(where, "1 = 0")
+		} else {
 			ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-			branch = "v.id IN (" + ph + ") OR " + branch
-			qArgs = make([]any, 0, len(ids)+1)
+			where = append(where, "v.id IN ("+ph+")")
 			for _, id := range ids {
-				qArgs = append(qArgs, id)
+				args = append(args, id)
 			}
-			qArgs = append(qArgs, "%"+strings.ToLower(q)+"%")
 		}
-		where = append(where, "("+branch+")")
-		args = append(args, qArgs...)
-	}
-	// Repeated ?tag= values are ANDed: each one adds an independent EXISTS, so
-	// two tags mean "carries both".
-	for _, tag := range c.QueryArray("tag") {
-		tag = strings.TrimSpace(tag)
-		if tag == "" {
-			continue
-		}
-		// Matching on tag_norm keeps the filter case-insensitive and index-backed;
-		// the fold happens in db.InsertVideoTags, so the parameter gets the same
-		// one here.
-		where = append(where, "EXISTS (SELECT 1 FROM video_tag vt WHERE vt.video_item_id = v.id AND vt.tag_norm = ?)")
-		args = append(args, strings.ToLower(tag))
 	}
 	if platform := strings.TrimSpace(c.Query("platform")); platform != "" {
 		where = append(where, "c.platform = ?")
 		args = append(args, platform)
+	}
+	// Same date contract as the search filters: unix seconds, both ends inclusive.
+	// pub_time is NULL for uploads, and those must disappear once a range is set.
+	if from := int64Query(c, "from_unix"); from > 0 {
+		where = append(where, "v.pub_time >= FROM_UNIXTIME(?)")
+		args = append(args, from)
+	}
+	if to := int64Query(c, "to_unix"); to > 0 {
+		where = append(where, "v.pub_time <= FROM_UNIXTIME(?)")
+		args = append(args, to)
 	}
 	// A redo leaves the old task rows behind. Status filters must therefore look
 	// at the newest row per task type, or a repaired item stays “failed” forever.
@@ -358,7 +313,7 @@ func (s *Server) listVideos(c *gin.Context) {
 
 	var total int
 	if err := s.db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM video_item v LEFT JOIN creator c ON c.id = v.creator_id"+whereSQL, args...).Scan(&total); err != nil {
+		"SELECT COUNT(*)"+db.VideoJoinLeft+whereSQL, args...).Scan(&total); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
@@ -378,14 +333,14 @@ func (s *Server) listVideos(c *gin.Context) {
 	}
 
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT "+videoColumns+" FROM video_item v LEFT JOIN creator c ON c.id = v.creator_id"+
+		"SELECT "+videoColumns+db.VideoJoinLeft+
 			whereSQL+" ORDER BY "+order+" LIMIT ? OFFSET ?",
 		append(args, size, offset)...)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	active, aerr := providers.LoadVisual(ctx, s.cfg)
 	items := make([]videoView, 0, size)
@@ -397,6 +352,10 @@ func (s *Server) listVideos(c *gin.Context) {
 		}
 		s.markVisualState(ctx, &v, active.Space, aerr == nil)
 		items = append(items, v)
+	}
+	if err := rows.Err(); err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
 }
@@ -495,7 +454,7 @@ func (s *Server) getVideo(c *gin.Context) {
 	}
 
 	row := s.db.QueryRowContext(c.Request.Context(),
-		"SELECT "+videoColumns+" FROM video_item v LEFT JOIN creator c ON c.id = v.creator_id WHERE v.id = ?", id)
+		"SELECT "+videoColumns+db.VideoJoinLeft+" WHERE v.id = ?", id)
 	v, err := scanVideo(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "not_found")
@@ -514,23 +473,21 @@ func (s *Server) getVideo(c *gin.Context) {
 	c.JSON(http.StatusOK, v)
 }
 
-// loadVideoTags fills the dictionary rows for one item. tag_norm is the primary
-// key prefix, so the rows already come back in a stable order.
+// loadVideoTags fills one item's tags from its own row; the list view skips
+// this so it does not parse a JSON column per row.
 func (s *Server) loadVideoTags(ctx context.Context, v *videoView) error {
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT tag_raw FROM video_tag WHERE video_item_id = ? ORDER BY tag_norm", v.ID)
+	var raw []byte
+	err := s.db.QueryRowContext(ctx, "SELECT tags_json FROM video_item WHERE id = ?", v.ID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("loadVideoTags: %w", err)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var tag string
-		if err := rows.Scan(&tag); err != nil {
-			return err
-		}
-		v.Tags = append(v.Tags, tag)
+	if len(raw) == 0 {
+		return nil
 	}
-	return rows.Err()
+	return json.Unmarshal(raw, &v.Tags)
 }
 
 // markVisualState derives OUTDATED when the archived generation belongs to a
@@ -592,6 +549,18 @@ func nullU64(n sql.NullInt64) *uint64 {
 	}
 	u := uint64(n.Int64)
 	return &u
+}
+
+func int64Query(c *gin.Context, key string) int64 {
+	raw := c.Query(key)
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 1 {
+		return 0
+	}
+	return n
 }
 
 func intParam(c *gin.Context, key string, def int) int {

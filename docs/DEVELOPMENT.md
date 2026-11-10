@@ -121,7 +121,7 @@ UPSEEK_RETRY_TASK 必须是 message.type=DELAY 类型：出口限流遇到 429/-
 
 | 资源 | 创建方式 |
 |---|---|
-| MySQL 库与 6 张表 | compose 的 `MYSQL_DATABASE` + 后端启动时 `db.Migrate` 执行内嵌 `schema.sql`；另有一次性迁移：删旧的 `idx_tags` 多值索引、把 `video_item.tags_json` 搬进 `video_tag` 后删列 |
+| MySQL 库与 5 张表 | compose 的 `MYSQL_DATABASE` + 后端启动时 `db.Migrate` 执行内嵌 `schema.sql`；另有一次性迁移：删旧的 `idx_tags` 多值索引、把走过 `video_tag` 字典的库折回 `video_item.tags_json` 后删表 |
 | 初始管理员 | `db.BootstrapAdmin`（用户表为空时写一条 ADMIN） |
 | `ai.visual/asr/llm.config` | 首次启动由 `providers.SeedDefaults` 写入默认值，已存在的行不覆盖 |
 | S3 两个桶与生命周期规则 | compose 的 `s3-init` 一次性任务 |
@@ -288,6 +288,17 @@ uv run python -m upseek_inference.serve visual --port 8102
 | `search.visual.k` | `4000` | 画面检索单次取回候选点数 |
 | `search.visual.min_score` | `0.55` | 画面检索帧级相似度阈值，低于该值的帧在归组前丢弃；0 表示不过滤 |
 | `ratelimit.{login,search,ingest,summary}` | 见代码 | `{"limit": N, "window_sec": W}` |
+
+### 日志
+
+进程日志走标准库 `log/slog`，编码与级别由 zap 承载（`golang/internal/logging`）：一行一个 JSON 对象，含 `level / ts / caller / msg` 和结构化字段。HTTP 请求带 `request_id` 并回写响应头 `X-Request-Id`；MQ 消息的 `trace_id`（信封里的 `TraceID`）出现在重排、重复投递与接管的日志行上，用来串联同一次派发。
+
+任务中心面板里的"运行日志"是另一套：`golang/internal/tasklive` 写 Redis `upseek:task:log:{group_id}`（TTL 7d、上限 200 条），面向用户展示过程，不是运维日志。
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `UPSEEK_LOG_LEVEL` | `info` | `debug / info / warn / error` |
+| `UPSEEK_LOG_FORMAT` | `json` | `json` 或 `text`（本地调试用控制台格式） |
 
 ## 13. 重置与清理
 

@@ -5,13 +5,14 @@ import {
   type AIConfigMap,
   type AIConfigName,
   type ProviderConfig,
-  type ProviderModel,
   type SysUser,
 } from '../api'
 import { friendlyError } from '../errors'
 import { toast } from '../toast'
 import { confirmDialog, promptDialog } from '../dialog'
+import { fmtDay } from '../dates'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
+import Pager from '../components/Pager.vue'
 import { Settings2, Users, Cpu, SlidersHorizontal, RefreshCw, LoaderCircle, UserPlus, Search as SearchIcon, PlugZap, Save } from '@lucide/vue'
 
 type Tab = 'users' | 'ai' | 'sys'
@@ -457,10 +458,6 @@ function aiModels(name: AIConfigName) {
 
 function aiModelNames(name: AIConfigName): string[] {
   return Object.keys(ai[name].form?.models ?? {})
-}
-
-function aiModel(name: AIConfigName, key: string): ProviderModel | null {
-  return ai[name].form?.models[key] ?? null
 }
 
 async function loadAI() {
@@ -1011,7 +1008,7 @@ onUnmounted(() => {
                   <option value="DISABLED">DISABLED</option>
                 </select>
               </td>
-              <td class="muted">{{ u.created_at.slice(0, 10) }}</td>
+              <td class="muted">{{ fmtDay(u.created_at) }}</td>
               <td class="right">
                 <button :disabled="isLocked(u) || savingId === u.id || !userDirty(u)" @click="saveUser(u)">
                   {{ savingId === u.id ? '保存中…' : userDirty(u) ? '保存' : '无改动' }}
@@ -1024,11 +1021,7 @@ onUnmounted(() => {
       </div>
       <p v-if="!usersLoading && !users.length" class="muted">没有匹配的用户。</p>
 
-      <div class="pager">
-        <button :disabled="usersLoading || usersPage <= 1" @click="gotoUsersPage(usersPage - 1)">上一页</button>
-        <span class="muted small">第 {{ usersPage }} / {{ userPageCount() }} 页</span>
-        <button :disabled="usersLoading || usersPage >= userPageCount()" @click="gotoUsersPage(usersPage + 1)">下一页</button>
-      </div>
+      <Pager :page="usersPage" :page-count="userPageCount()" :disabled="usersLoading" @change="gotoUsersPage" />
 
       <div v-if="selectedUser" class="user-detail">
         <header>
@@ -1085,25 +1078,25 @@ onUnmounted(() => {
 
         <div v-if="ai[n.key].mode === 'form' && ai[n.key].form" class="ai-form">
           <label class="field">启用模型
-            <select v-model="ai[n.key].form.active_model" @change="syncAIForm(n.key)">
+            <select v-model="ai[n.key].form!.active_model" @change="syncAIForm(n.key)">
               <option v-for="key in aiModelNames(n.key)" :key="key" :value="key">{{ key }}</option>
             </select>
           </label>
-          <div v-for="key in aiModelNames(n.key)" :key="key" class="model-card" :class="{ active: ai[n.key].form.active_model === key }">
+          <div v-for="key in aiModelNames(n.key)" :key="key" class="model-card" :class="{ active: ai[n.key].form!.active_model === key }">
             <header>
               <strong>{{ key }}</strong>
               <button class="link" @click="removeAIModel(n.key, key)">删除模型</button>
             </header>
             <div class="model-grid">
-              <label>驱动<input v-model="ai[n.key].form.models[key].driver" list="ai-drivers" @input="syncAIForm(n.key)" /></label>
-              <label>Endpoint<input v-model="ai[n.key].form.models[key].endpoint" placeholder="http://127.0.0.1:8102" @input="syncAIForm(n.key)" /></label>
-              <label>模型名<input v-model="ai[n.key].form.models[key].model" placeholder="服务端模型 ID" @input="syncAIForm(n.key)" /></label>
-              <label>维度<input v-model.number="ai[n.key].form.models[key].dim" type="number" min="64" max="2048" @input="syncAIForm(n.key)" /></label>
-              <label>批大小<input v-model.number="ai[n.key].form.models[key].batch_size" type="number" min="1" @input="syncAIForm(n.key)" /></label>
-              <label>凭据<input v-model="ai[n.key].form.models[key].credential" type="password" autocomplete="new-password" placeholder="*** 表示保留旧值" @input="syncAIForm(n.key)" /></label>
+              <label>驱动<input v-model="ai[n.key].form!.models[key].driver" list="ai-drivers" @input="syncAIForm(n.key)" /></label>
+              <label>Endpoint<input v-model="ai[n.key].form!.models[key].endpoint" placeholder="http://127.0.0.1:8102" @input="syncAIForm(n.key)" /></label>
+              <label>模型名<input v-model="ai[n.key].form!.models[key].model" placeholder="服务端模型 ID" @input="syncAIForm(n.key)" /></label>
+              <label>维度<input v-model.number="ai[n.key].form!.models[key].dim" type="number" min="64" max="2048" @input="syncAIForm(n.key)" /></label>
+              <label>批大小<input v-model.number="ai[n.key].form!.models[key].batch_size" type="number" min="1" @input="syncAIForm(n.key)" /></label>
+              <label>凭据<input v-model="ai[n.key].form!.models[key].credential" type="password" autocomplete="new-password" placeholder="*** 表示保留旧值" @input="syncAIForm(n.key)" /></label>
               <ToggleSwitch
                 class="vision-toggle"
-                :model-value="Boolean(ai[n.key].form.models[key].vision)"
+                :model-value="Boolean(ai[n.key].form!.models[key].vision)"
                 @update:model-value="setAIModelVision(n.key, key, $event)"
               >
                 支持视觉
@@ -1212,7 +1205,6 @@ onUnmounted(() => {
   background: rgba(124, 150, 255, .2); color: var(--accent);
 }
 .table-wrap { overflow-x: auto; }
-.pager { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
 .user-detail { border: 1px solid var(--line); border-radius: 9px; padding: 12px; margin-top: 12px; display: grid; gap: 10px; }
 .user-detail header { display: flex; justify-content: space-between; gap: 10px; }
 .user-actions { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
@@ -1234,11 +1226,12 @@ tr.selected td { background: rgba(94, 178, 255, .06); }
 .model-grid label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
 .vision-toggle { align-self: end; margin-bottom: 1px; }
 .field-toggle { justify-self: start; }
-select {
-  background: var(--input-bg); color: var(--text); border: 1px solid var(--line);
-  border-radius: 9px; padding: 8px 10px; width: 100%;
-}
+/* A page flip rebuilds every row, so the element the browser had chosen as its
+   scroll anchor is destroyed and anchoring is skipped for that frame. Excluding
+   the rows leaves the pager as the only eligible anchor, which keeps it in place
+   when the next page is a different height. */
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
+tbody { overflow-anchor: none; }
 th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: middle; }
 th { color: var(--muted); font-weight: 500; font-size: 12px; }
 td.right { text-align: right; }

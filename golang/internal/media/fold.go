@@ -49,7 +49,7 @@ func Fold(path string, opts FoldOptions, visit func(seq int, render func(w, h in
 		// still capped by MaxSpanSec before the next anchor arrives.
 		cur = Frame{Seq: seq, StartSec: ts, EndSec: ts}
 		if err := visit(cur.Seq, d.RGB); err != nil {
-			return err
+			return fmt.Errorf("Fold: %w", err)
 		}
 		have = true
 		return nil
@@ -120,8 +120,4 @@ func mad(a, b []byte) float64 {
 		sum += d
 	}
 	return sum / float64(len(a))
-}
-
-func (f Frame) String() string {
-	return fmt.Sprintf("%d@[%.2f,%.2f]", f.Seq, f.StartSec, f.EndSec)
 }

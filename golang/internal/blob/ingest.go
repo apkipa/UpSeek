@@ -3,6 +3,7 @@ package blob
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -51,7 +52,7 @@ func copyURLRanges(ctx context.Context, hc *http.Client, target string, headers 
 			if resp.StatusCode == http.StatusOK {
 				size = resp.ContentLength
 			}
-			resp.Body.Close()
+			_ = resp.Body.Close()
 		}
 	}
 
@@ -75,16 +76,16 @@ func copyURLRanges(ctx context.Context, hc *http.Client, target string, headers 
 			}
 			if resp.StatusCode == http.StatusOK {
 				// Server ignored Range; this body is the whole object.
-				resp.Body.Close()
+				_ = resp.Body.Close()
 				return streamParts(ctx, hc, target, headers, partSize, sink)
 			}
 			if resp.StatusCode != http.StatusPartialContent {
-				resp.Body.Close()
+				_ = resp.Body.Close()
 				return total, fmt.Errorf("range %s: http %d", target, resp.StatusCode)
 			}
 			data := make([]byte, end-off+1)
 			n, rerr := io.ReadFull(resp.Body, data)
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			if rerr != nil {
 				return total, fmt.Errorf("range %s: %w", target, rerr)
 			}
@@ -110,7 +111,7 @@ func streamParts(ctx context.Context, hc *http.Client, target string, headers ma
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("download %s: http %d", target, resp.StatusCode)
 	}
@@ -126,7 +127,7 @@ func streamParts(ctx context.Context, hc *http.Client, target string, headers ma
 			}
 			total += int64(n)
 		}
-		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
 			return total, nil
 		}
 		if rerr != nil {

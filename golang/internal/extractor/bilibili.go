@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -437,7 +437,7 @@ func (b *Bilibili) Subtitles(ctx context.Context, ids IDs) ([]Segment, CCState, 
 	}
 	if pv.Code != 0 {
 		if pv.Code == -101 && b.sess() != "" {
-			log.Printf("SESSDATA_STALE: bilibili rejected the login for %s (%d)", ids.BVID, pv.Code)
+			slog.Warn("SESSDATA_STALE: bilibili rejected the login", "bvid", ids.BVID, "code", pv.Code)
 			return nil, CCUnknown, nil
 		}
 		if pv.Code == -352 {
@@ -447,7 +447,7 @@ func (b *Bilibili) Subtitles(ctx context.Context, ids IDs) ([]Segment, CCState, 
 	}
 	if len(pv.Data.Subtitle.Subtitles) == 0 {
 		if b.sess() != "" && pv.Data.Subtitle.NeedLoginSubtitle {
-			log.Printf("SESSDATA_STALE: bilibili requires login for %s subtitles", ids.BVID)
+			slog.Warn("SESSDATA_STALE: bilibili requires login for subtitles", "bvid", ids.BVID)
 			return nil, CCUnknown, nil
 		}
 		return nil, CCAbsent, nil
@@ -551,7 +551,7 @@ func (b *Bilibili) mixinKey(ctx context.Context) (string, error) {
 func (b *Bilibili) getJSONWithCookie(ctx context.Context, target, cookie string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("getJSONWithCookie: %w", err)
 	}
 	req.Header.Set("User-Agent", biliUA)
 	req.Header.Set("Referer", biliReferer)
@@ -564,7 +564,7 @@ func (b *Bilibili) getJSONWithCookie(ctx context.Context, target, cookie string,
 func (b *Bilibili) getJSON(ctx context.Context, target string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("getJSON: %w", err)
 	}
 	req.Header.Set("User-Agent", biliUA)
 	req.Header.Set("Referer", biliReferer)
@@ -574,9 +574,9 @@ func (b *Bilibili) getJSON(ctx context.Context, target string, out any) error {
 func (b *Bilibili) doJSON(req *http.Request, out any) error {
 	resp, err := b.hc.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("doJSON: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return retry.After(fmt.Errorf("bilibili http 429"), retryAfter(resp))
 	}

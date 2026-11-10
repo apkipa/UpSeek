@@ -4,8 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"upseek/internal/db"
 	"upseek/internal/extractor"
 	"upseek/internal/httpapi"
+	"upseek/internal/logging"
 	"upseek/internal/orchestrator"
 	"upseek/internal/pipeline"
 	"upseek/internal/progress"
@@ -40,15 +42,24 @@ func recoverAndRebuild(ctx context.Context, database *db.DB, orch *orchestrator.
 	pipeline.RebuildIndexes(ctx, database, publisher, orch, err == nil && count == 0)
 }
 
+// fail reports a startup error and exits: main cannot unwind, and a
+// half-initialized process must not keep serving.
+func fail(msg string, args ...any) {
+	slog.Error(msg, args...)
+	os.Exit(1)
+}
+
 func main() {
+	logging.New(logging.FromEnv())
+
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("config: %v", err)
+		fail("config", "err", err)
 	}
 	if cfg.Source != "" {
-		log.Printf("config: %s", cfg.Source)
+		slog.Info("config loaded", "source", cfg.Source)
 	} else {
-		log.Printf("config: built-in defaults + environment (no %s found)", "config.yaml")
+		slog.Warn("config.yaml missing, using built-in defaults and environment")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -56,36 +67,36 @@ func main() {
 
 	database, err := db.Open(cfg.MySQLDSN)
 	if err != nil {
-		log.Fatalf("mysql: %v", err)
+		fail("mysql", "err", err)
 	}
-	defer database.Close()
+	defer func() { _ = database.Close() }()
 
 	if err := database.Migrate(ctx); err != nil {
-		log.Fatalf("migrate: %v", err)
+		fail("migrate", "err", err)
 	}
 	if err := database.BootstrapAdmin(ctx, cfg.AdminUsername, cfg.AdminPassword); err != nil {
-		log.Fatalf("bootstrap: %v", err)
+		fail("bootstrap", "err", err)
 	}
 
 	core := redis.NewClient(&redis.Options{Addr: cfg.RedisCoreAddr})
-	defer core.Close()
+	defer func() { _ = core.Close() }()
 	corePingCtx, cancelCore := context.WithTimeout(ctx, 5*time.Second)
 	if err := core.Ping(corePingCtx).Err(); err != nil {
 		cancelCore()
-		log.Fatalf("redis-core: %v", err)
+		fail("redis-core", "err", err)
 	}
 	cancelCore()
 
 	storage, err := blob.New(cfg.S3Endpoint, cfg.S3Region, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3PermBucket, cfg.S3TmpBucket)
 	if err != nil {
-		log.Fatalf("s3: %v", err)
+		fail("s3", "err", err)
 	}
 
 	idx, err := search.OpenIndex(cfg.BleveRoot, orchestrator.CurrentNormVersion)
 	if err != nil {
-		log.Fatalf("bleve: %v", err)
+		fail("bleve", "err", err)
 	}
-	defer idx.Close()
+	defer func() { _ = idx.Close() }()
 
 	vectors := vector.New(cfg.QdrantURL)
 
@@ -94,16 +105,16 @@ func main() {
 	cfgStore := db.NewSysConfig(database, 30*time.Second)
 
 	if seeded, err := providers.SeedDefaults(ctx, cfgStore); err != nil {
-		log.Fatalf("sys_config seed: %v", err)
+		fail("sys_config seed", "err", err)
 	} else if len(seeded) > 0 {
-		log.Printf("sys_config seeded: %v", seeded)
+		slog.Info("sys_config seeded", "rows", seeded)
 	}
 	if visual, err := providers.LoadVisual(ctx, cfgStore); err != nil {
-		log.Fatalf("visual model: %v", err)
+		fail("visual model", "err", err)
 	} else {
-		log.Printf("visual model: %s (%s)", visual.Space, visual.Model.Driver)
+		slog.Info("visual model", "space", visual.Space, "driver", visual.Model.Driver)
 	}
-	log.Printf("summary model: %s", providers.LLMName(ctx, cfgStore))
+	slog.Info("summary model", "name", providers.LLMName(ctx, cfgStore))
 
 	// Platform credentials live in sys_config and are read through its 30s cache,
 	// so editing extractor.bilibili takes effect without a restart (§2.3).
@@ -135,7 +146,7 @@ func main() {
 				return
 			case <-t.C:
 				if videos, err := orch.FailStalledMedia(ctx); err != nil {
-					log.Printf("sweep media: %v", err)
+					slog.Error("sweep stalled media", "err", err)
 				} else {
 					for _, videoID := range videos {
 						hub.Publish(videoID)
@@ -151,14 +162,14 @@ func main() {
 	// startup fails instead of silently dropping broker retry/DLQ/lease semantics.
 	var publisher queue.Publisher = queue.NoopPublisher{}
 	if cfg.MQEndpoint == "" && !cfg.InProcessDispatch {
-		log.Fatalf("mq.endpoint (or UPSEEK_MQ_ENDPOINT) is required; set dispatch.in_process (or UPSEEK_INPROCESS_DISPATCH=1) only for single-process development")
+		fail("mq.endpoint (or UPSEEK_MQ_ENDPOINT) is required; set dispatch.in_process (or UPSEEK_INPROCESS_DISPATCH=1) only for single-process development")
 	}
 	if cfg.MQEndpoint != "" {
 		rp, err := queue.NewRocketPublisher(cfg.MQEndpoint, cfg.MQAccessKey, cfg.MQSecretKey)
 		if err != nil {
-			log.Fatalf("rocketmq: %v", err)
+			fail("rocketmq", "err", err)
 		}
-		defer rp.Close()
+		defer func() { _ = rp.Close() }()
 		publisher = rp
 		orch.WithPublisher(publisher)
 		dispatcher.WithPublisher(publisher)
@@ -168,35 +179,35 @@ func main() {
 			recoverAndRebuild(ctx, database, orch, publisher, idx)
 			pipeline.ReconcilePending(ctx, database, publisher, orch)
 		}()
-		log.Printf("dispatch: rocketmq %s", cfg.MQEndpoint)
+		slog.Info("dispatch mode", "mq", cfg.MQEndpoint)
 	} else {
 		go func() {
 			recoverAndRebuild(ctx, database, orch, publisher, idx)
 			go dispatcher.Run(ctx)
 		}()
-		log.Printf("dispatch: in-process poller")
+		slog.Info("dispatch mode", "mode", "in-process")
 	}
 	go retention.Run(ctx, database, cfgStore, 24*time.Hour)
 
 	cache := redis.NewClient(&redis.Options{Addr: cfg.RedisCacheAddr})
 	cfgStore.WithRedis(cache)
 	orch.WithDocCache(cache)
-	defer cache.Close()
+	defer func() { _ = cache.Close() }()
 	// Startup work above (migrations, S3/Bleve/provider init) can easily exceed
 	// five seconds; a shared deadline would turn a healthy cache into a fatal
 	// startup error. Probe the cache with a fresh deadline at the point of use.
 	cachePingCtx, cancelCache := context.WithTimeout(ctx, 5*time.Second)
 	if err := cache.Ping(cachePingCtx).Err(); err != nil {
 		cancelCache()
-		log.Fatalf("redis-cache: %v", err)
+		fail("redis-cache", "err", err)
 	}
 	cancelCache()
 
 	searchSvc := search.NewService(idx, database, storage, cache, cfgStore)
 	if n, err := searchSvc.SyncMeta(ctx); err != nil {
-		log.Printf("meta index sync: %v", err)
+		slog.Error("meta index sync", "err", err)
 	} else if n > 0 {
-		log.Printf("meta index rebuilt: %d", n)
+		slog.Info("meta index rebuilt", "docs", n)
 	}
 	visualSvc := search.NewVisualService(vectors, database, cache, cfgStore, 4000)
 
@@ -211,15 +222,15 @@ func main() {
 	}
 	go func() {
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("http: %v", err)
+			fail("http", "err", err)
 		}
 	}()
-	log.Printf("upseek api listening on %s", cfg.HTTPAddr)
+	slog.Info("api listening", "addr", cfg.HTTPAddr)
 
 	<-ctx.Done()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
-		log.Printf("shutdown: %v", err)
+		slog.Error("shutdown", "err", err)
 	}
 }

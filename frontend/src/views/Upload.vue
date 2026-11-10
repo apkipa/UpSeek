@@ -5,7 +5,7 @@ import { Sha256 } from '../sha256'
 import { friendlyError } from '../errors'
 import CreatorPicker from '../components/CreatorPicker.vue'
 import { toast } from '../toast'
-import { uploadState } from '../uploadState'
+import { beginUpload, endUpload, updateUpload } from '../uploadState'
 import { confirmDialog, hasOpenDialog } from '../dialog'
 import { lockBodyScroll, unlockBodyScroll } from '../scrollLock'
 import { UploadCloud, Link2, X, Video, LoaderCircle } from '@lucide/vue'
@@ -198,28 +198,23 @@ async function requestClose() {
 
 function setPhase(text: string) {
   phase.value = text
-  uploadState.phase = text
+  updateUpload(text, progress.value)
 }
 function setProgress(n: number) {
   progress.value = Math.max(0, Math.min(100, Math.round(n)))
-  uploadState.progress = progress.value
+  updateUpload(phase.value, progress.value)
 }
 function startBusy(name: string) {
   busy.value = true
   cancelRequested.value = false
   closedWhileBusy.value = false
   abort = new AbortController()
-  uploadState.busy = true
-  uploadState.title = name || '本地文件'
-  uploadState.phase = '准备中'
-  uploadState.progress = 0
-  uploadState.cancel = cancelUpload
+  beginUpload(name || '本地文件', cancelUpload)
 }
 function finishBusy() {
   busy.value = false
   abort = null
-  uploadState.busy = false
-  uploadState.cancel = null
+  endUpload()
 }
 
 // Drop everything that belongs to one drawer session. Called before a fresh
@@ -246,8 +241,7 @@ function resetForm() {
   titleEdited.value = false
   dragActive.value = false
   if (fileInput.value) fileInput.value.value = ''
-  uploadState.phase = ''
-  uploadState.progress = 0
+  updateUpload('', 0)
 }
 
 // A cancelled upload is over: clear the payload so switching modes or
@@ -634,7 +628,7 @@ async function submitPicked() {
         <button type="button" class="plain" aria-label="关闭新建归档" @click="requestClose"><X :size="16" />关闭</button>
       </header>
 
-      <div class="tabs">
+      <div class="seg">
         <button type="button" :disabled="busy" :class="{ active: mode === 'file' }" @click="mode = 'file'"><UploadCloud :size="15" />本地文件</button>
         <button type="button" :disabled="busy" :class="{ active: mode === 'url' }" @click="mode = 'url'"><Link2 :size="15" />链接抓取</button>
       </div>
@@ -749,15 +743,7 @@ async function submitPicked() {
 .drawer-title { display: flex; align-items: center; gap: 10px; }
 .drawer-title .icon-tile { width: 34px; height: 34px; border-radius: 9px; }
 .drawer h3 { margin: 0; font-size: 17px; }
-.tabs { display: flex; gap: 6px; padding: 3px; border-radius: 10px; background: var(--bar-bg); border: 1px solid var(--line); width: fit-content; }
-.tabs button { border: 0; background: transparent; color: var(--muted); padding: 6px 12px; min-height: 30px; }
-.tabs button.active { background: var(--accent-soft); color: var(--text); box-shadow: inset 0 0 0 1px rgba(124, 150, 255, .18); }
-.tabs button.active svg { color: var(--accent); }
 label, .field { display: grid; gap: 6px; font-size: 12px; color: var(--muted); }
-input, select {
-  background: var(--input-bg); color: var(--text); border: 1px solid var(--line);
-  border-radius: 9px; padding: 8px 10px; width: 100%; box-sizing: border-box;
-}
 .hidden-file { display: none; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 progress { width: 100%; height: 7px; }

@@ -135,7 +135,7 @@ func (p *RocketPublisher) PublishDone(ctx context.Context, msg DoneMessage) erro
 func (p *RocketPublisher) send(ctx context.Context, topic, tag string, body any, key string, delay time.Duration) error {
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return err
+		return fmt.Errorf("send: %w", err)
 	}
 	m := &rmq.Message{Topic: topic, Body: raw, Tag: &tag}
 	if key != "" {

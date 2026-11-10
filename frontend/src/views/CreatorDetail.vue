@@ -2,10 +2,12 @@
 import { computed, ref, watch, type Component } from 'vue'
 import { api, fmtSeconds, type CreatorDetail, type Video } from '../api'
 import VideoCover from '../components/VideoCover.vue'
+import Pager from '../components/Pager.vue'
+import { fmtDay } from '../dates'
 import { friendlyError } from '../errors'
 import {
   ArrowLeft, CalendarDays, Captions, AudioLines, TextSearch, ScanSearch, Sparkles,
-  Film, Clock3, UserRound, ExternalLink, RefreshCw, LoaderCircle, ChevronLeft,
+  Film, Clock3, UserRound, ExternalLink, RefreshCw, LoaderCircle,
   ChevronRight, Inbox, TriangleAlert,
 } from '@lucide/vue'
 
@@ -33,7 +35,7 @@ const durationText = computed(() => {
   if (minutes > 0) return minutes + ' 分钟'
   return sec + ' 秒'
 })
-const lastArchivedText = computed(() => creator.value?.last_archived_at?.slice(0, 10) || '—')
+const lastArchivedText = computed(() => fmtDay(creator.value?.last_archived_at))
 
 type BadgeView = { text: string; cls: string; icon: Component }
 type CoverageView = BadgeView & { value: number }
@@ -204,7 +206,7 @@ watch(() => creator.value?.avatar_key, () => {
               </div>
               <div class="meta muted small">
                 <span><Clock3 :size="12" />{{ fmtSeconds(v.duration_sec) }}</span>
-                <span v-if="v.pub_time"><CalendarDays :size="12" />{{ v.pub_time.slice(0, 10) }}</span>
+                <span v-if="v.pub_time"><CalendarDays :size="12" />{{ fmtDay(v.pub_time) }}</span>
                 <span>{{ modeText(v.ingest_mode) }}</span>
               </div>
               <div class="badges">
@@ -223,15 +225,7 @@ watch(() => creator.value?.avatar_key, () => {
           <p>把该创作者的主页链接或视频链接提交归档后，会显示在这里。</p>
         </div>
 
-        <div v-if="pageCount > 1" class="pager">
-          <button type="button" :disabled="loading || page <= 1" @click="gotoPage(page - 1)">
-            <ChevronLeft :size="14" />上一页
-          </button>
-          <span class="count-pill">第 {{ page }} / {{ pageCount }} 页</span>
-          <button type="button" :disabled="loading || page >= pageCount" @click="gotoPage(page + 1)">
-            下一页<ChevronRight :size="14" />
-          </button>
-        </div>
+        <Pager v-if="total > 0" :page="page" :page-count="pageCount" :disabled="loading" @change="gotoPage" />
       </section>
     </template>
   </div>
@@ -267,7 +261,7 @@ watch(() => creator.value?.avatar_key, () => {
 .head-stats span { color: var(--muted); font-size: 11px; }
 .refresh {
   display: inline-flex; align-items: center; gap: 5px;
-  min-height: 30px; padding: 0 10px; font-size: 12px; color: var(--muted);
+  padding: 0 10px; font-size: 12px; color: var(--muted);
 }
 .coverage .section-head { margin-bottom: 14px; }
 .section-head h2 { margin: 0; font-size: 15px; font-weight: 650; }
@@ -285,7 +279,11 @@ watch(() => creator.value?.avatar_key, () => {
 .coverage-line span { color: var(--muted); font-size: 11px; }
 .meter { grid-column: 1 / -1; height: 3px; overflow: hidden; border-radius: 999px; background: var(--line); }
 .meter span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
-.video-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; }
+/* A page flip rebuilds every row, so the element the browser had chosen as its
+   scroll anchor is destroyed and anchoring is skipped for that frame. Excluding
+   the rows leaves the pager as the only eligible anchor, which keeps it in place
+   when the next page is a different height. */
+.video-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; overflow-anchor: none; }
 .video-row {
   display: flex; align-items: center; gap: 14px; min-height: 96px; padding: 10px 12px;
   border: 1px solid var(--line); border-radius: 12px; background: var(--row-bg); cursor: pointer;
@@ -307,8 +305,6 @@ watch(() => creator.value?.avatar_key, () => {
 .badges .badge.na { opacity: .55; }
 .row-arrow { flex: 0 0 auto; color: var(--muted); transition: color .18s ease, transform .18s ease; }
 .video-row:hover .row-arrow { color: var(--accent); transform: translateX(2px); }
-.pager { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 10px; }
-.pager button { min-width: 94px; }
 .skeleton-list { display: grid; gap: 10px; }
 .skeleton {
   height: 96px; border-radius: 12px; border: 1px solid var(--line);

@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS video_item (
     title               VARCHAR(256)    NOT NULL COMMENT '视频主标题',
     part_title          VARCHAR(256)    NOT NULL DEFAULT '' COMMENT '当前分P子标题',
     description         TEXT            NULL     COMMENT '视频简介原文',
+    tags_json           JSON            NULL     COMMENT '视频标签数组，如 ["Redis","分布式锁"]',
     duration_sec        INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '分P时长(秒)',
     pub_time            DATETIME        NULL     COMMENT '视频发布时间',
     cover_key           VARCHAR(255)    NOT NULL DEFAULT '' COMMENT 'upseek-perm 封面对象 key',
@@ -73,19 +74,6 @@ CREATE TABLE IF NOT EXISTS video_task (
     KEY idx_stall (status, task_type, updated_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
--- 6. 标签字典：video_item 的标签只存在这里
--- 一个标签一行，同一视频内按 tag_norm 去重；tag_raw 保留展示原样。放在独立的表
--- 而不是 JSON 列，是因为筛选和标签云都需要索引等值/前缀查找，JSON 多值索引给不了。
--- tag_norm 用 _0900_bin：若用表默认的 _ai_ci，比较时会再折一次重音与 ß
--- （Straße 与 STRASSE 成为同一个标签），与写入方 db.InsertVideoTags 的规则冲突。
-CREATE TABLE IF NOT EXISTS video_tag (
-    video_item_id BIGINT UNSIGNED NOT NULL COMMENT '关联 video_item.id',
-    tag_raw       VARCHAR(128)    NOT NULL COMMENT '展示用原始标签',
-    tag_norm      VARCHAR(128)    CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL
-                                  COMMENT '小写规范形，二进制比较',
-    PRIMARY KEY (video_item_id, tag_norm),
-    KEY idx_tag_norm (tag_norm, tag_raw)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS sys_config (
     cfg_key    VARCHAR(128) NOT NULL COMMENT '配置键',
