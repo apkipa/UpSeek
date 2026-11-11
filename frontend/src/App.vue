@@ -119,11 +119,15 @@ function restoreListScroll() {
   requestAnimationFrame(apply)
 }
 
-function navigate(next: Tab) {
+async function navigate(next: Tab) {
   sessionNotice.value = ''
-  if (next === 'library' && libraryDirty) void reloadLibrary()
   suppressListRestore = true
-  void router.push({ name: 'tab', params: { tab: next } })
+  const failure = await router.push({ name: 'tab', params: { tab: next } })
+  if (failure) {
+    suppressListRestore = false
+    return
+  }
+  if (next === 'library' && libraryDirty) void reloadLibrary()
   nextTick(() => window.scrollTo({ top: 0, behavior: 'smooth' }))
 }
 

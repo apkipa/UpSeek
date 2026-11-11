@@ -99,7 +99,7 @@ async function revokeOthers() {
 </script>
 
 <template>
-  <div class="account-page">
+  <div class="account-page page-column">
     <header class="page-head">
       <div class="title">
         <span class="icon-tile"><UserRound :size="19" /></span>
@@ -195,7 +195,7 @@ async function revokeOthers() {
 </template>
 
 <style scoped>
-.account-page { display: grid; gap: 18px; max-width: 980px; }
+.account-page { display: grid; gap: 18px; }
 .profile-card {
   display: grid; gap: 20px;
   background:

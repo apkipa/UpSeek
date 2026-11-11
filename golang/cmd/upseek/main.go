@@ -209,7 +209,7 @@ func main() {
 	} else if n > 0 {
 		slog.Info("meta index rebuilt", "docs", n)
 	}
-	visualSvc := search.NewVisualService(vectors, database, cache, cfgStore, 4000)
+	visualSvc := search.NewVisualService(vectors, database, cache, cfgStore, search.DefaultVisualK)
 
 	sessions := auth.NewSessions(core, cfg.SessionTTL)
 	limiter := ratelimit.New(core, cfgStore)

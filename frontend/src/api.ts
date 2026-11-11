@@ -211,6 +211,20 @@ export interface ProviderConfig {
 export type AIConfigName = 'visual' | 'asr' | 'llm'
 export type AIConfigMap = Record<AIConfigName, ProviderConfig | null>
 
+// ApiError keeps the machine-readable code and any field-level rejections, so a
+// form can mark the offending control instead of showing one banner for a batch.
+export class ApiError extends Error {
+  code: string
+  fields: SysPatchError[]
+
+  constructor(message: string, code: string, fields: SysPatchError[] = []) {
+    super(message)
+    this.name = 'ApiError'
+    this.code = code
+    this.fields = fields
+  }
+}
+
 async function call<T>(path: string, init?: RequestInit, timeoutOverride?: number): Promise<T> {
   // Upload chunks can legitimately take minutes; control-plane calls must not
   // leave the UI busy forever when a proxy or backend stalls.
@@ -235,17 +249,20 @@ async function call<T>(path: string, init?: RequestInit, timeoutOverride?: numbe
       window.dispatchEvent(new CustomEvent('upseek:unauthorized'))
     }
     if (!resp.ok) {
-      let detail = resp.statusText
+      let code = resp.statusText
+      let detail = ''
+      let fields: SysPatchError[] = []
       try {
         const body = await resp.json()
-        const code = typeof body.error === 'string' ? body.error : detail
+        if (typeof body.error === 'string' && body.error) code = body.error
         // Endpoint validation carries the actionable probe reason in detail
         // (for example which model or dimension failed); keep it visible.
-        detail = typeof body.detail === 'string' && body.detail ? code + ': ' + body.detail : code
+        if (typeof body.detail === 'string') detail = body.detail
+        if (Array.isArray(body.errors)) fields = body.errors as SysPatchError[]
       } catch {
         // keep the status text
       }
-      throw new Error(detail)
+      throw new ApiError(detail ? code + ': ' + detail : code, code, fields)
     }
     return (await resp.json()) as T
   } catch (e) {
@@ -262,6 +279,40 @@ const jsonInit = (body: unknown): RequestInit => ({
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify(body),
 })
+
+/** One field of a sys_config object, as declared by the backend schema. */
+export interface SysFieldSpec {
+  name: string
+  type: 'int' | 'float' | 'bool' | 'string'
+  min?: number
+  max?: number
+  step: number
+}
+
+/**
+ * One managed sys_config key: the effective value (defaults overlaid by the
+ * stored row), those defaults, and whether the row changes anything.
+ */
+export interface SysConfigItem {
+  key: string
+  value: Record<string, unknown>
+  defaultValue: Record<string, unknown>
+  isOverridden: boolean
+  updatedAt: string | null
+  fields: SysFieldSpec[]
+}
+
+/** A rejected key or field in a batch config write. */
+export interface SysPatchError {
+  key: string
+  field?: string
+  message: string
+}
+
+export interface SysConfigPatch {
+  upserts?: Record<string, Record<string, unknown>>
+  resets?: string[]
+}
 
 export const api = {
   me: () => call<Me>('/api/v1/auth/me'),
@@ -394,10 +445,10 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
-  sysConfig: (key: string) => call<{ key: string; config: Record<string, unknown> }>('/api/v1/config/sys/' + encodeURIComponent(key)),
-  putSysConfig: (key: string, body: Record<string, unknown>) =>
-    call<{ key: string; config: Record<string, unknown> }>('/api/v1/config/sys/' + encodeURIComponent(key), {
-      method: 'PUT',
+  sysConfigs: () => call<{ items: SysConfigItem[] }>('/api/v1/config/sys'),
+  patchSysConfigs: (body: SysConfigPatch) =>
+    call<{ items: SysConfigItem[] }>('/api/v1/config/sys', {
+      method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),

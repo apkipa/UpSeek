@@ -179,6 +179,11 @@ button.link:hover:not(:disabled) { background: none; color: #a3b6ff; text-decora
 button.plain { background: transparent; border-color: transparent; color: var(--muted); }
 button.plain:hover:not(:disabled) { color: var(--text); background: rgba(255, 255, 255, .05); border-color: transparent; }
 button:disabled { opacity: .46; cursor: default; box-shadow: none; }
+/* Sonner's close button is a 20px floating circle; exclude it from our 36px button min-height. */
+[data-sonner-toast] [data-close-button] { min-height: 0; border-color: var(--line); color: var(--muted); }
+[data-sonner-toast] [data-close-button]:hover { background: var(--panel-2); color: var(--text); border-color: var(--line-strong); }
+[data-sonner-toast][data-type="success"] [data-icon] { color: var(--ok); }
+[data-sonner-toast][data-type="error"] [data-icon] { color: var(--err); }
 
 input, select, textarea {
   background: var(--input-bg);
@@ -272,7 +277,13 @@ option { background: var(--panel-2); color: var(--text); }
 .badge.err { color: var(--err); border-color: rgba(255, 122, 138, .28); background: rgba(255, 122, 138, .07); }
 .badge.run { color: var(--warn); border-color: rgba(242, 193, 92, .28); background: rgba(242, 193, 92, .07); }
 
-.page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
+/* Two content measures only: browse/flow pages fill the shell, management and
+   account pages take this one. A narrower page must centre itself — otherwise it
+   hugs the sidebar and stops lining up with its own header and sibling tabs — and
+   it must not invent its own width, because two settings pages would then differ
+   by a few pixels that read as a bug. */
+.page-column { width: 100%; max-width: 1080px; margin-inline: auto; }
+.page-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
 .page-head .title { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .page-head h2 { margin: 0; font-size: 23px; font-weight: 650; line-height: 1.2; }
 .page-head p { margin: 5px 0 0; font-size: 13px; color: var(--muted); }

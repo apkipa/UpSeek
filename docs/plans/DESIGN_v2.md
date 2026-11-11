@@ -130,7 +130,13 @@
    * `search.subtitle.m`：`{"m": 2000}`（字幕检索单次返回的命中数上限，即归组前的候选命中量）；
    * `search.visual.k`：`{"k": 4000}`（视觉检索 Qdrant 单次取回代表帧点数上限，即归组前的候选点数）；
    * `search.visual.min_score`：`{"min_score": 0.55}`（画面检索的帧级相似度阈值；低于该值的帧在按视频归组前丢弃，`0` 表示不过滤；换模型或查询形态后需重新校准）；
-   * `ratelimit.{scope}`：`{"limit": N, "window_sec": W}`（`scope ∈ {login, search, ingest, summary}`）。
+   * `ratelimit.{scope}`：`{"limit": N, "window_sec": W}`（`scope ∈ {login, search, ingest, summary}`）；`limit = 0` 是关闭该作用域的正式语义（`Limiter.Allow` 直接放行、不计数），不是缺省值的占位。
+3. **管理面读写（`GET` / `PATCH /api/v1/config/sys`）**：
+   * `GET` 返回全部受管键的 `value`（代码默认值叠加已存行）、`defaultValue`、`isOverridden`、`updatedAt` 与字段边界 `fields`：一次请求渲染整页，不再用逐键 404 探测“未配置”。
+   * `PATCH` 只提交变更集：`upserts` 的每个键必须是完整对象（缺字段直接拒绝——否则缺失的兄弟字段会静默回落到默认值），`resets` 删除整行让该键回退到代码默认；两者在同一事务内提交，**提交之后**才刷新 Redis 与进程内缓存（复位必须 `DEL` 两层，否则 `Get` 会继续返回旧值直到 TTL 到期）。
+   * 字段的默认值直接引用运行期回退常量（`search.DefaultMaxHits` / `DefaultVisualK` / `DefaultVisualMinScore`、`ratelimit.Defaults`、`retention.DefaultDoneDays` / `DefaultFailedDays`），页面展示的默认值与消费端实际回退值因此不可能漂移。
+   * 行存在但值等于默认值时报 `isOverridden = false`：两者在运行期等价，免得“恢复默认”出现在没有效果的地方。
+   * `extractor.bilibili` 仍守住 `***` 读写边界：读出脱敏；写回 `***` 表示复用旧值（旧值缺失或已清空返回 `409 stale_config`），清除即 `resets` 删行。AI 三键（`ai.*.config`）继续走带端点探活的独立接口，不在批量接口范围内。
 
 ### 2.4 启动配置 `config.yaml`
 

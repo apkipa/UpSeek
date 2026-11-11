@@ -27,7 +27,9 @@ type Rule struct {
 	WindowSec int
 }
 
-var defaults = map[string]Rule{
+// Defaults is the unconfigured rule per scope; the management API reports
+// these numbers as each ratelimit key's default.
+var Defaults = map[string]Rule{
 	"login":   {Limit: 20, WindowSec: 60},
 	"search":  {Limit: 60, WindowSec: 60},
 	"ingest":  {Limit: 10, WindowSec: 60},
@@ -40,7 +42,7 @@ func New(rdb *redis.Client, cfg *db.SysConfig) *Limiter {
 
 // Rule reads sys_config ratelimit.{scope} and falls back to the defaults.
 func (l *Limiter) Rule(ctx context.Context, scope string) Rule {
-	rule, ok := defaults[scope]
+	rule, ok := Defaults[scope]
 	if !ok {
 		rule = Rule{Limit: 60, WindowSec: 60}
 	}

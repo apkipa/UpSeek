@@ -9,6 +9,13 @@ import (
 	"upseek/internal/db"
 )
 
+// Retention windows used when task.retention has no stored value. The
+// management API reports them as that key's defaults.
+const (
+	DefaultDoneDays   = 30
+	DefaultFailedDays = 90
+)
+
 // Run performs one sweep at startup and then on every tick.
 func Run(ctx context.Context, database *db.DB, cfg *db.SysConfig, interval time.Duration) {
 	sweep(ctx, database, cfg)
@@ -25,8 +32,8 @@ func Run(ctx context.Context, database *db.DB, cfg *db.SysConfig, interval time.
 }
 
 func sweep(ctx context.Context, database *db.DB, cfg *db.SysConfig) {
-	doneDays := cfg.Int(ctx, "task.retention", "done_days", 30)
-	failedDays := cfg.Int(ctx, "task.retention", "failed_days", 90)
+	doneDays := cfg.Int(ctx, "task.retention", "done_days", DefaultDoneDays)
+	failedDays := cfg.Int(ctx, "task.retention", "failed_days", DefaultFailedDays)
 	n, err := Cleanup(ctx, database.DB, doneDays, failedDays)
 	if err != nil {
 		slog.Error("retention sweep", "err", err)

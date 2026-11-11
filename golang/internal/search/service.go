@@ -92,9 +92,9 @@ func NewService(idx bleve.Index, database *db.DB, bl *blob.Client, cache *redis.
 // hits before grouping.
 func (s *Service) maxHits(ctx context.Context) int {
 	if s.cfg != nil {
-		return s.cfg.Int(ctx, "search.subtitle.m", "m", defaultMaxHits)
+		return s.cfg.Int(ctx, "search.subtitle.m", "m", DefaultMaxHits)
 	}
-	return defaultMaxHits
+	return DefaultMaxHits
 }
 
 type videoRow struct {
@@ -115,8 +115,11 @@ type videoRow struct {
 const (
 	searchCacheTTL = 5 * time.Minute
 	maxVideos      = 1000
-	defaultMaxHits = 2000
 )
+
+// DefaultMaxHits is the unconfigured search.subtitle.m window. The management
+// API reports it as the key's default, so both sides must read this constant.
+const DefaultMaxHits = 2000
 
 // Query is the cached entry point: the whole grouped list is stored per query,
 // and pagination slices it, so page N never re-runs the scoring pipeline.

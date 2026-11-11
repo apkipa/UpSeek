@@ -118,7 +118,7 @@ type VisualService struct {
 
 func NewVisualService(v *vector.Client, database *db.DB, cache *redis.Client, cfg *db.SysConfig, k int) *VisualService {
 	if k <= 0 {
-		k = 4000
+		k = DefaultVisualK
 	}
 	return &VisualService{vectors: v, db: database, cache: cache, cfg: cfg, k: k}
 }
@@ -131,15 +131,19 @@ func (s *VisualService) limit(ctx context.Context) int {
 	return s.k
 }
 
-// defaultVisualMinScore trims low-similarity frames before video grouping. A
+// DefaultVisualK is the unconfigured search.visual.k candidate count. The
+// management API reports it as the key's default.
+const DefaultVisualK = 4000
+
+// DefaultVisualMinScore trims low-similarity frames before video grouping. A
 // frame-level cutoff is intentional: a weak frame must not ride on a strong
 // sibling's video score, and returned videos must have at least one kept frame.
-const defaultVisualMinScore = 0.55
+const DefaultVisualMinScore = 0.55
 
 func (s *VisualService) minScore(ctx context.Context) float64 {
-	v := defaultVisualMinScore
+	v := DefaultVisualMinScore
 	if s.cfg != nil {
-		v = s.cfg.Float(ctx, "search.visual.min_score", "min_score", defaultVisualMinScore)
+		v = s.cfg.Float(ctx, "search.visual.min_score", "min_score", DefaultVisualMinScore)
 	}
 	if v < 0 {
 		return 0
