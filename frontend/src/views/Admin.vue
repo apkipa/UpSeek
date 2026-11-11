@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ADMIN_SECTIONS, type AdminSection } from '../routes'
 import {
   api,
   type AIConfigMap,
@@ -15,9 +17,14 @@ import ToggleSwitch from '../components/ToggleSwitch.vue'
 import Pager from '../components/Pager.vue'
 import { Settings2, Users, Cpu, SlidersHorizontal, RefreshCw, LoaderCircle, UserPlus, Search as SearchIcon, PlugZap, Save } from '@lucide/vue'
 
-type Tab = 'users' | 'ai' | 'sys'
+// 子页在路由里（/admin/users|ai|sys）：刷新、回退和分享链接都落回同一块内容。
+const route = useRoute()
+const router = useRouter()
+const tab = computed<AdminSection>(() => {
+  const section = route.params.section as AdminSection | undefined
+  return section && ADMIN_SECTIONS.includes(section) ? section : 'users'
+})
 
-const tab = ref<Tab>('users')
 // Tabs load lazily: opening the user page must not fire nine config probes
 // whose 404s are the normal "not configured" signal.
 const aiLoaded = ref(false)
@@ -874,12 +881,18 @@ const refreshBusy = computed(() => {
   return sysCards.some((c) => sysMeta[c.key]?.loading || sysMeta[c.key]?.saving)
 })
 
-function switchTab(next: Tab) {
+function switchTab(next: AdminSection) {
   if (tab.value === next) return
-  tab.value = next
-  if (next === 'ai' && !aiLoaded.value) void loadAI()
-  if (next === 'sys' && !sysLoaded.value) void loadSys()
+  void router.push({ name: 'admin-section', params: { tab: 'admin', section: next } })
 }
+
+function loadSection(section: AdminSection) {
+  if (section === 'ai' && !aiLoaded.value) void loadAI()
+  if (section === 'sys' && !sysLoaded.value) void loadSys()
+}
+
+// Back/forward moves between sections without going through switchTab().
+watch(tab, loadSection)
 
 async function refresh() {
   if (tab.value === 'users') {
@@ -916,6 +929,8 @@ async function refresh() {
 onMounted(() => {
   initSys()
   void loadUsers()
+  // Deep link straight to /admin/ai must load that panel without a tab click.
+  loadSection(tab.value)
   window.addEventListener('beforeunload', onBeforeUnload)
 })
 onUnmounted(() => {
@@ -926,24 +941,26 @@ onUnmounted(() => {
 
 <template>
   <div class="admin">
-    <header class="top">
-      <div class="admin-title">
-        <span class="icon-tile"><Settings2 :size="18" /></span>
+    <header class="page-head">
+      <div class="title">
+        <span class="icon-tile"><Settings2 :size="19" /></span>
         <div>
           <h2>管理</h2>
-          <p class="muted">账号、模型与运行配置</p>
+          <p>账号、模型与运行配置</p>
         </div>
       </div>
-      <nav class="tabs">
-        <button :class="{ active: tab === 'users' }" @click="switchTab('users')"><Users :size="14" />用户</button>
-        <button :class="{ active: tab === 'ai' }" @click="switchTab('ai')"><Cpu :size="14" />AI 模型</button>
-        <button :class="{ active: tab === 'sys' }" @click="switchTab('sys')"><SlidersHorizontal :size="14" />运行配置</button>
-        <button :disabled="refreshBusy" @click="refresh">
-          <LoaderCircle v-if="refreshBusy" class="spin" :size="14" />
-          <RefreshCw v-else :size="14" />
+      <div class="head-actions">
+        <div class="seg">
+          <button type="button" :class="{ active: tab === 'users' }" @click="switchTab('users')"><Users :size="15" />用户</button>
+          <button type="button" :class="{ active: tab === 'ai' }" @click="switchTab('ai')"><Cpu :size="15" />AI 模型</button>
+          <button type="button" :class="{ active: tab === 'sys' }" @click="switchTab('sys')"><SlidersHorizontal :size="15" />运行配置</button>
+        </div>
+        <button type="button" :disabled="refreshBusy" @click="refresh">
+          <LoaderCircle v-if="refreshBusy" class="spin" :size="15" />
+          <RefreshCw v-else :size="15" />
           {{ refreshBusy ? '刷新中…' : '刷新' }}
         </button>
-      </nav>
+      </div>
     </header>
 
     <section v-if="tab === 'users'" class="card">
@@ -1068,9 +1085,9 @@ onUnmounted(() => {
         </div>
 
         <div class="ai-toolbar">
-          <div class="mode">
-            <button :class="{ active: ai[n.key].mode === 'form' }" @click="setAIMode(n.key, 'form')">表单</button>
-            <button :class="{ active: ai[n.key].mode === 'json' }" @click="setAIMode(n.key, 'json')">JSON</button>
+          <div class="seg">
+            <button type="button" :class="{ active: ai[n.key].mode === 'form' }" @click="setAIMode(n.key, 'form')">表单</button>
+            <button type="button" :class="{ active: ai[n.key].mode === 'json' }" @click="setAIMode(n.key, 'json')">JSON</button>
           </div>
           <button class="link" @click="formatAI(n.key)">格式化</button>
           <button class="link" @click="resetAI(n.key)">恢复默认</button>
@@ -1180,13 +1197,7 @@ onUnmounted(() => {
 
 <style scoped>
 .admin { display: grid; gap: 16px; }
-.top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.admin-title { display: flex; align-items: center; gap: 10px; }
-.admin-title h2 { margin: 0; font-size: 22px; }
-.admin-title p { margin: 3px 0 0; font-size: 12px; }
-.tabs { display: flex; gap: 6px; flex-wrap: wrap; }
-.tabs button.active { border-color: rgba(124, 150, 255, .34); color: var(--text); background: var(--accent-soft); }
-.tabs button.active svg { color: var(--accent); }
+.head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .sec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .sec-head h3 { margin: 0; font-size: 16px; }
 .user-form { display: grid; grid-template-columns: 1.2fr 1.2fr 140px auto; gap: 10px; align-items: end; margin: 14px 0 18px; }
@@ -1216,8 +1227,6 @@ tr.selected td { background: rgba(94, 178, 255, .06); }
 @keyframes pulse { to { background-position: -200% 0; } }
 .badge.warn { color: var(--warn); border-color: rgba(230, 170, 80, .45); }
 .ai-toolbar { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
-.mode { display: flex; gap: 4px; }
-.mode button.active { border-color: var(--accent); color: var(--accent); }
 .ai-form { display: grid; gap: 10px; margin-top: 10px; }
 .model-card { border: 1px solid var(--line); border-radius: 9px; padding: 10px; display: grid; gap: 8px; }
 .model-card.active { border-color: rgba(94, 178, 255, .45); }
@@ -1252,10 +1261,9 @@ code { color: var(--muted); }
 .ok { color: var(--ok); }
 .danger { border-color: rgba(226, 86, 79, .55); color: var(--err); }
 @media (max-width: 760px) {
-  .top { align-items: flex-start; flex-direction: column; }
+  .head-actions { width: 100%; justify-content: space-between; }
   .user-form { grid-template-columns: 1fr; }
   .field { grid-template-columns: 1fr; }
-  .tabs { flex-wrap: wrap; }
   .user-actions label { min-width: 100%; }
 }
 </style>

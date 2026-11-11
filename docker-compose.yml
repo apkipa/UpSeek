@@ -88,9 +88,9 @@ services:
       # 探 9333 会在 raft 选主完成前就报 healthy，s3-init 随后抢跑并失败。
       # S3 是签名端点，未签名请求一律 403，所以用 TCP 探测而非 HTTP 状态码。
       test: ["CMD-SHELL", "nc -z 127.0.0.1 8333"]
-      interval: 5s
+      interval: 2s
       timeout: 3s
-      retries: 30
+      retries: 60
 
   # Lifecycle 规则的实际执行者：admin 调度（每日一轮）+ worker 执行
   seaweedfs-admin:
@@ -103,9 +103,9 @@ services:
     restart: "no"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:23646/ >/dev/null 2>&1 || exit 1"]
-      interval: 5s
+      interval: 2s
       timeout: 3s
-      retries: 30
+      retries: 60
 
   seaweedfs-worker:
     image: chrislusf/seaweedfs:4.48
@@ -151,9 +151,9 @@ services:
     volumes: [rmq_namesrv_logs:/home/rocketmq/logs]
     healthcheck:
       test: ["CMD-SHELL", "bash -c ':> /dev/tcp/localhost/9876' || exit 1"]
-      interval: 5s
+      interval: 2s
       timeout: 3s
-      retries: 30
+      retries: 60
 
   rmqbroker:
     image: apache/rocketmq:5.5.0
@@ -169,10 +169,14 @@ services:
       - rmq_broker_store:/home/rocketmq/store
       - ./deploy/rocketmq/broker.conf:/home/rocketmq/broker.conf:ro
     healthcheck:
-      test: ["CMD-SHELL", "sh mqadmin clusterList -n rmqnamesrv:9876 >/dev/null 2>&1 || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 30
+      # 判据必须是「已在 namesrv 注册」：rocketmq-init 用 -c 经 namesrv 解析集群，注册前调用
+      # 会报 clusterName not exists。注意 `mqadmin clusterList` 在集群为空时也退出 0（只打表头），
+      # 只看退出码等于没判，必须 grep 集群名。首次注册由 BrokerController 的定时任务完成
+      # （硬编码 10s 初始延迟，实测启动后 11–13s 才可见），这一步天然要等。
+      test: ["CMD-SHELL", "sh mqadmin clusterList -n rmqnamesrv:9876 2>/dev/null | grep -q DefaultCluster || exit 1"]
+      interval: 2s
+      timeout: 10s
+      retries: 60
   # 5.x gRPC POP(SimpleConsumer) 入口由 broker 内嵌 proxy 提供（--enable-proxy，:8081）
 
   # 一次性初始化：业务 topic、DELAY retry topic、订阅组、六个 %DLQ% 死信 topic。
@@ -180,13 +184,16 @@ services:
   rocketmq-init:
     image: apache/rocketmq:5.5.0
     user: root  # mqadmin 会在 /home/rocketmq/logs 写日志
-    # broker.conf 通告 127.0.0.1:10911，共享 broker 网络命名空间才能连上它。
+    # broker.conf 通告 127.0.0.1:10911，init 从 namesrv 解析到的 master 地址就是它，
+    # 共享 broker 网络命名空间才能连上。
     network_mode: "service:rmqbroker"
     depends_on:
       rmqbroker: {condition: service_healthy}
     entrypoint: ["/bin/sh", "/etc/rocketmq/init.sh"]
     volumes:
       - ./deploy/rocketmq/init.sh:/etc/rocketmq/init.sh:ro
+      - ./deploy/rocketmq/topics.json:/etc/rocketmq/topics.json:ro
+      - ./deploy/rocketmq/groups.json:/etc/rocketmq/groups.json:ro
     restart: "no"
 
 volumes:

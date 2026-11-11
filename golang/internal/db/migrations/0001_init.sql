@@ -1,3 +1,4 @@
+-- +goose Up
 -- UpSeek schema (docs/plans/DESIGN_v2.md §6.1). The video_task row id is the product version stamp.
 CREATE TABLE IF NOT EXISTS sys_user (
     id            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '用户主键',
@@ -81,3 +82,10 @@ CREATE TABLE IF NOT EXISTS sys_config (
     updated_at DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     PRIMARY KEY (cfg_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- +goose Down
+DROP TABLE IF EXISTS video_task;
+DROP TABLE IF EXISTS video_item;
+DROP TABLE IF EXISTS creator;
+DROP TABLE IF EXISTS sys_config;
+DROP TABLE IF EXISTS sys_user;

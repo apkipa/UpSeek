@@ -1,25 +1,11 @@
-import { reactive } from 'vue'
+import { toast as sonner } from 'vue-sonner'
 
 export type ToastKind = 'ok' | 'error' | 'info'
 
-export interface ToastItem {
-  id: number
-  kind: ToastKind
-  text: string
-}
-
-const state = reactive<{ items: ToastItem[] }>({ items: [] })
-let nextID = 1
-
+// Call sites keep the small `toast(text, kind)` shape; the shadcn Sonner
+// wrapper owns the queue, timers and dismissal behind it.
 export function toast(text: string, kind: ToastKind = 'info') {
-  const id = nextID++
-  state.items.push({ id, kind, text })
-  window.setTimeout(() => dismissToast(id), kind === 'error' ? 7000 : 4000)
+  if (kind === 'ok') sonner.success(text, { duration: 4000 })
+  else if (kind === 'error') sonner.error(text, { duration: 7000 })
+  else sonner.info(text, { duration: 4000 })
 }
-
-export function dismissToast(id: number) {
-  const i = state.items.findIndex((t) => t.id === id)
-  if (i >= 0) state.items.splice(i, 1)
-}
-
-export { state as toastState }

@@ -22,6 +22,10 @@ import (
 	"unsafe"
 )
 
+// ErrNoAudio reports a container without an audio track, which the pipeline
+// treats as an empty subtitle track rather than a failure.
+var ErrNoAudio = errors.New("no audio stream")
+
 // RemuxAudio stream-copies the first audio track into outPath without decoding
 // it. FRAMES uses this to publish the permanent audio.m4s for uploaded files so
 // ASR never has to pull the whole video. Containers without audio return

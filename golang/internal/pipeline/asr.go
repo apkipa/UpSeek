@@ -2,7 +2,6 @@ package pipeline
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -296,24 +295,6 @@ func dedupeText(prev, next string) string {
 	// Drop the occurrence inside next; text before it may be a unique lead-in
 	// that the left side never transcribed.
 	return string(nr[:bestN]) + string(nr[bestN+bestLen:])
-}
-
-func wavFile(pcm []byte) []byte {
-	dataLen := uint32(len(pcm))
-	hdr := make([]byte, 44)
-	copy(hdr[0:], "RIFF")
-	binary.LittleEndian.PutUint32(hdr[4:], 36+dataLen)
-	copy(hdr[8:], "WAVEfmt ")
-	binary.LittleEndian.PutUint32(hdr[16:], 16)
-	binary.LittleEndian.PutUint16(hdr[20:], 1)
-	binary.LittleEndian.PutUint16(hdr[22:], 1)
-	binary.LittleEndian.PutUint32(hdr[24:], 16000)
-	binary.LittleEndian.PutUint32(hdr[28:], 32000)
-	binary.LittleEndian.PutUint16(hdr[32:], 2)
-	binary.LittleEndian.PutUint16(hdr[34:], 16)
-	copy(hdr[36:], "data")
-	binary.LittleEndian.PutUint32(hdr[40:], dataLen)
-	return append(hdr, pcm...)
 }
 
 // hotwords mirrors §4.2: creator name plus short tags, never long text.

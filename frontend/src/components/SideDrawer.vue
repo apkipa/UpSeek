@@ -95,7 +95,6 @@ onBeforeUnmount(() => {
 .head-copy { display: grid; gap: 1px; flex: 1; min-width: 0; }
 .head-copy strong { font-size: 14px; }
 .head-copy small { font-size: 11px; color: var(--muted); }
-.icon-btn { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; padding: 0; }
 .body { display: grid; align-content: start; gap: 14px; padding: 14px 16px; overflow: auto; }
 .foot { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line); }
 .foot .ghost { padding: 6px 10px; }

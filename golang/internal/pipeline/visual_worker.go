@@ -2,10 +2,8 @@ package pipeline
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -16,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"upseek/internal/blob"
 	"upseek/internal/imageio"
@@ -206,7 +206,7 @@ func (d *Dispatcher) runVisual(ctx context.Context, row *tasks.Row) (orchestrato
 	}
 	for _, c := range clusters {
 		points = append(points, vector.Point{
-			ID:     uuidV4(),
+			ID:     uuid.NewString(),
 			Vector: vecs[c.Medoid],
 			// The searcher decodes exactly this type; keeping the literal and the
 			// reader on one struct is what makes a field rename fail to compile.
@@ -315,15 +315,6 @@ func intervalsOf(members []int, frames []manifestFrame) []search.Interval {
 		out = append(out, s)
 	}
 	return out
-}
-
-func uuidV4() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	h := hex.EncodeToString(b[:])
-	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }
 
 // regenerateFrames rebuilds the FRAMES artefacts under the VISUAL task id when

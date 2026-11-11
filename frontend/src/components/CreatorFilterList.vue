@@ -109,7 +109,7 @@ function pick(id: number | null) {
 .creator-avatar.all { color: var(--muted); }
 .creator-name { display: grid; gap: 1px; min-width: 0; font-size: 12.5px; }
 .creator-name small { font-size: 10px; color: var(--muted); }
-.creator-link { display: grid; place-items: center; width: 26px; height: 26px; padding: 0; border-radius: 7px; color: var(--muted); border-color: transparent; background: transparent; }
+.creator-link { display: grid; place-items: center; width: var(--ctl-h-sm); height: var(--ctl-h-sm); min-height: 0; padding: 0; border-radius: 7px; color: var(--muted); border-color: transparent; background: transparent; }
 .creator-link:hover:not(:disabled) { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
 .check { margin-left: auto; color: var(--accent); flex: 0 0 auto; }
 .small { font-size: 11px; }

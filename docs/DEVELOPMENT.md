@@ -31,13 +31,23 @@ docker ps -a --filter name=rocketmq-init # 期望 Exited (0)：建 topic / 订�
 | Qdrant | 6333 | HTTP；gRPC 6334 |
 | SeaweedFS S3 | 8333 | 凭据 `upseek` / `upseeksecret`，见 `deploy/seaweedfs/s3.json` |
 | RocketMQ gRPC | 8081 | broker 内嵌 proxy（local mode），无独立 proxy 容器 |
-| RocketMQ init | — | 一次性任务：业务 topic、DELAY retry topic、订阅组、六个 `%DLQ%` 死信 topic |
+| RocketMQ init | — | 一次性任务：业务 topic、DELAY retry topic、订阅组、六个 `%DLQ%` 死信 topic；声明在 `deploy/rocketmq/{topics,groups}.json`，由两条批量命令提交 |
 
 注意：compose 里没有应用服务。Go 后端、前端、Python 推理都跑在宿主机。
 
 ## 3. RocketMQ topic 与订阅组
 
-本仓库用 RocketMQ 官方的 **local mode**（`mqbroker --enable-proxy`，Broker 与 Proxy 同进程）。该拓扑下 gRPC 消费者启动时会直读 broker 的订阅组表，不会触发自动建组，所以 topic 和订阅组必须先建。`docker compose up -d` 已包含一次性 `rocketmq-init` 服务，按 3.1–3.3 完成初始化；下面的手工命令只在重置 broker 元数据或新增消费组时使用：
+本仓库用 RocketMQ 官方的 **local mode**（`mqbroker --enable-proxy`，Broker 与 Proxy 同进程）。该拓扑下 gRPC 消费者启动时会直读 broker 的订阅组表，不会触发自动建组，所以 topic 和订阅组必须先建。`docker compose up -d` 已包含一次性 `rocketmq-init` 服务：它读 `deploy/rocketmq/topics.json` / `groups.json`，用 `updateTopicList` / `updateSubGroupList` 各一次 RPC 建齐全量。
+
+> 为什么是批量：每次 `sh mqadmin` 都要起一个完整 JVM（冷启动实测 3.6s，页缓存热了以后 0.4s 左右），逐条建 15 项就是 55 秒的启动尾巴；批量命令把整批塞进一个 `CreateTopicListRequestBody`，两次 JVM 就够了。新增 topic/订阅组时请改这两个 json，别再往 `init.sh` 里加单条命令。
+
+> 为什么要等约 10 秒才算 broker 就绪：首次注册来自 `BrokerController.start()` 的定时任务，`scheduleAtFixedRate(..., 10000L, max(10000, min(registerNameServerPeriod, 60000)), MS)` 的初始延迟是硬编码 10s。`start()` 里那次同步 `registerBrokerAll` 在冷启动时是空跑：`BrokerOuterAPI.registerBrokerAll` 开头就判 `getAvailableNameSrvList().size() > 0`，而 `availableNamesrvAddrMap` 只在 `NettyRemotingClient.scanAvailableNameSrv()` 连接成功后写入——主线程跑在扫描线程之前，整段被静默跳过（不发请求、不打日志），栈上 6.7s 时 main 已是 `DestroyJavaVM`，那 10 秒里没有任何线程在注册。实测 broker 服务 16:27:03 起完、16:27:13 才打印 `Registering current broker to name server completed`，namesrv 同一刻才出现 `new topic registered`，之后每 30s 一次。没有配置开关：扫描周期复用 `nettyClientConfig.connectTimeoutMillis`（不在 broker.conf 里），关掉 `isScanAvailableNameSrv` 会抹掉唯一的写入点，注册彻底不发生。
+>
+> 所以 `rocketmq-init` 只能等注册完成再用 `-c DefaultCluster` 经 namesrv 解析集群。直连 `-b 127.0.0.1:10911` 能省掉这约 10 秒（remoting 端口 2.4s 就应答 admin 请求），但会在 broker 尚未注册时建 topic，且只在单 broker 下成立——不在这个 dev 栈的收益里接受这种前提，故不采用；compose 的 broker 健康检查因此用 `mqadmin clusterList | grep -q DefaultCluster` 而不是端口探测——注意 `clusterList` 在集群为空时**也退出 0**（只打印表头），只看退出码等于没判。
+
+> `topics.json` 的属性键必须带 `+` 前缀（`"+message.type": "DELAY"`）：broker 只在 topic 已存在时接受裸键，新建路径会以 "only add attribute is supported while creating topic" 拒绝，全新卷首次启动会直接失败。`+` 在入库时被剥掉，最终配置仍是 `attributes={"message.type":"DELAY"}`，与 `mqadmin updateTopic -a +message.type=DELAY` 等价。
+
+下面的手工命令只在重置 broker 元数据或临时调试时使用：
 
 ```bash
 # 3.1 业务 topic + 延迟退避 topic（gRPC 生产者启动即校验路由，缺 topic 会直接 TOPIC_NOT_FOUND）
@@ -121,7 +131,7 @@ UPSEEK_RETRY_TASK 必须是 message.type=DELAY 类型：出口限流遇到 429/-
 
 | 资源 | 创建方式 |
 |---|---|
-| MySQL 库与 5 张表 | compose 的 `MYSQL_DATABASE` + 后端启动时 `db.Migrate` 执行内嵌 `schema.sql`；另有一次性迁移：删旧的 `idx_tags` 多值索引、把走过 `video_tag` 字典的库折回 `video_item.tags_json` 后删表 |
+| MySQL 库与 5 张表 | compose 的 `MYSQL_DATABASE` + 后端启动时 `db.Migrate` 用 goose 跑内嵌迁移（`golang/internal/db/migrations`，已应用版本记在 `goose_db_version`）；`0002` 把走过 `video_tag` 字典的库折回 `video_item.tags_json` 再删表 |
 | 初始管理员 | `db.BootstrapAdmin`（用户表为空时写一条 ADMIN） |
 | `ai.visual/asr/llm.config` | 首次启动由 `providers.SeedDefaults` 写入默认值，已存在的行不覆盖 |
 | S3 两个桶与生命周期规则 | compose 的 `s3-init` 一次性任务 |
@@ -212,7 +222,11 @@ npm run preview   # http://127.0.0.1:4173，同样代理 /api
 
 生产部署时把 `dist/` 交给任意静态服务器，并把 `/api` 反代到 Go 的 `:8090`（会话 Cookie 与 SSE 都要求同源；仓库里没有内置的 nginx 配置）。
 
-ADMIN 登录后侧栏出现「管理」入口（`#admin`），可维护用户、AI 模型配置与运行配置；封面通过带会话 Cookie 的 `GET /api/v1/videos/{id}/cover` 读取，`<img>` 不需要额外的 Bearer 头。
+- 路由用 vue-router（history 模式，`@` 指向 `src`）。
+- 样式分两层：`src/style.css` 是应用自己的令牌与视图样式；`src/ui.css` 只给 shadcn-vue 组件引入 Tailwind 工具类，并**不引入 preflight**（否则会重置现有按钮、标题与列表），同时把 `background/foreground/primary/border` 等角色色映射到既有令牌。
+- 通用控件来自 shadcn-vue，源码在 `src/components/ui/`（dialog、button、input、sonner），需要改样式时直接改这些文件。
+
+ADMIN 登录后侧栏出现「管理」入口（`/admin`），可维护用户、AI 模型配置与运行配置；封面通过带会话 Cookie 的 `GET /api/v1/videos/{id}/cover` 读取，`<img>` 不需要额外的 Bearer 头。
 
 ## 9. Python 推理服务
 

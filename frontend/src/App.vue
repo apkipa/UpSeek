@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import type { Tab } from './routes'
 import Login from './views/Login.vue'
 import Library from './views/Library.vue'
 import CreatorDetail from './views/CreatorDetail.vue'
@@ -17,13 +19,14 @@ import { uploadState } from './uploadState'
 import { themeMode, cycleTheme, themeLabel } from './theme'
 import { Archive, LibraryBig, Search as SearchIcon, ListTodo, Settings2, Plus, LogOut, CloudUpload, WifiOff, LoaderCircle, Monitor, Sun, Moon, PanelLeftClose, PanelLeftOpen } from '@lucide/vue'
 
-type Tab = 'library' | 'search' | 'tasks' | 'admin' | 'account'
-
 const me = ref<Me | null>(null)
 const loading = ref(true)
-const tab = ref<Tab>('library')
-const videoId = ref<number | null>(null)
-const creatorId = ref<number | null>(null)
+const route = useRoute()
+const router = useRouter()
+// URL state lives in the router; the shell reads it instead of keeping copies.
+const tab = computed<Tab>(() => (route.params.tab as Tab | undefined) ?? 'library')
+const videoId = computed<number | null>(() => (route.name === 'video' ? Number(route.params.id) : null))
+const creatorId = computed<number | null>(() => (route.name === 'creator' ? Number(route.params.id) : null))
 const isAdmin = computed(() => me.value?.role === 'ADMIN')
 const canWrite = computed(() => Boolean(me.value && me.value.role !== 'VIEWER'))
 const SIDEBAR_KEY = 'upseek.sidebar.collapsed'
@@ -47,10 +50,13 @@ function toggleSidebar() {
   }
 }
 
-const showUpload = ref(false)
+// The ingest form is a route, not a modal: the component stays mounted with
+// v-show so an in-flight upload survives navigation, and the route decides
+// visibility.
+const creating = computed(() => route.name === 'new')
 const online = ref(typeof navigator === 'undefined' ? true : navigator.onLine)
 const sessionNotice = ref('')
-const uploadBanner = computed(() => uploadState.busy && !showUpload.value)
+const uploadBanner = computed(() => uploadState.busy && !creating.value)
 const listScroll = ref(0)
 const libraryRef = ref<{ reload: () => Promise<void> } | null>(null)
 // Library stays mounted behind v-show, so mutations elsewhere need to mark it
@@ -64,42 +70,43 @@ async function reloadLibrary() {
 
 const activeTab = computed<Tab>(() => (tab.value === 'admin' && !isAdmin.value ? 'library' : tab.value))
 
-function readHash(): { tab: Tab; video: number | null; creator: number | null } {
-  const h = window.location.hash.replace(/^#/, '')
-  // A detail link carries the tab that opened it so reload/back cannot strand
-  // the user in the library. Bare #video=... links still work for old URLs.
-  const m = /^(?:(library|search|tasks|admin|account)\/)?video=(\d+)$/.exec(h)
-  if (m) {
-    const requested = (m[1] as Tab | undefined) ?? tab.value
-    const next = requested === 'admin' && !isAdmin.value ? 'library' : requested
-    return { tab: next, video: Number(m[2]), creator: null }
+// The library stays mounted behind v-show, so the scroll handoff after leaving
+// a detail view belongs to the route change: one scrollTo would clamp to the
+// short list DOM that is still being swapped back in.
+let wasDetail = false
+// A tab click starts at the top; only returning from a detail view keeps the
+// saved offset, and the two are indistinguishable once the route has changed.
+let suppressListRestore = false
+// The ingest page is a peer of the detail views for scroll purposes: leaving it
+// returns to the list offset captured when it was opened.
+let wasCreate = false
+
+function applyRoute() {
+  const cameFromCreate = wasCreate
+  wasCreate = false
+  if (creating.value) {
+    wasDetail = false
+    wasCreate = true
+    nextTick(() => window.scrollTo({ top: 0 }))
+    return
   }
-  const c = /^(?:(library|search|tasks|admin|account)\/)?creator=(\d+)$/.exec(h)
-  if (c) {
-    const requested = (c[1] as Tab | undefined) ?? tab.value
-    const next = requested === 'admin' && !isAdmin.value ? 'library' : requested
-    return { tab: next, video: null, creator: Number(c[2]) }
+  const detail = videoId.value !== null || creatorId.value !== null
+  // Opening a video from the form must not overwrite the offset saved when the
+  // form was opened; the list never scrolled in between.
+  if (detail && !wasDetail && !cameFromCreate) listScroll.value = window.scrollY
+  const cameFromDetail = wasDetail
+  wasDetail = detail
+  if (detail) {
+    suppressListRestore = false
+    nextTick(() => window.scrollTo({ top: 0 }))
+    return
   }
-  const next = h === 'search' || h === 'tasks' || h === 'admin' || h === 'account' ? (h as Tab) : 'library'
-  return { tab: next, video: null, creator: null }
+  if ((cameFromDetail || cameFromCreate) && !suppressListRestore) nextTick(restoreListScroll)
+  suppressListRestore = false
+  if (tab.value === 'library' && libraryDirty) nextTick(() => void reloadLibrary())
 }
 
-function applyHash() {
-  const route = readHash()
-  const wasDetail = videoId.value !== null || creatorId.value !== null
-  // Browser back/forward bypasses openVideo/backFromVideo, so the scroll
-  // handoff has to happen here too or the library returns at the top.
-  if ((route.video !== null || route.creator !== null) && !wasDetail) listScroll.value = window.scrollY
-  videoId.value = route.video
-  creatorId.value = route.creator
-  tab.value = route.tab
-  if (route.video !== null || route.creator !== null) {
-    nextTick(() => window.scrollTo({ top: 0 }))
-  } else {
-    if (wasDetail) nextTick(restoreListScroll)
-    if (route.tab === 'library' && libraryDirty) nextTick(() => void reloadLibrary())
-  }
-}
+watch(() => route.fullPath, applyRoute, { immediate: true })
 
 // The list is briefly short while v-show flips back from the detail view, so a
 // single scrollTo would clamp to the current document height and be lost.
@@ -112,21 +119,11 @@ function restoreListScroll() {
   requestAnimationFrame(apply)
 }
 
-function replaceHash(hash: string) {
-  if (window.location.hash !== hash) history.replaceState(null, '', hash)
-}
-
-function pushHash(hash: string) {
-  if (window.location.hash !== hash) history.pushState(null, '', hash)
-}
-
 function navigate(next: Tab) {
-  tab.value = next
-  videoId.value = null
-  creatorId.value = null
   sessionNotice.value = ''
   if (next === 'library' && libraryDirty) void reloadLibrary()
-  pushHash('#' + next)
+  suppressListRestore = true
+  void router.push({ name: 'tab', params: { tab: next } })
   nextTick(() => window.scrollTo({ top: 0, behavior: 'smooth' }))
 }
 
@@ -146,40 +143,42 @@ function openAccount() {
   navigate('account')
 }
 
+function openCreate() {
+  if (creating.value) return
+  // Keep the list offset like a detail view does, so leaving the form returns
+  // to the same place in the library instead of its top.
+  if (videoId.value === null && creatorId.value === null) listScroll.value = window.scrollY
+  void router.push({ name: 'new' })
+}
+
+// Return to wherever the form was opened from; a cold load on /new has no
+// previous entry, so fall back to the library.
+function closeCreate() {
+  if (window.history.state?.back) router.back()
+  else void router.push({ name: 'tab', params: { tab: 'library' } })
+}
+
 function openVideo(id: number) {
-  if (!videoId.value && !creatorId.value) listScroll.value = window.scrollY
-  videoId.value = id
-  creatorId.value = null
-  pushHash('#' + activeTab.value + '/video=' + id)
-  nextTick(() => window.scrollTo({ top: 0 }))
+  if (videoId.value === null && creatorId.value === null) listScroll.value = window.scrollY
+  void router.push({ name: 'video', params: { tab: activeTab.value, id } })
 }
 
 function openCreator(id: number) {
-  if (!videoId.value && !creatorId.value) listScroll.value = window.scrollY
-  creatorId.value = id
-  videoId.value = null
-  tab.value = 'library'
-  pushHash('#creator=' + id)
-  nextTick(() => window.scrollTo({ top: 0 }))
+  if (videoId.value === null && creatorId.value === null) listScroll.value = window.scrollY
+  void router.push({ name: 'creator', params: { tab: 'library', id } })
 }
 
 function backFromVideo() {
-  videoId.value = null
-  const next = activeTab.value
-  if (next === 'library' && libraryDirty) void reloadLibrary()
-  replaceHash('#' + next)
-  nextTick(restoreListScroll)
+  if (activeTab.value === 'library' && libraryDirty) void reloadLibrary()
+  void router.replace({ name: 'tab', params: { tab: activeTab.value } })
 }
 
 function backFromCreator() {
-  creatorId.value = null
-  replaceHash('#' + activeTab.value)
-  nextTick(restoreListScroll)
+  void router.replace({ name: 'tab', params: { tab: activeTab.value } })
 }
 
 function openFromTasks(id: number) {
-  tab.value = 'tasks'
-  openVideo(id)
+  void router.push({ name: 'video', params: { tab: 'tasks', id } })
 }
 
 async function refresh() {
@@ -187,8 +186,7 @@ async function refresh() {
     me.value = await api.me()
     sessionNotice.value = ''
     if (me.value.role !== 'ADMIN' && tab.value === 'admin') {
-      tab.value = 'library'
-      replaceHash('#library')
+      void router.replace({ name: 'tab', params: { tab: 'library' } })
     }
   } catch {
     me.value = null
@@ -202,22 +200,18 @@ async function logout() {
     await api.logout()
   } finally {
     me.value = null
-    videoId.value = null
-    creatorId.value = null
-    tab.value = 'library'
-    replaceHash('#library')
+    void router.replace({ name: 'tab', params: { tab: 'library' } })
   }
 }
 
 function onUnauthorized() {
   if (!me.value) return
   me.value = null
-  videoId.value = null
-  creatorId.value = null
-  showUpload.value = false
+  if (creating.value) void router.replace({ name: 'tab', params: { tab: 'library' } })
   uploadState.cancel?.()
   sessionNotice.value = '登录已过期，请重新登录。'
   toast('登录已过期，请重新登录。', 'error')
+  void router.replace({ name: 'tab', params: { tab: 'library' } })
 }
 
 function onOnline() {
@@ -229,10 +223,10 @@ function onOffline() {
 }
 
 function onUploadDone(result: { id: number; count: number; background?: boolean }) {
-  showUpload.value = false
   if (result.background) {
-    // The drawer was already closed while the work continued; refresh the
-    // visible library but never yank the user into a detail page.
+    // The page was left while the transfer continued; refresh the visible
+    // library but never yank the user into a detail page.
+    if (creating.value) void router.replace({ name: 'tab', params: { tab: 'library' } })
     if (result.count > 1) toast('已在后台提交 ' + result.count + ' 条归档任务，可在归档库或任务中心查看。', 'ok')
     else toast('已在后台提交归档，可在归档库或任务中心查看。', 'ok')
     libraryDirty = true
@@ -243,7 +237,7 @@ function onUploadDone(result: { id: number; count: number; background?: boolean 
   else toast('归档已创建，正在等待媒体处理。', 'ok')
   libraryDirty = true
   if (result.id) openVideo(result.id)
-  else void reloadLibrary()
+  else void router.replace({ name: 'tab', params: { tab: 'library' } })
 }
 
 function onVideoDeleted() {
@@ -251,20 +245,15 @@ function onVideoDeleted() {
 }
 
 onMounted(() => {
-  // Keep the browser's own scroll restoration out of the way: it restores the
-  // list entry's old offset after our popstate handler has set the real one.
+  // Keep the browser's own scroll restoration out of the way: it would race the
+  // position applyRoute sets after a detail view closes.
   if ('scrollRestoration' in history) history.scrollRestoration = 'manual'
-  applyHash()
-  window.addEventListener('hashchange', applyHash)
-  window.addEventListener('popstate', applyHash)
   window.addEventListener('upseek:unauthorized', onUnauthorized)
   window.addEventListener('online', onOnline)
   window.addEventListener('offline', onOffline)
   void refresh()
 })
 onUnmounted(() => {
-  window.removeEventListener('hashchange', applyHash)
-  window.removeEventListener('popstate', applyHash)
   window.removeEventListener('upseek:unauthorized', onUnauthorized)
   window.removeEventListener('online', onOnline)
   window.removeEventListener('offline', onOffline)
@@ -311,8 +300,8 @@ onUnmounted(() => {
       <nav aria-label="主导航">
         <button
           type="button"
-          :class="{ active: activeTab === 'library' && !videoId }"
-          :aria-current="activeTab === 'library' && !videoId ? 'page' : undefined"
+          :class="{ active: activeTab === 'library' && !videoId && !creating }"
+          :aria-current="activeTab === 'library' && !videoId && !creating ? 'page' : undefined"
           :aria-label="sidebarCollapsed ? '归档库' : undefined"
           :title="sidebarCollapsed ? '归档库' : undefined"
           @click="openLibrary"
@@ -358,7 +347,8 @@ onUnmounted(() => {
         type="button"
         :aria-label="sidebarCollapsed ? '新建归档' : undefined"
         :title="sidebarCollapsed ? '新建归档' : undefined"
-        @click="showUpload = true"
+        :aria-current="creating ? 'page' : undefined"
+        @click="openCreate"
       >
         <Plus :size="16" /><span>新建归档</span>
       </button>
@@ -400,20 +390,21 @@ onUnmounted(() => {
       <CreatorDetail v-if="creatorId" :id="creatorId" @back="backFromCreator" @open="openVideo" />
       <VideoDetail v-else-if="videoId" :id="videoId" :role="me.role" @back="backFromVideo" @deleted="onVideoDeleted" @open-creator="openCreator" />
       <template v-else>
-        <Account v-if="activeTab === 'account'" :me="me" />
+        <Account v-if="activeTab === 'account' && !creating" :me="me" />
         <Library
           ref="libraryRef"
-          v-show="activeTab === 'library'"
+          v-show="activeTab === 'library' && !creating"
           @open="openVideo"
           @open-creator="openCreator"
         />
-        <Search v-show="activeTab === 'search'" @open-creator="openCreator" />
-        <Tasks v-if="activeTab === 'tasks'" @open="openFromTasks" />
-        <Admin v-if="activeTab === 'admin' && isAdmin" />
+        <Search v-show="activeTab === 'search' && !creating" @open-creator="openCreator" @open="openVideo" />
+        <Tasks v-if="activeTab === 'tasks' && !creating" @open="openFromTasks" />
+        <Admin v-if="activeTab === 'admin' && isAdmin && !creating" />
       </template>
+      <!-- Always mounted: an in-flight upload keeps running while the user is
+           elsewhere; the component renders nothing unless the route is /new. -->
+      <Upload :active="creating" @close="closeCreate" @done="onUploadDone" />
     </main>
-
-    <Upload :open="showUpload" @close="showUpload = false" @done="onUploadDone" />
     <ToastHost />
     <DialogHost />
 
@@ -425,7 +416,7 @@ onUnmounted(() => {
       </div>
       <div class="bar"><span :style="{ width: uploadState.progress + '%' }"></span></div>
       <div class="upload-actions">
-        <button @click="showUpload = true">查看进度</button>
+        <button @click="openCreate">查看进度</button>
         <button v-if="uploadState.cancel" class="ghost" @click="uploadState.cancel?.()">取消上传</button>
       </div>
     </div>
@@ -436,7 +427,7 @@ onUnmounted(() => {
 .boot { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 100vh; font-size: 13px; }
 .theme-fab {
   position: fixed; top: 18px; right: 18px; z-index: 70;
-  height: 38px; min-height: 38px; padding: 0 13px; border-radius: 999px; gap: 6px;
+  height: var(--ctl-h); min-height: var(--ctl-h); padding: 0 13px; border-radius: 999px; gap: 6px;
   background: var(--panel); color: var(--muted); box-shadow: var(--shadow); font-size: 12px;
 }
 .theme-fab:hover:not(:disabled) { color: var(--text); background: var(--panel-2); }
@@ -462,7 +453,7 @@ aside {
 .brand-copy strong { font-size: 18px; font-weight: 700; letter-spacing: -.02em; }
 .brand-copy small { font-size: 9px; letter-spacing: .18em; color: var(--muted); }
 .collapse-btn {
-  flex: 0 0 auto; width: 28px; min-height: 28px; margin-left: auto; padding: 0;
+  flex: 0 0 auto; width: var(--ctl-h-sm); min-height: var(--ctl-h-sm); margin-left: auto; padding: 0;
   border-color: transparent; background: transparent; color: var(--muted);
 }
 .collapse-btn:hover:not(:disabled) { color: var(--text); background: var(--hover); border-color: transparent; }
@@ -504,14 +495,12 @@ aside .upload { justify-content: center; width: 100%; margin-top: 4px; }
 .account-copy { display: grid; gap: 1px; min-width: 0; flex: 1; }
 .account-copy strong { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .account-copy small { font-size: 9px; letter-spacing: .12em; color: var(--muted); }
-.icon-btn { width: 30px; min-height: 30px; padding: 0; border-color: transparent; background: transparent; color: var(--muted); }
 .theme-btn {
   flex: 1; min-width: 0; justify-content: flex-start;
   width: auto; padding: 0 9px; gap: 5px; font-size: 11px;
   border-color: var(--line); background: var(--panel); color: var(--muted);
 }
 .theme-btn:hover:not(:disabled) { color: var(--text); border-color: var(--line-strong); background: var(--panel-2); }
-.icon-btn:hover:not(:disabled) { color: var(--text); background: var(--hover); border-color: transparent; }
 main { padding: 34px 40px 100px; max-width: 1440px; width: 100%; margin: 0 auto; box-sizing: border-box; }
 .offline {
   position: fixed; left: 0; right: 0; top: 0; z-index: 60;

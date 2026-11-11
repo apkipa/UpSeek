@@ -38,11 +38,12 @@
    * **AI 结构化导读区**：尚未生成导读（`summary_ver IS NULL`）时展示「生成 AI 章节导读」按钮；生成后持久化展示全片摘要 `overall_summary` 及可点击跳转原片秒数的章节列表 `chapters`（字幕重跑更新后若与导读内嵌的 `{src_asr_ver, src_cc_ver}` 快照失配，提示“字幕已更新，可重新生成”；说话人角色映射 `speaker_map` 为 **TODO**）。
    * **单视频内部检索**：直接在当前视频内检索台词（可选 `全部 / 仅 CC / 仅 ASR`）或检索画面节点。
 
-#### 视图二：新建归档与分片上传抽屉（Ingest UX）
+#### 视图二：新建归档页面（Ingest UX，`/new`）
 1. **方式 A（链接自动抓取，`URL_FETCH`）**：
    * 粘贴单视频或创作者主页链接 $\to$ 调用预览接口解析并手动勾选需归档的视频/分 P（限制单次提交上限 $N$ 个） $\to$ 自动入库并启动媒体拉取、双路索引构建。
 2. **方式 B（手动分片上传，`FILE_UPLOAD`）**：
    * **上传新建**：选择或新建创作者、填写标题与外部链接，原子创建归档条目与管线工单；前端通过 `File.slice()` 按 `8MB` 分片断点续传，整文件 SHA-256 校验通过后合成媒体对象并自动接续 ASR 与画面索引。
+   * **页面而非抽屉**：表单落在顶层路由 `/new`，侧边栏「新建归档」进入、页内「返回归档库」离开；上传进行中切到其他页不打断传输（组件常驻、底部进度条可回到该页），离开页面后完成的上传按后台完成处理（不抢跳转，只刷列表）。
    * **已有条目补传关联**：**TODO（本期不实现，见 §3.2 末）**——在拉流失败或待换源的条目上直接上传本地文件，覆盖 `upseek-perm` 的 `media/{id}/` 媒体流并重跑下游管线。
 3. **SSE 渐进式状态反馈**：
    * 通过浏览器原生 `EventSource` 订阅 `GET /api/v1/videos/{id}/events`（先订阅 Go 进程内 `ProgressHub` Channel，再读 `video_item + video_task` 发送初始快照；后续状态变更通知到来时重读两表聚合推送，不双写 Redis 状态）；台词轨以 `INDEX` 工单 `DONE`（`norm_version == CurrentNormVersion` 且 `asr_ver / cc_ver` 均已定论）、画面轨以 `visual_ver > 0` 为开放对应检索的条件，两路互不阻塞。
@@ -220,6 +221,7 @@
      4. **补传后的 `redo media`**：`ingest_mode = FILE_UPLOAD` 之后新 `MEDIA` 行走 `fetch` 还是 `upload` 未定——走 `fetch` 会去拉已知失效的源，走 `upload` 又没有客户端会话。
      5. **负载形状与校验基准**：`MEDIA` 负载现只有 `driver: fetch` 的 audio/video 双会话，上传驱动的 `upload_id` / `file_sha256` / `total_size` 落点未定义，`complete` 的校验没有基准。
      6. **旧记录与版本戳**：补传后旧 record 全终态，`DELETE /api/v1/tasks/{group_id}` 可整组物理删除，而删除条件不校验这些行是否正是 `video_item.*_ver` 指向的行，会留下悬空版本戳。
+   * **TODO（后续迁移）：全链路 CRC64NVME（FULL_OBJECT）**：把整文件 SHA-256 校验换成 S3 的 CRC64NVME 全对象校验和——`CreateMultipartUpload` 声明 `x-amz-checksum-algorithm: CRC64NVME`，浏览器按 8 MiB 分片逐片计算并随 `UploadPart` 带 `x-amz-checksum-crc64nvme`，`CompleteMultipartUpload` 带整对象值；存储端逐片校验并合成为 `FULL_OBJECT` 值，**与分片边界无关**（同一文件换任何切法结果相同）。已实测（2026-11-11，SeaweedFS 4.48 + aws-cli 2.38.5）：正确整对象值通过并回显 `ChecksumType: FULL_OBJECT`，错误值 `BadDigest`；浏览器纯 JS 实现（`@aws-sdk/crc64-nvme` 的 `Crc64NvmeJs`）约 490 MB/s，`123456789` 的 check 值 `ae8b14860a799888` 正确，`hash-wasm` 的 `crc64` 是 XZ 变体不可用。前提：`blob/s3.go` 当前不发任何 checksum（手搓 `aws.Config`、`RequireChecksum=false`），需显式设置 `UploadPartInput.ChecksumCRC64NVME` 与 `CompleteMultipartUploadInput.ChecksumCRC64NVME`；`payload_json.file_sha256` 的字段语义（改名或并行加字段）与旧值不可比的问题须在迁移时一并定。取舍：CRC64 是校验和不是密码学哈希，只承诺传输/存储完整性；迁移后 `upload_hash.go` 的运行态与 `ObjectSHA256` 兜底可删。
 
 ---
 

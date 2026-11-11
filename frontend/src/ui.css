@@ -1,0 +1,41 @@
+/* Tailwind is here for the shadcn-vue components only. Preflight is left out on
+   purpose: the app owns its reset and globals, and Tailwind's would rewrite every
+   button, heading and list in the existing views. Unlayered app CSS still wins
+   over any utility class because style.css is imported after this file. */
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+@import "tw-animate-css";
+
+@source "./";
+
+/* The shadcn components name their colours by role; map every role onto the
+   existing design tokens so they follow the app theme instead of shipping a
+   second palette. */
+@theme inline {
+  --color-background: var(--bg);
+  --color-foreground: var(--text);
+  --color-card: var(--panel);
+  --color-card-foreground: var(--text);
+  --color-popover: var(--panel);
+  --color-popover-foreground: var(--text);
+  --color-primary: var(--accent-2);
+  --color-primary-foreground: #ffffff;
+  --color-secondary: var(--panel-2);
+  --color-secondary-foreground: var(--text);
+  --color-muted: var(--panel-2);
+  --color-muted-foreground: var(--muted);
+  --color-accent: var(--panel-3);
+  --color-accent-foreground: var(--text);
+  --color-destructive: var(--err);
+  --color-border: var(--line);
+  --color-input: var(--line-strong);
+  --color-ring: var(--accent);
+}
+
+/* Roles the components read through inline styles rather than utilities. */
+:root {
+  --popover: var(--panel);
+  --popover-foreground: var(--text);
+  --border: var(--line);
+}

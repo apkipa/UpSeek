@@ -15,6 +15,11 @@
   --warn: #f2c15c;
   --err: #ff7a8a;
   --radius: 12px;
+  /* 控件高度只有两档：默认 36px（按钮、输入框、下拉、seg 外壳），紧凑 28px
+     （seg 项、图标按钮、可点标签、输入框内嵌提交键）。控件圆角共用 --ctl-radius。 */
+  --ctl-h: 36px;
+  --ctl-h-sm: 28px;
+  --ctl-radius: 9px;
   --shadow: 0 18px 50px rgba(0, 0, 0, .28);
   --row-shadow: 0 10px 30px rgba(0, 0, 0, .2);
   --input-bg: #0b0f17;
@@ -128,13 +133,13 @@ button {
   background: linear-gradient(180deg, var(--panel-2), var(--panel));
   color: var(--text);
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: var(--ctl-radius);
   padding: 7px 12px;
   font: inherit;
   font-size: 13px;
   font-weight: 500;
   line-height: 1.35;
-  min-height: 36px;
+  min-height: var(--ctl-h);
   cursor: pointer;
   transition: border-color .16s ease, background .16s ease, color .16s ease, box-shadow .16s ease, transform .16s ease;
 }
@@ -179,7 +184,7 @@ input, select, textarea {
   background: var(--input-bg);
   color: var(--text);
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: var(--ctl-radius);
   padding: 8px 10px;
   width: 100%;
   font: inherit;
@@ -189,7 +194,7 @@ input, select, textarea {
 }
 /* Fields and selects share the 36px button height so every row lines up; the
    native checkbox/radio/range boxes keep their own size. */
-input, select { height: 36px; }
+input, select { height: var(--ctl-h); }
 input[type="checkbox"], input[type="radio"], input[type="range"] { height: auto; }
 input:hover:not(:disabled), select:hover:not(:disabled), textarea:hover:not(:disabled) { border-color: var(--line-strong); }
 input:focus, select:focus, textarea:focus {
@@ -242,10 +247,10 @@ option { background: var(--panel-2); color: var(--text); }
 /* Segmented switch (search modes, archive source): a 36px shell holding 28px
    items, so it shares a baseline with the fields and buttons beside it. */
 .seg {
-  display: inline-flex; flex: none; gap: 3px; height: 36px; padding: 3px; width: fit-content;
+  display: inline-flex; flex: none; gap: 3px; height: var(--ctl-h); padding: 3px; width: fit-content;
   border: 1px solid var(--line); border-radius: 11px; background: var(--panel-glass);
 }
-.seg button { flex: none; min-height: 0; height: 28px; padding: 0 12px; border: 0; background: transparent; color: var(--muted); }
+.seg button { flex: none; min-height: 0; height: var(--ctl-h-sm); padding: 0 12px; border: 0; background: transparent; color: var(--muted); }
 .seg button.active { background: var(--accent-soft); color: var(--text); box-shadow: inset 0 0 0 1px rgba(124, 150, 255, .16); }
 .seg button.active svg { color: var(--accent); }
 
@@ -282,10 +287,26 @@ option { background: var(--panel-2); color: var(--text); }
 }
 .count-pill {
   display: inline-flex; align-items: center; gap: 6px;
-  height: 28px; padding: 0 10px;
+  height: var(--ctl-h-sm); padding: 0 10px;
   border-radius: 999px; border: 1px solid var(--line);
   background: var(--panel); color: var(--muted); font-size: 12px;
 }
+/* Icon-only and tag controls: the compact tier, shared by the sidebar, drawers
+   and the search page so a row of mixed controls keeps one baseline. */
+.icon-btn {
+  display: grid; place-items: center;
+  width: var(--ctl-h-sm); height: var(--ctl-h-sm); min-height: 0; padding: 0;
+  border-radius: 8px; border-color: transparent; background: transparent; color: var(--muted);
+}
+.icon-btn:hover:not(:disabled) { color: var(--text); background: var(--hover); border-color: transparent; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: var(--ctl-h-sm); min-height: 0; padding: 0 10px;
+  border-radius: 999px; font-size: 11.5px; font-weight: 500;
+  color: var(--muted); background: var(--chip-bg);
+}
+.chip:hover:not(:disabled) { color: var(--text); border-color: var(--line-strong); }
+
 .section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 .section-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .empty-state {

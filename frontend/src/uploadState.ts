@@ -1,8 +1,8 @@
 import { reactive } from 'vue'
 
-// Upload runs inside the Library drawer, but its progress must survive tab
-// switches and drawer close attempts. The component registers a cancel callback
-// here so the shell banner can abort the same transfer.
+// Upload runs on the /new page, but its progress must survive navigation away
+// from that route. The component registers a cancel callback here so the shell
+// banner can abort the same transfer while the page is hidden.
 export const uploadState = reactive({
   busy: false,
   title: '',

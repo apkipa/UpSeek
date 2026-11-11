@@ -316,7 +316,7 @@ function openCreatorDetail() {
 .main { display: grid; gap: 16px; min-width: 0; }
 .head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .creator-link {
-  display: inline-flex; align-items: center; gap: 5px; min-height: 28px;
+  display: inline-flex; align-items: center; gap: 5px; min-height: var(--ctl-h-sm);
   padding: 0 9px; font-size: 12px; color: var(--accent);
 }
 .creator-link:hover { background: var(--accent-soft); }

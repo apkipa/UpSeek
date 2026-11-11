@@ -1,7 +1,7 @@
 let locks = 0
 let previousOverflow = ''
 
-// The upload drawer and the global dialog host can be open at the same time.
+// A side drawer and the global dialog host can be open at the same time.
 // A counter keeps closing one layer from unlocking the body under the other.
 export function lockBodyScroll() {
   if (locks === 0) {

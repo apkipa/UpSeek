@@ -7,7 +7,7 @@ import Pager from '../components/Pager.vue'
 import { dayEndUnix, dayStartUnix } from '../dates'
 import { Search as SearchIcon, Captions, AudioLines, ScanSearch, ImagePlus, History, X, LoaderCircle, Gauge, Inbox, SlidersHorizontal } from '@lucide/vue'
 
-const emit = defineEmits<{ openCreator: [id: number] }>()
+const emit = defineEmits<{ openCreator: [id: number]; open: [id: number] }>()
 
 const mode = ref<'subtitle' | 'visual'>('subtitle')
 const query = ref('')
@@ -385,11 +385,11 @@ function jump(url: string | undefined, videoId: number) {
     window.open(url, '_blank', 'noopener,noreferrer')
     return
   }
-  window.location.hash = '#video=' + videoId
+  emit('open', videoId)
 }
 
 function openVideo(id: number) {
-  window.location.hash = '#video=' + id
+  emit('open', id)
 }
 
 // Go returns rune offsets; slice by code points so CJK/emoji stay aligned.
@@ -684,11 +684,6 @@ function trackIcon(track: string) {
 .advanced-panel p { margin: 0; font-size: 11.5px; line-height: 1.5; }
 .recent { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
 .recent-label { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); }
-.chip {
-  padding: 3px 9px; border-radius: 999px; font-size: 11.5px; color: var(--muted);
-  background: var(--chip-bg); border-color: var(--line);
-}
-.chip:hover:not(:disabled) { color: var(--text); border-color: var(--line-strong); }
 .link { display: inline-flex; align-items: center; gap: 4px; background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; text-align: left; }
 .small { font-size: 12px; }
 .dirty-hint { flex-basis: 100%; margin: 0; font-size: 13px; }

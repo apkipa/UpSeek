@@ -21,20 +21,20 @@ export interface PromptDialogOptions {
 }
 
 interface DialogBase {
+  id: number
   title: string
   confirmText: string
   cancelText: string
-  resolve: (value: never) => void
 }
 
-export interface ConfirmRequest extends Omit<DialogBase, 'resolve'> {
+export interface ConfirmRequest extends DialogBase {
   kind: 'confirm'
   message: string
   danger: boolean
   resolve: (ok: boolean) => void
 }
 
-export interface PromptRequest extends Omit<DialogBase, 'resolve'> {
+export interface PromptRequest extends DialogBase {
   kind: 'prompt'
   message: string
   label: string
@@ -47,20 +47,17 @@ export interface PromptRequest extends Omit<DialogBase, 'resolve'> {
 
 export type DialogRequest = ConfirmRequest | PromptRequest
 
-const state = reactive<{ current: DialogRequest | null; queue: DialogRequest[] }>({
-  current: null,
-  queue: [],
-})
+let nextID = 1
 
-function enqueue(request: DialogRequest) {
-  if (state.current) state.queue.push(request)
-  else state.current = request
-}
+// Every call is its own dialog; reka-ui stacks them (layer set, ref-counted
+// body lock, focus scopes), so the topmost one owns Escape and the backdrop.
+const state = reactive<{ items: DialogRequest[] }>({ items: [] })
 
 export function confirmDialog(options: string | ConfirmDialogOptions): Promise<boolean> {
   const opts = typeof options === 'string' ? { message: options } : options
   return new Promise<boolean>((resolve) => {
-    enqueue({
+    state.items.push({
+      id: nextID++,
       kind: 'confirm',
       title: opts.title ?? '确认操作',
       message: opts.message,
@@ -75,7 +72,8 @@ export function confirmDialog(options: string | ConfirmDialogOptions): Promise<b
 export function promptDialog(options: string | PromptDialogOptions): Promise<string | null> {
   const opts = typeof options === 'string' ? { label: options } : options
   return new Promise<string | null>((resolve) => {
-    enqueue({
+    state.items.push({
+      id: nextID++,
       kind: 'prompt',
       title: opts.title ?? '输入内容',
       message: opts.message ?? '',
@@ -91,16 +89,16 @@ export function promptDialog(options: string | PromptDialogOptions): Promise<str
   })
 }
 
-export function finishDialog(result: boolean | string | null) {
-  const current = state.current
-  if (!current) return
-  state.current = state.queue.shift() ?? null
-  if (current.kind === 'confirm') current.resolve(result === true)
-  else current.resolve(typeof result === 'string' ? result : null)
+export function finishDialog(request: DialogRequest, result: boolean | string | null) {
+  const index = state.items.indexOf(request)
+  if (index < 0) return
+  state.items.splice(index, 1)
+  if (request.kind === 'confirm') request.resolve(result === true)
+  else request.resolve(typeof result === 'string' ? result : null)
 }
 
 export function hasOpenDialog(): boolean {
-  return state.current !== null
+  return state.items.length > 0
 }
 
 export { state as dialogState }

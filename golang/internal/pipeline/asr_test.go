@@ -50,18 +50,6 @@ func TestDedupeTextDropsRepeatedPrefix(t *testing.T) {
 	}
 }
 
-func TestWAVSegmentSlicesAtMilliseconds(t *testing.T) {
-	// 1 second of silence: 16000 samples * 2 bytes.
-	pcm := make([]byte, 32000)
-	wav := wavFile(pcm)
-	if len(wav) != 44+32000 {
-		t.Fatalf("wav size %d", len(wav))
-	}
-	if string(wav[:4]) != "RIFF" || string(wav[8:12]) != "WAVE" {
-		t.Fatal("bad header")
-	}
-}
-
 func TestTagSpeakers(t *testing.T) {
 	segs := []infer.Segment{{Spk: "S01", Text: "a"}, {Spk: "", Text: "b"}}
 	tagSpeakers(segs, 2)
