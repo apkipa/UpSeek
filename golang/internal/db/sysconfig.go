@@ -200,8 +200,7 @@ func (c *SysConfig) Patch(ctx context.Context, upserts map[string]json.RawMessag
 	return nil
 }
 
-// Int decodes an {"n": N} style object field; used by knobs such as search.visual.k.
-func (c *SysConfig) Int(ctx context.Context, key, field string, def int) int {
+func readField[T any](ctx context.Context, c *SysConfig, key, field string, def T) T {
 	raw, err := c.Get(ctx, key)
 	if err != nil {
 		return def
@@ -214,32 +213,31 @@ func (c *SysConfig) Int(ctx context.Context, key, field string, def int) int {
 	if !ok {
 		return def
 	}
-	var n int
-	if err := json.Unmarshal(v, &n); err != nil {
+	var out T
+	if err := json.Unmarshal(v, &out); err != nil {
 		return def
 	}
-	return n
+	return out
+}
+
+// Int decodes an {"n": N} style object field; used by knobs such as search.visual.k.
+func (c *SysConfig) Int(ctx context.Context, key, field string, def int) int {
+	return readField(ctx, c, key, field, def)
 }
 
 // Float decodes a numeric object field such as search.visual.min_score.
 func (c *SysConfig) Float(ctx context.Context, key, field string, def float64) float64 {
-	raw, err := c.Get(ctx, key)
-	if err != nil {
-		return def
-	}
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return def
-	}
-	v, ok := m[field]
-	if !ok {
-		return def
-	}
-	var n float64
-	if err := json.Unmarshal(v, &n); err != nil {
-		return def
-	}
-	return n
+	return readField(ctx, c, key, field, def)
+}
+
+// Bool decodes a boolean object field such as summary.auto's enabled.
+func (c *SysConfig) Bool(ctx context.Context, key, field string, def bool) bool {
+	return readField(ctx, c, key, field, def)
+}
+
+// String decodes a string object field such as extractor.bilibili's sessdata.
+func (c *SysConfig) String(ctx context.Context, key, field string, def string) string {
+	return readField(ctx, c, key, field, def)
 }
 
 type ConfigError string

@@ -27,6 +27,21 @@ func TestEncodeWebPProducesWebPContainer(t *testing.T) {
 	if len(raw) < 16 || string(raw[0:4]) != "RIFF" || string(raw[8:12]) != "WEBP" {
 		t.Fatalf("not a webp container: % x", raw[:min(len(raw), 16)])
 	}
+
+	rgb := make([]byte, 320*180*3)
+	for i := range 320 * 180 {
+		rgb[i*3] = img.Pix[i*4]
+		rgb[i*3+1] = img.Pix[i*4+1]
+		rgb[i*3+2] = img.Pix[i*4+2]
+	}
+	rawRGB, err := EncodeWebPRGB(rgb, 320, 180, 320*3, 80)
+	if err != nil {
+		t.Fatalf("encode rgb: %v", err)
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(rawRGB))
+	if err != nil || format != "webp" || cfg.Width != 320 || cfg.Height != 180 {
+		t.Fatalf("decode rgb webp: err=%v format=%s %dx%d", err, format, cfg.Width, cfg.Height)
+	}
 }
 
 func TestThumbnailCapsLongSideWithoutUpscaling(t *testing.T) {

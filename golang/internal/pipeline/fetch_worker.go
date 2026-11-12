@@ -65,6 +65,9 @@ func (d *Dispatcher) runMedia(ctx context.Context, row *tasks.Row) (orchestrator
 	if err != nil {
 		return orchestrator.Result{}, fmt.Errorf("meta: %w", err)
 	}
+	if ids.PartID == "" && meta.PartID != "" {
+		ids.PartID = meta.PartID
+	}
 	if meta.OwnerSpaceURL != "" {
 		// The creator homepage is an asset fact, so MEDIA only carries it in the
 		// payload and closeTask writes it in the same transaction as the rest of

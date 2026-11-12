@@ -105,3 +105,72 @@ func TestLocalDriverOmitsFusion(t *testing.T) {
 func captureEmbedder(t *testing.T, out *map[string]any) *HTTPEmbedder {
 	return captureEmbedderDriver(t, out, "local_python")
 }
+
+func TestEmbedRejectsInvalidCountOrIndex(t *testing.T) {
+	for _, tc := range []struct {
+		urls    []string
+		payload string
+	}{
+		{[]string{"u"}, `{"data":[]}`},
+		{[]string{"u1", "u2"}, `{"data":[{"index":0,"embedding":[1,2]}]}`},
+		{[]string{"u"}, `{"data":[{"index":-1,"embedding":[1,2]}]}`},
+		{[]string{"u"}, `{"data":[{"index":1,"embedding":[1,2]}]}`},
+		{[]string{"u1", "u2"}, `{"data":[{"index":0,"embedding":[1]},{"index":0,"embedding":[2]}]}`},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, tc.payload)
+		}))
+		e := NewHTTPEmbedder(srv.URL+"/v1/", "m", 2, "", "openai_compat")
+		if _, err := e.EmbedImages(context.Background(), tc.urls); err == nil {
+			srv.Close()
+			t.Fatalf("expected error for urls=%v payload=%s", tc.urls, tc.payload)
+		}
+		srv.Close()
+	}
+}
+
+func TestOpenAIBaseURLPreservesCustomPathsAndDefaultsBareOrigin(t *testing.T) {
+	var path string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v3/chat/completions" || r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/compatible-mode/v1/chat/completions" {
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"{}"}}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":[{"index":0,"embedding":[1,2]}]}`)
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		base     string
+		wantEmb  string
+		wantChat string
+	}{
+		{srv.URL, "/v1/embeddings", "/v1/chat/completions"},
+		{srv.URL + "/", "/v1/embeddings", "/v1/chat/completions"},
+		{srv.URL + "/v1", "/v1/embeddings", "/v1/chat/completions"},
+		{srv.URL + "/v1/", "/v1/embeddings", "/v1/chat/completions"},
+		{srv.URL + "/compatible-mode/v1/", "/compatible-mode/v1/embeddings", "/compatible-mode/v1/chat/completions"},
+		{srv.URL + "/api/v3/", "/api/v3/embeddings", "/api/v3/chat/completions"},
+	} {
+		path = ""
+		e := NewHTTPEmbedder(tc.base, "m", 2, "", "openai_compat")
+		if _, err := e.EmbedText(context.Background(), "q"); err != nil {
+			t.Fatalf("embed base %q: %v", tc.base, err)
+		}
+		if path != tc.wantEmb {
+			t.Fatalf("embed base %q requested %q, want %q", tc.base, path, tc.wantEmb)
+		}
+
+		path = ""
+		llm := NewHTTPLLM(tc.base, "", "m")
+		if _, err := llm.CompleteJSON(context.Background(), "s", "u", map[string]any{"type": "object"}); err != nil {
+			t.Fatalf("llm base %q: %v", tc.base, err)
+		}
+		if path != tc.wantChat {
+			t.Fatalf("llm base %q requested %q, want %q", tc.base, path, tc.wantChat)
+		}
+	}
+}

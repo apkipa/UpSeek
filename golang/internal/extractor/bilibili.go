@@ -298,6 +298,11 @@ func (b *Bilibili) Meta(ctx context.Context, ids IDs) (Meta, error) {
 }
 
 func (b *Bilibili) cid(ctx context.Context, ids IDs) (int64, error) {
+	if ids.PartID != "" {
+		if parsed, err := strconv.ParseInt(ids.PartID, 10, 64); err == nil && parsed > 0 {
+			return parsed, nil
+		}
+	}
 	v, err := b.view(ctx, ids)
 	if err != nil {
 		return 0, err
@@ -578,7 +583,7 @@ func (b *Bilibili) doJSON(req *http.Request, out any) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return retry.After(fmt.Errorf("bilibili http 429"), retryAfter(resp))
+		return retry.After(fmt.Errorf("bilibili http 429"), retry.HeaderAfter(resp))
 	}
 	if resp.StatusCode == http.StatusPreconditionFailed {
 		return retry.After(fmt.Errorf("bilibili http 412 (risk control)"), 0)
@@ -613,14 +618,4 @@ func (b *Bilibili) buvid3(ctx context.Context) string {
 	b.buvidExp = time.Now().Add(wbiTTL)
 	b.mu.Unlock()
 	return spi.Data.B3
-}
-
-// retryAfter reads the server's Retry-After seconds, defaulting to 30s.
-func retryAfter(resp *http.Response) time.Duration {
-	if v := resp.Header.Get("Retry-After"); v != "" {
-		if sec, err := strconv.Atoi(v); err == nil && sec > 0 {
-			return time.Duration(sec) * time.Second
-		}
-	}
-	return 0
 }

@@ -31,25 +31,22 @@ from .common import (
     with_cancel,
 )
 
-_engine = None
 log = logging.getLogger("uvicorn")  # uvicorn-configured handler; own logger would drop INFO
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _engine
     app.state.http = httpx.AsyncClient(
         timeout=60.0, follow_redirects=True,
         headers={"User-Agent": "upseek-inference/0.1"})
     try:
-        _engine = await asyncio.to_thread(AsrEngine)
+        eng = await asyncio.to_thread(AsrEngine)
     except BaseException:
         await app.state.http.aclose()
         app.state.http = None
         raise
-    app.state.engine = _engine
+    app.state.engine = eng
     yield
-    _engine = None
     app.state.engine = None
     await app.state.http.aclose()
     app.state.http = None

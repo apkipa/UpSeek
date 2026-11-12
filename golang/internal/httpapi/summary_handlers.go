@@ -3,12 +3,14 @@ package httpapi
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
 
 	"github.com/gin-gonic/gin"
 
+	"upseek/internal/blob"
 	"upseek/internal/db"
 	"upseek/internal/extractor"
 	"upseek/internal/tasks"
@@ -30,8 +32,7 @@ func (s *Server) createSummary(c *gin.Context) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := tasks.LockVideo(ctx, tx, videoID); err != nil {
-		fail(c, http.StatusNotFound, "not_found")
+	if !s.lockVideoOrFail(c, tx, videoID) {
 		return
 	}
 
@@ -111,7 +112,11 @@ func (s *Server) getSummary(c *gin.Context) {
 		"SELECT v.summary_ver, v.asr_ver, v.cc_ver, c.platform, v.external_id, v.page_no, v.source_url"+
 			db.VideoJoin+" WHERE v.id = ?", videoID).
 		Scan(&summaryVer, &asrVer, &ccVer, &platform, &externalID, &pageNo, &sourceURL); err != nil {
-		fail(c, http.StatusNotFound, "not_found")
+		if errors.Is(err, sql.ErrNoRows) {
+			fail(c, http.StatusNotFound, "not_found")
+		} else {
+			fail(c, http.StatusInternalServerError, "db_error")
+		}
 		return
 	}
 	if !summaryVer.Valid || summaryVer.Int64 <= 0 {
@@ -122,7 +127,11 @@ func (s *Server) getSummary(c *gin.Context) {
 	key := fmt.Sprintf("content/%d/summary.%d.json", videoID, summaryVer.Int64)
 	raw, err := s.blob.GetBytes(ctx, s.blob.Perm, key)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{"available": false})
+		if blob.IsNotFound(err) {
+			c.JSON(http.StatusOK, gin.H{"available": false})
+		} else {
+			fail(c, http.StatusBadGateway, "storage_error")
+		}
 		return
 	}
 	var doc summaryPayload

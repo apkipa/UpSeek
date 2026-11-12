@@ -23,16 +23,13 @@ type Frame struct {
 // Fold decodes every frame, folds static runs and returns the surviving
 // anchors. visit is called once per surviving frame so the caller can render
 // and persist it before the decoder moves on.
-func Fold(path string, opts FoldOptions, visit func(seq int, render func(w, h int) ([]byte, error)) error) ([]Frame, Info, error) {
-	info, err := Probe(path)
-	if err != nil {
-		return nil, Info{}, err
-	}
+func Fold(path string, opts FoldOptions, visit func(seq int, info Info, render func(w, h int) ([]byte, error)) error) ([]Frame, Info, error) {
 	d, err := OpenDecoder(path)
 	if err != nil {
 		return nil, Info{}, err
 	}
 	defer d.Close()
+	info := d.Info()
 
 	var (
 		out  []Frame
@@ -48,7 +45,7 @@ func Fold(path string, opts FoldOptions, visit func(seq int, render func(w, h in
 		// EndSec starts at StartSec so an anchor whose first frame is at t=0 is
 		// still capped by MaxSpanSec before the next anchor arrives.
 		cur = Frame{Seq: seq, StartSec: ts, EndSec: ts}
-		if err := visit(cur.Seq, d.RGB); err != nil {
+		if err := visit(cur.Seq, info, d.RGB); err != nil {
 			return fmt.Errorf("Fold: %w", err)
 		}
 		have = true

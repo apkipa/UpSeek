@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
-	"strconv"
 
 	"github.com/gin-gonic/gin"
 
@@ -28,9 +27,8 @@ type redoRequest struct {
 // redoVideo appends a fresh dispatch group for one artefact entry point. The
 // video row lock serializes the slot check against concurrent dispatch.
 func (s *Server) redoVideo(c *gin.Context) {
-	videoID, err := strconv.ParseUint(c.Param("id"), 10, 64)
-	if err != nil || videoID == 0 {
-		fail(c, http.StatusBadRequest, "invalid_id")
+	videoID, ok := s.videoIDParam(c)
+	if !ok {
 		return
 	}
 	var req redoRequest

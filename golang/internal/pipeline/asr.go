@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"upseek/internal/blob"
 	"upseek/internal/infer"
 	"upseek/internal/media"
 	"upseek/internal/orchestrator"
@@ -54,14 +55,19 @@ func (d *Dispatcher) runASR(ctx context.Context, row *tasks.Row) (orchestrator.R
 		if err := d.blob.DownloadTo(ctx, d.blob.Perm, audioKey, src); err != nil {
 			return orchestrator.Result{}, err
 		}
+	} else if !blob.IsNotFound(err) {
+		return orchestrator.Result{}, fmt.Errorf("head audio: %w", err)
 	} else {
-		// Upload entries may lack the permanent audio object: demux it once into
-		// upseek-tmp so later stages and retries reuse the same object (§6.3).
+		// Uploaded entries store only the muxed video.m4s in upseek-perm; ASR
+		// owns demuxing the audio track into upseek-tmp so retries reuse it
+		// without duplicating media in the permanent bucket (§3.3, §6.3).
 		tmpKey := fmt.Sprintf("items/%d/audio/t%d/audio.m4s", row.VideoItemID, row.ID)
 		if _, err := d.blob.Head(ctx, d.blob.Tmp, tmpKey); err == nil {
 			if err := d.blob.DownloadTo(ctx, d.blob.Tmp, tmpKey, src); err != nil {
 				return orchestrator.Result{}, err
 			}
+		} else if !blob.IsNotFound(err) {
+			return orchestrator.Result{}, fmt.Errorf("head tmp audio: %w", err)
 		} else {
 			videoSrc := filepath.Join(dir, "video.m4s")
 			if err := d.blob.DownloadTo(ctx, d.blob.Perm, fmt.Sprintf("media/%d/video.m4s", row.VideoItemID), videoSrc); err != nil {

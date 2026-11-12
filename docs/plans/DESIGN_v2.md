@@ -222,7 +222,7 @@
    * **传输停滞出口**：`RUNNING` 状态的上传 `MEDIA` 工单若 `updated_at` 超过 `1h` 无活动，惰性置为 `FAILED('UPLOAD_ABORT')`，释放删除与重试门禁。
    * **TODO（换文件/补传换源）**：需求成立但设计未完成，以下六点必须在动工前定论，不得按 ① 的续传逻辑顺推：
      1. **新 `MEDIA` 行的状态推进**：`upload/complete` 要求该行已 `RUNNING`，而建行按 §3.1 落 `PENDING`，启动对账又豁免 `driver = 'upload'` 的行——当前没有任何环节把它推进 `RUNNING`。
-     2. **旧 `audio.m4s` 的处置**：补传只产出 `video.m4s`，而 `ASR` 以“`audio.m4s` 是否存在”决定是否从 `video.m4s` 解复用；半程拉取（audio 已合成、video 失败）会留下旧音轨，且与 `FRAMES` 重剥音轨构成竞态——同一份输入可能产出两套字幕。
+     2. **旧 `audio.m4s` 的处置**：补传只产出 `video.m4s`，而 `ASR` 优先读取 `upseek-perm` 的 `media/{id}/audio.m4s`、仅在该对象不存在时才从 `video.m4s` 即时解复用落 `upseek-tmp`；半程拉取（audio 已合成、video 失败）会留下旧 `audio.m4s`，补传换源时须明确清理旧 `media/{id}/audio.m4s`，否则 `ASR` 会误读旧源音轨。
      3. **`cc_ver` 是否保留**：换成本地文件后 CC 仍属原平台时间轴；保留则字幕命中跳到另一个文件的秒数，不保留则等于宣告 CC 作废。
      4. **补传后的 `redo media`**：`ingest_mode = FILE_UPLOAD` 之后新 `MEDIA` 行走 `fetch` 还是 `upload` 未定——走 `fetch` 会去拉已知失效的源，走 `upload` 又没有客户端会话。
      5. **负载形状与校验基准**：`MEDIA` 负载现只有 `driver: fetch` 的 audio/video 双会话，上传驱动的 `upload_id` / `file_sha256` / `total_size` 落点未定义，`complete` 的校验没有基准。
@@ -236,8 +236,8 @@
 | 阶段节点 (`task_type`) | MQ Tag / 消费组 | 核心执行逻辑与产物落点 | 收尾翻牌与下游提拔 |
 | :--- | :--- | :--- | :--- |
 | **`MEDIA`** | `FETCH_MEDIA`<br>(`CG_GO_MEDIA`)<br>或 HTTP `upload/*` | 拉取源站封面（入 `upseek-perm` `covers/{id}.webp`）、创作者头像（仅当 `creator.avatar_key` 为空时拉取转存 `avatars/{cid}.webp`）、原生 CC 字幕（若有则写 `content/{id}/cc.{task_id}.json`；CC 接口调用超时/错误码与媒体流失败同权置 `MEDIA` `FAILED`，重试或 `redo media` 时探测音视频对象已存在则跳过流下载、仅补拉 CC）及音视频分离流（`8MB Range` Multipart 写 `media/{id}/{audio,video}.m4s`） | 翻 `media_ver = task_id`；CC 拉到置 `cc_ver = task_id`、有凭据且平台明确为空置 `0`、未配凭据/无接口/疑似失效在首次判定留 `NULL`，已有 READY 的 `cc_ver` 重跑时保留旧值（管线终态后 `NULL` 与 `0` 前端均显示“无 CC”）；回填 `cover_key/avatar_key`；提拔 **`FRAMES`**、**`ASR`** |
-| **`FRAMES`** | `EXTRACT_FRAMES`<br>(`CG_GO_MEDIA`) | Cgo `libavcodec` 全量解码 `video.m4s`，$Y$ 平面 `64×64` 灰度 `MAD <= 3.0`（`MAX_GAP = 10s`）折叠静帧，存活关键帧与 `manifest.json` 写 `upseek-tmp` `items/{id}/frames/t{task_id}/`；上传合成流顺带 Stream Copy 剥离永久 `audio.m4s` 入 `upseek-perm`；`cover_key` 为空时取首张非黑屏帧生成封面 | 回填上传条目的 `duration_sec` 与兜底 `cover_key`；提拔 **`VISUAL`** |
-| **`ASR`** | `TRANSCRIBE_AUDIO`<br>(`CG_GO_ASR`) | 取 `creator.name + video_item.tags_json` 短热词；若上传条目 `audio.m4s` 尚未剥出，先从 `video.m4s` 即时解复用音轨落 `upseek-tmp`；$\le 600\text{s}$ 单次调 Python ASR，`> 600\text{s}$ 按 §4.2 定长重叠切分、逐段转写并交接合并；非空终稿写 `upseek-perm` `content/{id}/asr.{task_id}.json`，无音轨/无语音不落盘 | 非空置 `asr_ver = task_id`，空轨置 `asr_ver = 0`（删旧对象）；提拔 **`INDEX`** |
+| **`FRAMES`** | `EXTRACT_FRAMES`<br>(`CG_GO_MEDIA`) | Cgo `libavcodec` 全量解码 `video.m4s`，$Y$ 平面 `64×64` 灰度 `MAD <= 3.0`（`MAX_GAP = 10s`）折叠静帧，存活关键帧与 `manifest.json` 写 `upseek-tmp` `items/{id}/frames/t{task_id}/`；`cover_key` 为空时取首张非黑屏帧生成封面（不处理音轨） | 回填上传条目的 `duration_sec` 与兜底 `cover_key`；提拔 **`VISUAL`** |
+| **`ASR`** | `TRANSCRIBE_AUDIO`<br>(`CG_GO_ASR`) | 取 `creator.name + video_item.tags_json` 短热词；优先读取 `upseek-perm` 的 `media/{id}/audio.m4s`（分离流抓取产物），上传条目无永久纯音轨时由 `ASR` 独占从 `video.m4s` Stream Copy 解复用音轨落 `upseek-tmp` `items/{id}/audio/t{task_id}/audio.m4s`（`3d` TTL，重试复用、过期或 `redo asr` 重新从 `video.m4s` 派生）；$\le 600\text{s}$ 单次调 Python ASR，`> 600\text{s}$ 按 §4.2 定长重叠切分、逐段转写并交接合并；非空终稿写 `upseek-perm` `content/{id}/asr.{task_id}.json`，无音轨/无语音不落盘 | 非空置 `asr_ver = task_id`，空轨置 `asr_ver = 0`（删旧对象）；提拔 **`INDEX`** |
 | **`INDEX`** | `BUILD_INDEX`<br>(`CG_GO_INDEX`) | 按当前 `cc_ver` 与 `asr_ver` 读取 S3 字幕对象，字符归一化后在同一个 `bleve.Batch` 中写入非空轨文档（`"{id}:cc"` / `"{id}:asr"`）、删除空轨旧文档 | 置 `norm_version = CurrentNormVersion`，失效该视频 `SubtitleDoc` 缓存；若自动总结开启且 `VISUAL` 已 `DONE`，提拔 **`SUMMARY`** |
 | **`VISUAL`** | `EMBED_VISUAL`<br>(`CG_GO_VISUAL`) | 快照 `ai.visual.config` 激活条目入 `payload_json`；按 `batch_size` 调 `EmbeddingProvider` 编码存活帧（每批向量存 `upseek-tmp` `items/{id}/vec/t{task_id}/{batch}.bin`）；全批完成后在内存做 $\tau=0.96$ Medoid-Ball 聚簇与区间合并，执行 Qdrant 四步换代写入 `visual_frames_{space}` | 置 `visual_ver = task_id` 与 `visual_model = space`，后台删除 Qdrant 中 `visual_ver != 当前` 的旧代点；若自动总结开启且 `INDEX` 已 `DONE`，提拔 **`SUMMARY`** |
 | **`SUMMARY`** | `GENERATE_SUMMARY`<br>(`CG_GO_SUMMARY`) | 读取 `asr_ver` / `cc_ver` 字幕对象与视频标题/简介，调用 `ai.llm.config` 激活模型生成 `{"overall_summary", "chapters", "src_asr_ver", "src_cc_ver"}` 写入 `upseek-perm` `content/{id}/summary.{task_id}.json`（`speaker_map` 为 TODO） | 置 `summary_ver = task_id` |
@@ -575,7 +575,7 @@ MEDIA 的 `cc_state` 是拉取时对“平台是否提供 CC”的观测结论�
 * **`upseek-perm`（永久保存，配 `AbortIncompleteMultipartUpload = 1d`）**：
   * 视频封面：`covers/{video_item_id}.webp`（`~20KB` `.webp` 缩略图）
   * 创作者头像：`avatars/{creator_id}.webp`
-  * 音视频流：`media/{video_item_id}/audio.m4s`、`media/{video_item_id}/video.m4s`（Multipart 合成的完整单对象）
+  * 音视频流：`media/{video_item_id}/video.m4s` 及分离流抓取的 `media/{video_item_id}/audio.m4s`（Multipart 合成的完整单对象；本地上传条目仅存 `video.m4s`，音轨按需派入 `upseek-tmp`）
   * 字幕底稿（不可变对象）：
     * `content/{video_item_id}/cc.{cc_ver}.json`：`[{"start_ms": 1240, "end_ms": 3560, "text": "..."}]`
     * `content/{video_item_id}/asr.{asr_ver}.json`：`[{"start_ms": 1240, "end_ms": 3560, "spk": "S01@0", "text": "..."}]`（`≤600s` 为 `"S01"`，`>600s` 为片前缀局部编号 `"S01@0"`）

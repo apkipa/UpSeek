@@ -1560,8 +1560,7 @@ onUnmounted(() => {
 tr.selected td { background: rgba(94, 178, 255, .06); }
 .link { background: none; border: none; color: var(--accent); cursor: pointer; padding: 0 4px; }
 .skeleton-list { display: grid; gap: 8px; }
-.skeleton { height: 38px; border-radius: 9px; border: 1px solid var(--line); background: linear-gradient(90deg, var(--skeleton-a), var(--skeleton-b), var(--skeleton-a)); background-size: 200% 100%; animation: pulse 1.3s infinite; }
-@keyframes pulse { to { background-position: -200% 0; } }
+.skeleton { height: 38px; border-radius: 9px; }
 .badge.warn { color: var(--warn); border-color: rgba(230, 170, 80, .45); }
 .ai-toolbar { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
 .ai-form { display: grid; gap: 10px; margin-top: 10px; }

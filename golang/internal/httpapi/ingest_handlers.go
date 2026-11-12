@@ -267,8 +267,7 @@ func (s *Server) uploadInit(c *gin.Context) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := tasks.LockVideo(ctx, tx, videoID); err != nil {
-		fail(c, http.StatusNotFound, "not_found")
+	if !s.lockVideoOrFail(c, tx, videoID) {
 		return
 	}
 	row, err := tasks.CurrentRow(ctx, tx, videoID, tasks.TypeMedia, true)
@@ -562,8 +561,7 @@ func (s *Server) uploadComplete(c *gin.Context) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := tasks.LockVideo(ctx, tx, videoID); err != nil {
-		fail(c, http.StatusNotFound, "not_found")
+	if !s.lockVideoOrFail(c, tx, videoID) {
 		return
 	}
 	row, err := tasks.CurrentRow(ctx, tx, videoID, tasks.TypeMedia, true)
@@ -1036,6 +1034,18 @@ func (s *Server) videoIDParam(c *gin.Context) (uint64, bool) {
 		return 0, false
 	}
 	return id, true
+}
+
+func (s *Server) lockVideoOrFail(c *gin.Context, tx *sql.Tx, videoID uint64) bool {
+	if err := tasks.LockVideo(c.Request.Context(), tx, videoID); err != nil {
+		if errors.Is(err, tasks.ErrVideoNotFound) {
+			fail(c, http.StatusNotFound, "not_found")
+		} else {
+			fail(c, http.StatusInternalServerError, "db_error")
+		}
+		return false
+	}
+	return true
 }
 
 func mediaKey(videoID uint64) string {

@@ -66,3 +66,31 @@ func loadVideoRows(ctx context.Context, database *db.DB, ids []uint64, f *Filter
 	}
 	return out, nil
 }
+
+func attachVideoMeta[G, V any](ctx context.Context, database *db.DB, groups []G, idOf func(G) uint64, build func(G, videoRow, *uint64) V) ([]V, error) {
+	if len(groups) == 0 {
+		return []V{}, nil
+	}
+	ids := make([]uint64, 0, len(groups))
+	for _, g := range groups {
+		ids = append(ids, idOf(g))
+	}
+	rows, err := loadVideoRows(ctx, database, ids, nil)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]V, 0, len(groups))
+	for _, g := range groups {
+		row, ok := rows[idOf(g)]
+		if !ok {
+			continue
+		}
+		var mediaVer *uint64
+		if row.mediaVer.Valid {
+			ver := uint64(row.mediaVer.Int64)
+			mediaVer = &ver
+		}
+		items = append(items, build(g, row, mediaVer))
+	}
+	return items, nil
+}

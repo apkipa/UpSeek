@@ -159,10 +159,10 @@ func (d *Dispatcher) runWorker(ctx context.Context, row *tasks.Row) (orchestrato
 func (d *Dispatcher) visualFor(ctx context.Context, row *tasks.Row) (providers.Visual, error) {
 	if len(row.Payload) > 0 {
 		var snap providers.VisualSnapshot
-		// A payload written before the model field was added has no model key;
-		// reusing it would send the space name as the provider model.
-		if err := json.Unmarshal(row.Payload, &snap); err == nil && snap.Space != "" && snap.Model != "" {
-			return providers.FromSnapshot(snap)
+		// Stub entries carry no upstream model id; HTTP drivers require either an
+		// explicit model or a post-model-field snapshot.
+		if err := json.Unmarshal(row.Payload, &snap); err == nil && snap.Space != "" && (snap.Model.Model != "" || snap.Driver == providers.DriverStub) {
+			return providers.FromSnapshot(ctx, d.cfg, snap)
 		}
 	}
 	visual, err := providers.LoadVisual(ctx, d.cfg)
@@ -173,9 +173,13 @@ func (d *Dispatcher) visualFor(ctx context.Context, row *tasks.Row) (providers.V
 	if err != nil {
 		return providers.Visual{}, err
 	}
-	if _, err := d.db.ExecContext(ctx,
-		"UPDATE video_task SET payload_json = ? WHERE id = ? AND status = ?",
-		string(raw), row.ID, tasks.StatusRunning); err != nil {
+	var kv map[string]any
+	if err := json.Unmarshal(raw, &kv); err != nil {
+		return providers.Visual{}, err
+	}
+	// Merge rather than overwrite so an earlier attempt's expire_at/total_batches
+	// survive when upgrading an incomplete legacy snapshot (§6.1).
+	if err := d.mergeRowPayload(ctx, row, kv); err != nil {
 		return providers.Visual{}, err
 	}
 	return visual, nil
@@ -267,14 +271,7 @@ func (d *Dispatcher) execute(ctx context.Context, row *tasks.Row) {
 			d.report(ctx, row, 0, "失败："+trimErrText(err.Error()))
 			d.log(ctx, row, "error", "任务失败："+trimErrText(err.Error()))
 		}
-		d.publish(row.VideoItemID)
-		if err == nil && row.Type == tasks.TypeVisual {
-			// Step four of the generation swap runs even for an empty generation so
-			// every non-current point is removed (§4.1).
-			if space := d.payloadValue(ctx, row.ID, "space"); space != "" {
-				d.cleanupVisual(ctx, row.VideoItemID, row.ID, space)
-			}
-		}
+		d.afterSettled(ctx, row.VideoItemID, row.ID, row.Type, err == nil)
 		return
 	}
 }
@@ -282,10 +279,24 @@ func (d *Dispatcher) execute(ctx context.Context, row *tasks.Row) {
 // mergePayload records worker facts on the task row. The TASK_DONE contract
 // only carries FRAMES duration, so CC state and vector counts live here (§6.3).
 func (d *Dispatcher) mergePayload(ctx context.Context, taskID uint64, kv map[string]any) error {
+	_, err := d.mergeTaskPayload(ctx, taskID, kv)
+	return err
+}
+
+func (d *Dispatcher) mergeRowPayload(ctx context.Context, row *tasks.Row, kv map[string]any) error {
+	b, err := d.mergeTaskPayload(ctx, row.ID, kv)
+	if err != nil {
+		return err
+	}
+	row.Payload = b
+	return nil
+}
+
+func (d *Dispatcher) mergeTaskPayload(ctx context.Context, taskID uint64, kv map[string]any) ([]byte, error) {
 	var raw []byte
 	if err := d.db.QueryRowContext(ctx,
 		"SELECT payload_json FROM video_task WHERE id = ?", taskID).Scan(&raw); err != nil {
-		return fmt.Errorf("mergePayload: %w", err)
+		return nil, fmt.Errorf("mergePayload: %w", err)
 	}
 	m := map[string]any{}
 	if len(raw) > 0 {
@@ -296,9 +307,12 @@ func (d *Dispatcher) mergePayload(ctx context.Context, taskID uint64, kv map[str
 	}
 	b, err := json.Marshal(m)
 	if err != nil {
-		return fmt.Errorf("mergePayload: %w", err)
+		return nil, fmt.Errorf("mergePayload: %w", err)
 	}
-	return d.updateRunningPayload(ctx, taskID, b)
+	if err := d.updateRunningPayload(ctx, taskID, b); err != nil {
+		return nil, err
+	}
+	return b, nil
 }
 
 // updateRunningPayload persists resumable facts (segment plan, model snapshot,
@@ -319,6 +333,17 @@ func (d *Dispatcher) updateRunningPayload(ctx context.Context, taskID uint64, ra
 		slog.Info("update task payload skipped", "task_id", taskID, "reason", "row left RUNNING")
 	}
 	return nil
+}
+
+func (d *Dispatcher) afterSettled(ctx context.Context, videoID, taskID uint64, taskType string, succeeded bool) {
+	d.publish(videoID)
+	if succeeded && taskType == tasks.TypeVisual {
+		// Step four of the generation swap runs even for an empty generation so
+		// every non-current point is removed (§4.1).
+		if space := d.payloadValue(ctx, taskID, "space"); space != "" {
+			d.cleanupVisual(ctx, videoID, taskID, space)
+		}
+	}
 }
 
 func (d *Dispatcher) payloadValue(ctx context.Context, taskID uint64, key string) string {
@@ -441,97 +466,24 @@ func (d *Dispatcher) runFrames(ctx context.Context, row *tasks.Row) (orchestrato
 	if err := d.blob.DownloadTo(ctx, d.blob.Perm, fmt.Sprintf("media/%d/video.m4s", row.VideoItemID), local); err != nil {
 		return orchestrator.Result{}, fmt.Errorf("download media: %w", err)
 	}
-	d.report(ctx, row, 15, "已下载媒体文件")
+	d.report(ctx, row, 25, "已下载媒体文件")
 	d.log(ctx, row, "info", "已下载媒体文件")
-
-	// Uploaded files arrive as one muxed object; stream-copy the audio track out
-	// so ASR never pulls the whole video (§3.3 FRAMES).
-	audioKey := fmt.Sprintf("media/%d/audio.m4s", row.VideoItemID)
-	if _, err := d.blob.Head(ctx, d.blob.Perm, audioKey); err != nil {
-		audioPath := filepath.Join(dir, "audio.mp4")
-		if rerr := media.RemuxAudio(local, audioPath); rerr == nil {
-			if err := d.blob.UploadFileMultipart(ctx, d.blob.Perm, audioKey, audioPath, 8<<20); err != nil {
-				return orchestrator.Result{}, fmt.Errorf("upload audio: %w", err)
-			}
-		} else if !errors.Is(rerr, media.ErrNoAudio) {
-			return orchestrator.Result{}, fmt.Errorf("strip audio: %w", rerr)
-		}
-	}
-	d.report(ctx, row, 30, "已准备音频轨")
-	d.log(ctx, row, "info", "音频轨已准备")
-
-	info, err := media.Probe(local)
-	if err != nil {
-		return orchestrator.Result{}, err
-	}
 	d.report(ctx, row, 40, "开始抽帧")
 	d.log(ctx, row, "info", "开始抽帧与静态段折叠")
-	m := manifest{VideoItemID: row.VideoItemID, TaskID: row.ID}
-	prefix := fmt.Sprintf("items/%d/frames/t%d", row.VideoItemID, row.ID)
 
-	// The first non-black frame doubles as the cover when MEDIA produced none;
-	// it is uploaded after the fold succeeds so a failure leaves no orphan.
-	needCover := coverKey == ""
-	var firstArtifact time.Time
-	var coverWebP []byte
-	keys := make(map[int]string)
-	frames, _, err := media.Fold(local, media.DefaultFold, func(seq int, render func(w, h int) ([]byte, error)) error {
-		if seq%64 == 0 && d.cancelled(ctx, row.ID) {
-			return errTaskCancelled
-		}
-		w, h := fitLongSide(info.Width, info.Height, 640)
-		rgb, err := render(w, h)
-		if err != nil {
-			return fmt.Errorf("runFrames: %w", err)
-		}
-		rgba := rgbaFromRGB(rgb)
-		buf, err := imageio.EncodeWebP(rgba, w, h, w*4, 80)
-		if err != nil {
-			return fmt.Errorf("runFrames: %w", err)
-		}
-		key := fmt.Sprintf("%s/%d.webp", prefix, seq)
-		if err := d.blob.PutBytes(ctx, d.blob.Tmp, key, buf, "image/webp"); err != nil {
-			return fmt.Errorf("runFrames: %w", err)
-		}
-		keys[seq] = key
-		if firstArtifact.IsZero() {
-			firstArtifact = time.Now()
-		}
-		if needCover && !isBlack(rgba) {
-			needCover = false
-			coverWebP = buf
-		}
-		return nil
-	})
+	out, err := d.extractFramesToTmp(ctx, row, local, coverKey == "")
 	if err != nil {
 		return orchestrator.Result{}, err
 	}
-	d.report(ctx, row, 80, fmt.Sprintf("抽帧完成：%d 个锚点", len(frames)))
-	d.log(ctx, row, "info", fmt.Sprintf("抽帧完成：%d 个锚点", len(frames)))
-	for _, f := range frames {
-		key, ok := keys[f.Seq]
-		if !ok {
-			return orchestrator.Result{}, fmt.Errorf("frame %d has no rendered image", f.Seq)
-		}
-		m.Frames = append(m.Frames, manifestFrame{Seq: f.Seq, StartSec: f.StartSec, EndSec: f.EndSec, Key: key})
-	}
+	d.report(ctx, row, 80, fmt.Sprintf("抽帧完成：%d 个锚点", out.count))
+	d.log(ctx, row, "info", fmt.Sprintf("抽帧完成：%d 个锚点", out.count))
 
-	raw, err := json.Marshal(m)
-	if err != nil {
-		return orchestrator.Result{}, err
-	}
-	if err := d.blob.PutBytes(ctx, d.blob.Tmp, prefix+"/manifest.json", raw, "application/json"); err != nil {
-		return orchestrator.Result{}, err
-	}
-	if firstArtifact.IsZero() {
-		firstArtifact = time.Now()
-	}
 	// expire_at is a fast estimate anchored to the earliest temporary artifact,
 	// not to each retry; missing artifacts are regenerated from permanent media
 	// regardless (§6.1).
 	frameSnap, _ := json.Marshal(map[string]any{
-		"manifest_key": prefix + "/manifest.json",
-		"expire_at":    firstArtifact.Add(72 * time.Hour).Unix(),
+		"manifest_key": out.manifestKey,
+		"expire_at":    out.firstArtifact.Add(72 * time.Hour).Unix(),
 	})
 	if err := d.updateRunningPayload(ctx, row.ID, frameSnap); err != nil {
 		return orchestrator.Result{}, err
@@ -539,17 +491,96 @@ func (d *Dispatcher) runFrames(ctx context.Context, row *tasks.Row) (orchestrato
 	d.report(ctx, row, 90, "抽帧清单已写入")
 	d.log(ctx, row, "info", "抽帧清单已写入临时存储")
 
-	dur := info.DurationSec
+	dur := out.info.DurationSec
 	res := orchestrator.Result{DurationSec: &dur}
-	if coverWebP != nil {
+	if out.coverWebP != nil {
 		key := fmt.Sprintf("covers/%d.webp", row.VideoItemID)
-		if err := d.blob.PutBytes(ctx, d.blob.Perm, key, coverWebP, "image/webp"); err != nil {
+		if err := d.blob.PutBytes(ctx, d.blob.Perm, key, out.coverWebP, "image/webp"); err != nil {
 			return orchestrator.Result{}, err
 		}
 		d.log(ctx, row, "info", "封面已生成")
 	}
 	d.report(ctx, row, 95, "抽帧结果已提交")
 	return res, nil
+}
+
+type extractedFrames struct {
+	raw           []byte
+	manifestKey   string
+	info          media.Info
+	count         int
+	firstArtifact time.Time
+	coverWebP     []byte
+}
+
+// extractFramesToTmp folds static runs from local video, writes 640p WebP
+// anchors plus manifest.json under items/{video}/frames/t{task}/, and optionally
+// captures the first non-black frame as a fallback cover (§3.3, §4.1).
+func (d *Dispatcher) extractFramesToTmp(ctx context.Context, row *tasks.Row, localPath string, captureCover bool) (extractedFrames, error) {
+	prefix := fmt.Sprintf("items/%d/frames/t%d", row.VideoItemID, row.ID)
+	needCover := captureCover
+	var (
+		firstArtifact time.Time
+		coverWebP     []byte
+	)
+	keys := make(map[int]string)
+	frames, info, err := media.Fold(localPath, media.DefaultFold, func(seq int, info media.Info, render func(w, h int) ([]byte, error)) error {
+		if seq%64 == 0 && d.cancelled(ctx, row.ID) {
+			return errTaskCancelled
+		}
+		w, h := fitLongSide(info.Width, info.Height, 640)
+		rgb, err := render(w, h)
+		if err != nil {
+			return err
+		}
+		buf, err := imageio.EncodeWebPRGB(rgb, w, h, w*3, 80)
+		if err != nil {
+			return err
+		}
+		key := fmt.Sprintf("%s/%d.webp", prefix, seq)
+		if err := d.blob.PutBytes(ctx, d.blob.Tmp, key, buf, "image/webp"); err != nil {
+			return err
+		}
+		keys[seq] = key
+		if firstArtifact.IsZero() {
+			firstArtifact = time.Now()
+		}
+		if needCover && !isBlackRGB(rgb) {
+			needCover = false
+			coverWebP = buf
+		}
+		return nil
+	})
+	if err != nil {
+		return extractedFrames{}, err
+	}
+	m := manifest{VideoItemID: row.VideoItemID, TaskID: row.ID, Frames: make([]manifestFrame, 0, len(frames))}
+	for _, f := range frames {
+		key, ok := keys[f.Seq]
+		if !ok {
+			return extractedFrames{}, fmt.Errorf("frame %d has no rendered image", f.Seq)
+		}
+		m.Frames = append(m.Frames, manifestFrame{Seq: f.Seq, StartSec: f.StartSec, EndSec: f.EndSec, Key: key})
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return extractedFrames{}, err
+	}
+	manifestKey := prefix + "/manifest.json"
+	if err := d.blob.PutBytes(ctx, d.blob.Tmp, manifestKey, raw, "application/json"); err != nil {
+		return extractedFrames{}, err
+	}
+	if firstArtifact.IsZero() {
+		firstArtifact = time.Now()
+	}
+	return extractedFrames{
+		raw:           raw,
+		manifestKey:   manifestKey,
+		info:          info,
+		count:         len(frames),
+		firstArtifact: firstArtifact,
+		coverWebP:     coverWebP,
+	}, nil
 }
 
 func fitLongSide(w, h, max int) (int, int) {
@@ -574,26 +605,15 @@ func evenAtLeast2(v int) int {
 	return v
 }
 
-// isBlack rejects all-dark frames as cover candidates (BT.601 luma < 16).
-func isBlack(rgba []byte) bool {
-	if len(rgba) < 4 {
+// isBlackRGB rejects all-dark frames as cover candidates (BT.601 luma < 16).
+func isBlackRGB(rgb []byte) bool {
+	if len(rgb) < 3 {
 		return true
 	}
 	var sum, n int
-	for i := 0; i+3 < len(rgba); i += 4 {
-		sum += 299*int(rgba[i]) + 587*int(rgba[i+1]) + 114*int(rgba[i+2])
+	for i := 0; i+2 < len(rgb); i += 3 {
+		sum += 299*int(rgb[i]) + 587*int(rgb[i+1]) + 114*int(rgb[i+2])
 		n++
 	}
 	return n == 0 || sum/(1000*n) < 16
-}
-
-func rgbaFromRGB(rgb []byte) []byte {
-	out := make([]byte, len(rgb)/3*4)
-	for i, j := 0, 0; i+2 < len(rgb); i, j = i+3, j+4 {
-		out[j] = rgb[i]
-		out[j+1] = rgb[i+1]
-		out[j+2] = rgb[i+2]
-		out[j+3] = 255
-	}
-	return out
 }

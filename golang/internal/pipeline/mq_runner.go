@@ -354,11 +354,6 @@ func (d *Dispatcher) handleDone(ctx context.Context, body []byte) error {
 	if err := d.orch.Close(ctx, dm.TaskID, taskErr, res); err != nil {
 		return fmt.Errorf("handleDone: %w", err)
 	}
-	d.publish(dm.VideoItemID)
-	if dm.Error == "" && dm.TaskType == tasks.TypeVisual {
-		if space := d.payloadValue(ctx, dm.TaskID, "space"); space != "" {
-			d.cleanupVisual(ctx, dm.VideoItemID, dm.TaskID, space)
-		}
-	}
+	d.afterSettled(ctx, dm.VideoItemID, dm.TaskID, dm.TaskType, dm.Error == "")
 	return nil
 }

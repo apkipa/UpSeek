@@ -18,8 +18,6 @@ import (
 	"github.com/google/uuid"
 
 	"upseek/internal/blob"
-	"upseek/internal/imageio"
-	"upseek/internal/media"
 	"upseek/internal/orchestrator"
 	"upseek/internal/search"
 	"upseek/internal/tasks"
@@ -112,20 +110,11 @@ func (d *Dispatcher) runVisual(ctx context.Context, row *tasks.Row) (orchestrato
 			}
 		}
 	}
-	snap := map[string]any{
-		"space":         visual.Space,
-		"driver":        visual.Model.Driver,
-		"endpoint":      visual.Model.Endpoint,
-		"credential":    visual.Model.Credential,
-		"model":         visual.Model.Model,
-		"dim":           dim,
-		"batch_size":    batchSize,
-		"total_batches": batchCount,
-	}
+	plan := map[string]any{"total_batches": batchCount}
 	if priorExpire > 0 {
-		snap["expire_at"] = priorExpire
+		plan["expire_at"] = priorExpire
 	}
-	if err := d.mergePayload(ctx, row.ID, snap); err != nil {
+	if err := d.mergePayload(ctx, row.ID, plan); err != nil {
 		return orchestrator.Result{}, err
 	}
 	if len(cached) > 0 {
@@ -191,8 +180,10 @@ func (d *Dispatcher) runVisual(ctx context.Context, row *tasks.Row) (orchestrato
 	if expire == 0 {
 		expire = time.Now().Add(72 * time.Hour).Unix()
 	}
-	if err := d.mergePayload(ctx, row.ID, map[string]any{"expire_at": expire}); err != nil {
-		return orchestrator.Result{}, err
+	if expire != priorExpire {
+		if err := d.mergePayload(ctx, row.ID, map[string]any{"expire_at": expire}); err != nil {
+			return orchestrator.Result{}, err
+		}
 	}
 
 	d.report(ctx, row, 85, "按相似度聚簇代表帧")
@@ -330,49 +321,9 @@ func (d *Dispatcher) regenerateFrames(ctx context.Context, row *tasks.Row) ([]by
 	if err := d.blob.DownloadTo(ctx, d.blob.Perm, fmt.Sprintf("media/%d/video.m4s", row.VideoItemID), src); err != nil {
 		return nil, err
 	}
-	info, err := media.Probe(src)
+	out, err := d.extractFramesToTmp(ctx, row, src, false)
 	if err != nil {
 		return nil, err
 	}
-	prefix := fmt.Sprintf("items/%d/frames/t%d", row.VideoItemID, row.ID)
-	keys := make(map[int]string)
-	frames, _, err := media.Fold(src, media.DefaultFold, func(seq int, render func(w, h int) ([]byte, error)) error {
-		if seq%64 == 0 && d.cancelled(ctx, row.ID) {
-			return errTaskCancelled
-		}
-		w, h := fitLongSide(info.Width, info.Height, 640)
-		rgb, err := render(w, h)
-		if err != nil {
-			return fmt.Errorf("regenerateFrames: %w", err)
-		}
-		buf, err := imageio.EncodeWebP(rgbaFromRGB(rgb), w, h, w*4, 80)
-		if err != nil {
-			return fmt.Errorf("regenerateFrames: %w", err)
-		}
-		key := fmt.Sprintf("%s/%d.webp", prefix, seq)
-		if err := d.blob.PutBytes(ctx, d.blob.Tmp, key, buf, "image/webp"); err != nil {
-			return fmt.Errorf("regenerateFrames: %w", err)
-		}
-		keys[seq] = key
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	m := manifest{VideoItemID: row.VideoItemID, TaskID: row.ID}
-	for _, f := range frames {
-		key, ok := keys[f.Seq]
-		if !ok {
-			return nil, fmt.Errorf("frame %d has no rendered image", f.Seq)
-		}
-		m.Frames = append(m.Frames, manifestFrame{Seq: f.Seq, StartSec: f.StartSec, EndSec: f.EndSec, Key: key})
-	}
-	raw, err := json.Marshal(m)
-	if err != nil {
-		return nil, err
-	}
-	if err := d.blob.PutBytes(ctx, d.blob.Tmp, prefix+"/manifest.json", raw, "application/json"); err != nil {
-		return nil, err
-	}
-	return raw, nil
+	return out.raw, nil
 }

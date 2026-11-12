@@ -143,6 +143,18 @@ type Execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
+// IsUploadMedia reports whether a task row is a client-driven upload MEDIA slot
+// that workers and startup reconciliation must skip (§3.1.4①).
+func IsUploadMedia(taskType string, payload []byte) bool {
+	if taskType != TypeMedia || len(payload) == 0 {
+		return false
+	}
+	var p struct {
+		Driver string `json:"driver"`
+	}
+	return json.Unmarshal(payload, &p) == nil && p.Driver == "upload"
+}
+
 // FailIfPending records a dispatch failure only while the row is still PENDING:
 // a message that already reached a consumer must not be killed (§3.1.4).
 func FailIfPending(ctx context.Context, q Execer, taskID uint64, reason string) error {

@@ -66,6 +66,13 @@ func (s *Service) WithDocCache(c *redis.Client) *Service {
 // Close finalizes a task. It is idempotent: a row that is no longer RUNNING is
 // ignored, which makes duplicate TASK_DONE deliveries harmless.
 func (s *Service) Close(ctx context.Context, taskID uint64, taskErr error, res Result) error {
+	if taskErr != nil {
+		if err := s.settleFailure(ctx, taskID, taskErr.Error(), func(st string) bool { return st == tasks.StatusRunning }); err != nil {
+			return fmt.Errorf("Close: %w", err)
+		}
+		return nil
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("Close: %w", err)
@@ -79,7 +86,7 @@ func (s *Service) Close(ctx context.Context, taskID uint64, taskErr error, res R
 	if err != nil {
 		return fmt.Errorf("Close: %w", err)
 	}
-	if row == nil {
+	if row == nil || row.Status != tasks.StatusRunning {
 		return nil
 	}
 	if err := tasks.LockVideo(ctx, tx, row.VideoItemID); err != nil {
@@ -91,18 +98,6 @@ func (s *Service) Close(ctx context.Context, taskID uint64, taskErr error, res R
 	}
 	if row == nil || row.Status != tasks.StatusRunning {
 		return nil
-	}
-
-	if taskErr != nil {
-		if _, err := tx.ExecContext(ctx,
-			"UPDATE video_task SET status = ?, error_msg = ? WHERE id = ?",
-			tasks.StatusFailed, trimErr(taskErr), row.ID); err != nil {
-			return fmt.Errorf("Close: %w", err)
-		}
-		if err := s.failDescendants(ctx, tx, row); err != nil {
-			return fmt.Errorf("Close: %w", err)
-		}
-		return tx.Commit()
 	}
 
 	if err := s.applyFacts(ctx, tx, row, res); err != nil {
@@ -137,73 +132,53 @@ func (s *Service) Close(ctx context.Context, taskID uint64, taskErr error, res R
 // FailTask terminalizes a row that a dead-letter queue gave up on. It is a
 // no-op when the row already reached a terminal state (duplicate delivery).
 func (s *Service) FailTask(ctx context.Context, taskID uint64, reason string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+	if err := s.settleFailure(ctx, taskID, reason, func(st string) bool { return !tasks.IsTerminal(st) }); err != nil {
 		return fmt.Errorf("FailTask: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
-	row, err := tasks.GetByID(ctx, tx, taskID, false)
-	if err != nil {
-		return fmt.Errorf("FailTask: %w", err)
-	}
-	if row == nil || tasks.IsTerminal(row.Status) {
-		return nil
-	}
-	if err := tasks.LockVideo(ctx, tx, row.VideoItemID); err != nil {
-		return fmt.Errorf("FailTask: %w", err)
-	}
-	row, err = tasks.GetByID(ctx, tx, taskID, true)
-	if err != nil {
-		return fmt.Errorf("FailTask: %w", err)
-	}
-	if row == nil || tasks.IsTerminal(row.Status) {
-		return nil
-	}
-	if _, err := tx.ExecContext(ctx,
-		"UPDATE video_task SET status = ?, error_msg = ? WHERE id = ?",
-		tasks.StatusFailed, trimErr(errors.New(reason)), row.ID); err != nil {
-		return fmt.Errorf("FailTask: %w", err)
-	}
-	if err := s.failDescendants(ctx, tx, row); err != nil {
-		return fmt.Errorf("FailTask: %w", err)
-	}
-	return tx.Commit()
+	return nil
 }
 
 // FailPendingTask records a dispatch failure only while the row is still
 // PENDING, and propagates the failure to descendants under the video lock. A
 // message that already reached a consumer must not be killed (§3.1.4).
 func (s *Service) FailPendingTask(ctx context.Context, taskID uint64, reason string) error {
+	if err := s.settleFailure(ctx, taskID, reason, func(st string) bool { return st == tasks.StatusPending }); err != nil {
+		return fmt.Errorf("FailPendingTask: %w", err)
+	}
+	return nil
+}
+
+func (s *Service) settleFailure(ctx context.Context, taskID uint64, reason string, allow func(status string) bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("FailPendingTask: %w", err)
+		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	row, err := tasks.GetByID(ctx, tx, taskID, false)
 	if err != nil {
-		return fmt.Errorf("FailPendingTask: %w", err)
+		return err
 	}
-	if row == nil || row.Status != tasks.StatusPending {
+	if row == nil || !allow(row.Status) {
 		return nil
 	}
 	if err := tasks.LockVideo(ctx, tx, row.VideoItemID); err != nil {
-		return fmt.Errorf("FailPendingTask: %w", err)
+		return err
 	}
 	row, err = tasks.GetByID(ctx, tx, taskID, true)
 	if err != nil {
-		return fmt.Errorf("FailPendingTask: %w", err)
+		return err
 	}
-	if row == nil || row.Status != tasks.StatusPending {
+	if row == nil || !allow(row.Status) {
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx,
 		"UPDATE video_task SET status = ?, error_msg = ? WHERE id = ?",
-		tasks.StatusFailed, trimErr(errors.New(reason)), row.ID); err != nil {
-		return fmt.Errorf("FailPendingTask: %w", err)
+		tasks.StatusFailed, trimReason(reason), row.ID); err != nil {
+		return err
 	}
 	if err := s.failDescendants(ctx, tx, row); err != nil {
-		return fmt.Errorf("FailPendingTask: %w", err)
+		return err
 	}
 	return tx.Commit()
 }
@@ -287,11 +262,45 @@ func contentKeyVersion(key, prefix string) (uint64, bool) {
 	return ver, true
 }
 
+// PublishPending sends one work notification and, if the broker rejects it,
+// settles the still-PENDING row (plus descendants) to FAILED (§3.1.4).
+func PublishPending(ctx context.Context, pub queue.Publisher, orch *Service, fallback tasks.Execer, msg queue.WorkMessage) bool {
+	if msg.TraceID == "" {
+		msg.TraceID = queue.NewTraceID()
+	}
+	if msg.Stage == "" {
+		msg.Stage = queue.TagForType(msg.TaskType)
+	}
+	if err := pub.PublishWork(ctx, msg); err != nil {
+		slog.Error("publish work failed", "task_id", msg.TaskID, "type", msg.TaskType, "err", err)
+		reason := publishFailureReason(err)
+		var ferr error
+		if orch != nil {
+			ferr = orch.FailPendingTask(ctx, msg.TaskID, reason)
+		} else if fallback != nil {
+			ferr = tasks.FailIfPending(ctx, fallback, msg.TaskID, reason)
+		}
+		if ferr != nil {
+			slog.Error("mark publish failure failed", "task_id", msg.TaskID, "err", ferr)
+		}
+		return false
+	}
+	return true
+}
+
+func publishFailureReason(err error) string {
+	msg := "publish_failed: " + err.Error()
+	if len(msg) > 480 {
+		msg = msg[:480]
+	}
+	return msg
+}
+
 // publishTask announces a newly promoted child; a publish failure flips the
 // still-PENDING row to FAILED instead of leaving it invisible (§3.1③).
 func (s *Service) publishTask(ctx context.Context, taskID uint64) {
 	row, err := tasks.GetByID(ctx, s.db, taskID, false)
-	if err != nil || row == nil {
+	if err != nil || row == nil || tasks.IsUploadMedia(row.Type, row.Payload) {
 		return
 	}
 	var (
@@ -304,23 +313,15 @@ func (s *Service) publishTask(ctx context.Context, taskID uint64) {
 		Scan(&creatorID, &externalID, &partID); err != nil {
 		return
 	}
-	msg := queue.WorkMessage{
-		TraceID:     queue.NewTraceID(),
+	PublishPending(ctx, s.pub, s, s.db, queue.WorkMessage{
 		VideoItemID: row.VideoItemID,
 		TaskType:    row.Type,
 		TaskID:      row.ID,
 		CreatorID:   creatorID,
 		ExternalID:  externalID,
 		PartID:      partID,
-		Stage:       queue.TagForType(row.Type),
 		Attempt:     row.RetryCount,
-	}
-	if err := s.pub.PublishWork(ctx, msg); err != nil {
-		slog.Error("orchestrator publish", "task_id", taskID, "err", err)
-		if ferr := s.FailPendingTask(ctx, taskID, "publish_failed: "+err.Error()); ferr != nil {
-			slog.Error("orchestrator mark failed", "task_id", taskID, "err", ferr)
-		}
-	}
+	})
 }
 
 func (s *Service) applyFacts(ctx context.Context, tx *sql.Tx, row *tasks.Row, res Result) error {
@@ -590,8 +591,7 @@ func memberStatus(ctx context.Context, tx *sql.Tx, groupID uint64, taskType stri
 // forces a rebuild of every Bleve document.
 const CurrentNormVersion = 1
 
-func trimErr(err error) string {
-	msg := err.Error()
+func trimReason(msg string) string {
 	if len(msg) > 1000 {
 		return msg[:1000]
 	}

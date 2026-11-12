@@ -296,8 +296,14 @@ func (y *YouTube) infoFor(ctx context.Context, videoID string) (ytInfo, error) {
 	if err := json.Unmarshal(out, &info); err != nil {
 		return ytInfo{}, fmt.Errorf("youtube: decode yt-dlp json: %w", err)
 	}
+	now := time.Now()
 	y.mu.Lock()
-	y.cache[videoID] = ytCache{info: info, exp: time.Now().Add(ytdlpTTL)}
+	for k, v := range y.cache {
+		if !now.Before(v.exp) {
+			delete(y.cache, k)
+		}
+	}
+	y.cache[videoID] = ytCache{info: info, exp: now.Add(ytdlpTTL)}
 	y.mu.Unlock()
 	return info, nil
 }

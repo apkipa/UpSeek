@@ -638,7 +638,7 @@ async function submitPicked() {
                 <span class="muted">{{ selectedSize }} · 点击可更换</span>
                 <span v-if="resumeHint" class="resume">{{ resumeHint }}</span>
               </div>
-              <button type="button" class="plain" :disabled="busy" @click.stop
+              <button type="button" class="plain" :disabled="busy" @click.stop="clearFile"
                       @keydown.enter.prevent.stop="clearFile" @keydown.space.prevent.stop="clearFile">移除</button>
             </template>
             <template v-else>
@@ -712,7 +712,7 @@ label, .field { display: grid; gap: 6px; font-size: 12px; color: var(--muted); }
 .hidden-file { display: none; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 progress { width: 100%; height: 7px; }
-.error { color: #ffb3bc; margin: 0; font-size: 12.5px; background: rgba(255, 122, 138, .07); border: 1px solid rgba(255, 122, 138, .18); border-radius: 9px; padding: 9px 11px; }
+.error { color: var(--err); margin: 0; font-size: 12.5px; background: rgba(255, 122, 138, .07); border: 1px solid rgba(255, 122, 138, .18); border-radius: 9px; padding: 9px 11px; }
 .plain { border: none; background: transparent; color: var(--muted); cursor: pointer; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .phase { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); }
@@ -727,7 +727,7 @@ progress { width: 100%; height: 7px; }
 .picker.active { border-color: var(--accent); background: var(--accent-soft); border-style: dashed; }
 .picker-icon {
   display: grid; place-items: center; width: 40px; height: 40px; flex: none;
-  border-radius: 10px; color: #b9c7ff; background: rgba(124, 150, 255, .11);
+  border-radius: 10px; color: var(--accent); background: var(--accent-soft);
   border: 1px solid rgba(124, 150, 255, .16);
 }
 .picker-cover { width: 64px; height: 40px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); flex: none; }

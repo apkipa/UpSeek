@@ -442,13 +442,13 @@ watch(
 .log-list li.log-warn { background: rgba(242,193,92,.07); }
 .log-warn .log-msg { color: var(--warn); }
 .log-list li.log-error { background: rgba(255,122,138,.07); }
-.log-error .log-msg { color: #ffb3bc; }
+.log-error .log-msg { color: var(--err); }
 .status-processing { border-color: rgba(124, 150, 255, .34); color: var(--accent); background: var(--accent-soft); }
 .status-done { border-color: rgba(76, 214, 160, .28); color: var(--ok); background: rgba(76, 214, 160, .06); }
 .status-failed, .status-cancelled { border-color: rgba(255, 122, 138, .3); color: var(--err); background: rgba(255, 122, 138, .06); }
 .status-failed_retryable { border-color: rgba(242, 193, 92, .3); color: var(--warn); background: rgba(242, 193, 92, .06); }
 .member-error {
-  margin: 0; color: #ffb3bc; font-size: 12px; word-break: break-word;
+  margin: 0; color: var(--err); font-size: 12px; word-break: break-word;
   background: rgba(255, 122, 138, .06); border: 1px solid rgba(255, 122, 138, .14);
   border-radius: 8px; padding: 8px 10px;
 }
@@ -458,12 +458,7 @@ watch(
 }
 .group-actions .link { display: inline-flex; align-items: center; gap: 4px; background: none; border: none; color: var(--accent); padding: 0; font-size: 12px; }
 .skeleton-list { display: grid; gap: 12px; }
-.skeleton {
-  height: 112px; border-radius: 14px;
-  background: linear-gradient(90deg, var(--skeleton-a), var(--skeleton-b), var(--skeleton-a)); background-size: 200% 100%;
-  animation: pulse 1.3s infinite;
-}
-@keyframes pulse { to { background-position: -200% 0; } }
+.skeleton { height: 112px; border-radius: 14px; }
 .error { color: var(--err); font-size: 13px; }
 @media (max-width: 760px) {
   .group { padding: 14px; }

@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import { computed, ref, watch, type Component } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { api, fmtSeconds, type CreatorDetail, type Video } from '../api'
 import VideoCover from '../components/VideoCover.vue'
 import Pager from '../components/Pager.vue'
 import { fmtDay } from '../dates'
 import { friendlyError } from '../errors'
+import { ingestModeText, videoBadges, type BadgeView } from '../videoMeta'
 import {
   ArrowLeft, CalendarDays, Captions, AudioLines, TextSearch, ScanSearch, Sparkles,
-  Film, Clock3, UserRound, ExternalLink, RefreshCw, LoaderCircle,
-  ChevronRight, Inbox, TriangleAlert,
+  Film, Clock3, UserRound, ExternalLink, RefreshCw,
+  ChevronRight, Inbox,
 } from '@lucide/vue'
 
 const props = defineProps<{ id: number }>()
@@ -37,7 +38,6 @@ const durationText = computed(() => {
 })
 const lastArchivedText = computed(() => fmtDay(creator.value?.last_archived_at))
 
-type BadgeView = { text: string; cls: string; icon: Component }
 type CoverageView = BadgeView & { value: number }
 const coverage = computed<CoverageView[]>(() => {
   const stats = creator.value?.stats
@@ -81,27 +81,6 @@ function coveragePct(count: number): number {
   const totalVideos = creator.value?.video_count ?? 0
   if (!totalVideos) return 0
   return Math.round((count / totalVideos) * 100)
-}
-
-function modeText(value: string): string {
-  if (value === 'FILE_UPLOAD') return '本地上传'
-  if (value === 'URL_FETCH') return '链接抓取'
-  return value
-}
-
-function badges(v: Video): BadgeView[] {
-  const out: BadgeView[] = []
-  const state = (v.task_status || '').toUpperCase()
-  if (state === 'FAILED') out.push({ text: '有失败', cls: 'err', icon: TriangleAlert })
-  else if (state === 'PENDING' || state === 'RUNNING' || state === 'WAITING') out.push({ text: '处理中', cls: 'run', icon: LoaderCircle })
-  out.push(
-    { text: 'CC', cls: v.cc_ver && v.cc_ver > 0 ? 'ok' : 'na', icon: Captions },
-    { text: 'ASR', cls: v.asr_ver && v.asr_ver > 0 ? 'ok' : 'na', icon: AudioLines },
-    { text: '台词索引', cls: v.norm_version > 0 ? 'ok' : 'na', icon: TextSearch },
-    { text: '画面索引', cls: v.visual_ver && v.visual_ver > 0 ? 'ok' : 'na', icon: ScanSearch },
-    { text: 'AI 导读', cls: v.summary_ver && v.summary_ver > 0 ? 'ok' : 'na', icon: Sparkles },
-  )
-  return out
 }
 
 watch(() => props.id, () => {
@@ -207,10 +186,10 @@ watch(() => creator.value?.avatar_key, () => {
               <div class="meta muted small">
                 <span><Clock3 :size="12" />{{ fmtSeconds(v.duration_sec) }}</span>
                 <span v-if="v.pub_time"><CalendarDays :size="12" />{{ fmtDay(v.pub_time) }}</span>
-                <span>{{ modeText(v.ingest_mode) }}</span>
+                <span>{{ ingestModeText(v.ingest_mode) }}</span>
               </div>
               <div class="badges">
-                <span v-for="b in badges(v)" :key="b.text" class="badge" :class="b.cls">
+                <span v-for="b in videoBadges(v)" :key="b.text" class="badge" :class="b.cls">
                   <component :is="b.icon" :size="12" />{{ b.text }}
                 </span>
               </div>
@@ -306,13 +285,8 @@ watch(() => creator.value?.avatar_key, () => {
 .row-arrow { flex: 0 0 auto; color: var(--muted); transition: color .18s ease, transform .18s ease; }
 .video-row:hover .row-arrow { color: var(--accent); transform: translateX(2px); }
 .skeleton-list { display: grid; gap: 10px; }
-.skeleton {
-  height: 96px; border-radius: 12px; border: 1px solid var(--line);
-  background: linear-gradient(90deg, var(--skeleton-a), var(--skeleton-b), var(--skeleton-a));
-  background-size: 200% 100%; animation: pulse 1.3s infinite;
-}
+.skeleton { height: 96px; }
 .profile-skeleton { height: 132px; }
-@keyframes pulse { to { background-position: -200% 0; } }
 @media (max-width: 860px) {
   .head-stats { width: 100%; margin-left: 0; padding-top: 4px; border-top: 1px solid var(--line); }
   .head-stats div { flex: 1; }

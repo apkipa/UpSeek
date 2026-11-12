@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"upseek/internal/infer"
 )
 
 // Admin-facing helpers for DESIGN_v2 2.3: a write validates the active model,
@@ -96,8 +98,9 @@ func probeModel(ctx context.Context, key, name string, m Model) error {
 			MRDims []int  `json:"mrl_dims"`
 			MaxSeq int    `json:"max_seq"`
 		}
-		if err := getJSON(ctx, client, strings.TrimSuffix(m.Endpoint, "/")+"/readyz", m.Credential, &out); err != nil {
-			return fmt.Errorf("model %q probe %s/readyz: %w", name, m.Endpoint, err)
+		base := strings.TrimRight(m.Endpoint, "/")
+		if err := getJSON(ctx, client, base+"/readyz", m.Credential, &out); err != nil {
+			return fmt.Errorf("model %q probe %s/readyz: %w", name, base, err)
 		}
 		if m.Model != "" {
 			if out.Model == "" {
@@ -117,8 +120,9 @@ func probeModel(ctx context.Context, key, name string, m Model) error {
 				ID string `json:"id"`
 			} `json:"data"`
 		}
-		if err := getJSON(ctx, client, strings.TrimSuffix(m.Endpoint, "/")+"/models", m.Credential, &out); err != nil {
-			return fmt.Errorf("model %q probe %s/models: %w", name, m.Endpoint, err)
+		base := infer.OpenAIBaseURL(m.Endpoint)
+		if err := getJSON(ctx, client, base+"/models", m.Credential, &out); err != nil {
+			return fmt.Errorf("model %q probe %s/models: %w", name, base, err)
 		}
 		if m.Model != "" {
 			found := false

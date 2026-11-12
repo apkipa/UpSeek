@@ -31,6 +31,47 @@ type groupMember struct {
 	Payload []byte
 }
 
+// openLockedGroup starts a transaction, takes the video_item lock first, and
+// then locks every row of the dispatch record (matching closeTask's lock order).
+func (s *Server) openLockedGroup(c *gin.Context) (uint64, uint64, []groupMember, *sql.Tx, bool) {
+	groupID, ok := s.groupIDParam(c)
+	if !ok {
+		return 0, 0, nil, nil, false
+	}
+	ctx := c.Request.Context()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return 0, 0, nil, nil, false
+	}
+	var videoID uint64
+	if qerr := tx.QueryRowContext(ctx, "SELECT video_item_id FROM video_task WHERE group_id = ? LIMIT 1", groupID).Scan(&videoID); qerr != nil {
+		_ = tx.Rollback()
+		if errors.Is(qerr, sql.ErrNoRows) {
+			fail(c, http.StatusNotFound, "not_found")
+		} else {
+			fail(c, http.StatusInternalServerError, "db_error")
+		}
+		return 0, 0, nil, nil, false
+	}
+	if !s.lockVideoOrFail(c, tx, videoID) {
+		_ = tx.Rollback()
+		return 0, 0, nil, nil, false
+	}
+	members, err := loadGroup(ctx, tx, groupID)
+	if err != nil {
+		_ = tx.Rollback()
+		fail(c, http.StatusInternalServerError, "db_error")
+		return 0, 0, nil, nil, false
+	}
+	if len(members) == 0 {
+		_ = tx.Rollback()
+		fail(c, http.StatusNotFound, "not_found")
+		return 0, 0, nil, nil, false
+	}
+	return groupID, members[0].VideoID, members, tx, true
+}
+
 // loadGroup locks every row of one dispatch record.
 func loadGroup(ctx context.Context, tx *sql.Tx, groupID uint64) ([]groupMember, error) {
 	rows, err := tx.QueryContext(ctx,
@@ -54,42 +95,12 @@ func loadGroup(ctx context.Context, tx *sql.Tx, groupID uint64) ([]groupMember, 
 // retryTaskGroup resets the FAILED members of one record so the dispatcher picks
 // them up again. Rows are processed in insertion order, which is upstream first.
 func (s *Server) retryTaskGroup(c *gin.Context) {
-	groupID, ok := s.groupIDParam(c)
+	groupID, videoID, members, tx, ok := s.openLockedGroup(c)
 	if !ok {
 		return
 	}
-	ctx := c.Request.Context()
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "db_error")
-		return
-	}
 	defer func() { _ = tx.Rollback() }()
-
-	var videoID uint64
-	if qerr := tx.QueryRowContext(ctx, "SELECT video_item_id FROM video_task WHERE group_id = ? LIMIT 1", groupID).Scan(&videoID); qerr != nil {
-		if errors.Is(qerr, sql.ErrNoRows) {
-			fail(c, http.StatusNotFound, "not_found")
-		} else {
-			fail(c, http.StatusInternalServerError, "db_error")
-		}
-		return
-	}
-	if err := tasks.LockVideo(ctx, tx, videoID); err != nil {
-		fail(c, http.StatusNotFound, "not_found")
-		return
-	}
-
-	members, err := loadGroup(ctx, tx, groupID)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "db_error")
-		return
-	}
-	if len(members) == 0 {
-		fail(c, http.StatusNotFound, "not_found")
-		return
-	}
+	ctx := c.Request.Context()
 
 	var failed []groupMember
 	for _, m := range members {
@@ -105,8 +116,6 @@ func (s *Server) retryTaskGroup(c *gin.Context) {
 		fail(c, http.StatusConflict, "no_failed_members")
 		return
 	}
-
-	videoID = members[0].VideoID
 	for _, m := range failed {
 		var head uint64
 		if err := tx.QueryRowContext(ctx,
@@ -160,42 +169,12 @@ func (s *Server) retryTaskGroup(c *gin.Context) {
 // cancelTaskGroup flips every non-terminal member to CANCELLED. Cancelled
 // records never revive.
 func (s *Server) cancelTaskGroup(c *gin.Context) {
-	groupID, ok := s.groupIDParam(c)
+	groupID, videoID, members, tx, ok := s.openLockedGroup(c)
 	if !ok {
 		return
 	}
-	ctx := c.Request.Context()
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "db_error")
-		return
-	}
 	defer func() { _ = tx.Rollback() }()
-
-	var videoID uint64
-	if qerr := tx.QueryRowContext(ctx, "SELECT video_item_id FROM video_task WHERE group_id = ? LIMIT 1", groupID).Scan(&videoID); qerr != nil {
-		if errors.Is(qerr, sql.ErrNoRows) {
-			fail(c, http.StatusNotFound, "not_found")
-		} else {
-			fail(c, http.StatusInternalServerError, "db_error")
-		}
-		return
-	}
-	if err := tasks.LockVideo(ctx, tx, videoID); err != nil {
-		fail(c, http.StatusNotFound, "not_found")
-		return
-	}
-
-	members, err := loadGroup(ctx, tx, groupID)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "db_error")
-		return
-	}
-	if len(members) == 0 {
-		fail(c, http.StatusNotFound, "not_found")
-		return
-	}
+	ctx := c.Request.Context()
 
 	active := 0
 	for _, m := range members {
@@ -237,7 +216,7 @@ func (s *Server) cancelTaskGroup(c *gin.Context) {
 		}
 	}
 
-	s.hub.Publish(members[0].VideoID)
+	s.hub.Publish(videoID)
 	c.JSON(http.StatusOK, gin.H{"group_id": groupID, "cancelled": n})
 }
 
@@ -245,45 +224,12 @@ func (s *Server) cancelTaskGroup(c *gin.Context) {
 // does not check version stamps: §3.2 lists that dangling-stamp risk as an open
 // question of the archive flow rather than a delete precondition.
 func (s *Server) deleteTaskGroup(c *gin.Context) {
-	groupID, ok := s.groupIDParam(c)
+	groupID, videoID, members, tx, ok := s.openLockedGroup(c)
 	if !ok {
 		return
 	}
-	ctx := c.Request.Context()
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "db_error")
-		return
-	}
 	defer func() { _ = tx.Rollback() }()
-
-	// Take the video lock before the task rows, matching close/retry/cancel;
-	// deleting a group is a dispatch decision too, so it must not race a
-	// concurrent close that already holds the video lock.
-	var videoID uint64
-	if qerr := tx.QueryRowContext(ctx, "SELECT video_item_id FROM video_task WHERE group_id = ? LIMIT 1", groupID).Scan(&videoID); qerr != nil {
-		if errors.Is(qerr, sql.ErrNoRows) {
-			fail(c, http.StatusNotFound, "not_found")
-		} else {
-			fail(c, http.StatusInternalServerError, "db_error")
-		}
-		return
-	}
-	if err := tasks.LockVideo(ctx, tx, videoID); err != nil {
-		fail(c, http.StatusNotFound, "not_found")
-		return
-	}
-
-	members, err := loadGroup(ctx, tx, groupID)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "db_error")
-		return
-	}
-	if len(members) == 0 {
-		fail(c, http.StatusNotFound, "not_found")
-		return
-	}
+	ctx := c.Request.Context()
 	for _, m := range members {
 		if !tasks.IsTerminal(m.Status) {
 			fail(c, http.StatusConflict, "record_not_terminal")
@@ -299,6 +245,6 @@ func (s *Server) deleteTaskGroup(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
-	s.hub.Publish(members[0].VideoID)
+	s.hub.Publish(videoID)
 	c.JSON(http.StatusOK, gin.H{"group_id": groupID, "deleted": len(members)})
 }

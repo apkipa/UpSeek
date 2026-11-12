@@ -2,9 +2,9 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"log/slog"
 
+	"upseek/internal/orchestrator"
 	"upseek/internal/queue"
 	"upseek/internal/tasks"
 )
@@ -53,15 +53,10 @@ func (s *Server) dispatchGroup(ctx context.Context, groupID uint64) {
 	traceID := queue.NewTraceID()
 
 	for _, j := range jobs {
-		if j.task == tasks.TypeMedia {
-			var p struct {
-				Driver string `json:"driver"`
-			}
-			if len(j.payload) > 0 && json.Unmarshal(j.payload, &p) == nil && p.Driver == "upload" {
-				continue
-			}
+		if tasks.IsUploadMedia(j.task, j.payload) {
+			continue
 		}
-		if err := s.pub.PublishWork(ctx, queue.WorkMessage{
+		orchestrator.PublishPending(ctx, s.pub, s.orch, s.db, queue.WorkMessage{
 			TraceID:     traceID,
 			VideoItemID: j.videoID,
 			TaskType:    j.task,
@@ -69,26 +64,7 @@ func (s *Server) dispatchGroup(ctx context.Context, groupID uint64) {
 			CreatorID:   creatorID,
 			ExternalID:  externalID,
 			PartID:      partID,
-			Stage:       queue.TagForType(j.task),
 			Attempt:     j.attempt,
-		}); err != nil {
-			slog.Error("dispatch publish", "group_id", groupID, "task_id", j.id, "err", err)
-			if s.orch != nil {
-				if ferr := s.orch.FailPendingTask(ctx, j.id, publishFailure(err)); ferr != nil {
-					slog.Error("dispatch mark failed", "group_id", groupID, "task_id", j.id, "err", ferr)
-				}
-			} else if ferr := tasks.FailIfPending(ctx, s.db, j.id, publishFailure(err)); ferr != nil {
-				slog.Error("dispatch mark failed", "group_id", groupID, "task_id", j.id, "err", ferr)
-			}
-		}
+		})
 	}
-}
-
-// publishFailure keeps error_msg readable while preserving the cause.
-func publishFailure(err error) string {
-	msg := "publish_failed: " + err.Error()
-	if len(msg) > 480 {
-		msg = msg[:480]
-	}
-	return msg
 }

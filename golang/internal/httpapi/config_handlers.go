@@ -115,44 +115,50 @@ func (s *Server) getAIConfig(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"configs": out})
 }
 
-// putAIConfig validates, probes and stores one provider config. A masked
-// credential sent back unchanged is restored from the stored value.
-func (s *Server) putAIConfig(c *gin.Context) {
-	short := c.Param("name")
-	key, ok := aiConfigKeys[short]
+func (s *Server) prepareAIConfig(c *gin.Context) (string, json.RawMessage, bool) {
+	key, ok := aiConfigKeys[c.Param("name")]
 	if !ok {
 		fail(c, http.StatusBadRequest, "unknown_config")
-		return
+		return "", nil, false
 	}
 	body, err := c.GetRawData()
 	if err != nil || len(body) == 0 {
 		fail(c, http.StatusBadRequest, "invalid_request")
-		return
+		return "", nil, false
 	}
 	if len(body) > 64<<10 {
 		fail(c, http.StatusRequestEntityTooLarge, "config_too_large")
-		return
+		return "", nil, false
 	}
-
 	ctx := c.Request.Context()
 	existing, err := s.cfg.Get(ctx, key)
 	if err != nil {
 		if !errors.Is(err, db.ErrConfigNotFound) {
 			fail(c, http.StatusInternalServerError, "db_error")
-			return
+			return "", nil, false
 		}
 		existing = nil
 	}
 	merged, err := providers.MergeMasked(body, existing)
 	if err != nil {
 		fail(c, http.StatusBadRequest, "invalid_config")
-		return
+		return "", nil, false
 	}
 	if err := providers.Validate(ctx, key, merged); err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "detail": err.Error()})
+		return "", nil, false
+	}
+	return key, merged, true
+}
+
+// putAIConfig validates, probes and stores one provider config. A masked
+// credential sent back unchanged is restored from the stored value.
+func (s *Server) putAIConfig(c *gin.Context) {
+	key, merged, ok := s.prepareAIConfig(c)
+	if !ok {
 		return
 	}
-	if err := s.cfg.Set(ctx, key, merged); err != nil {
+	if err := s.cfg.Set(c.Request.Context(), key, merged); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
@@ -167,37 +173,8 @@ func (s *Server) putAIConfig(c *gin.Context) {
 // testAIConfig validates and probes a draft without persisting it, so the
 // management UI can test a connection before an admin commits the change.
 func (s *Server) testAIConfig(c *gin.Context) {
-	short := c.Param("name")
-	key, ok := aiConfigKeys[short]
+	key, merged, ok := s.prepareAIConfig(c)
 	if !ok {
-		fail(c, http.StatusBadRequest, "unknown_config")
-		return
-	}
-	body, err := c.GetRawData()
-	if err != nil || len(body) == 0 {
-		fail(c, http.StatusBadRequest, "invalid_request")
-		return
-	}
-	if len(body) > 64<<10 {
-		fail(c, http.StatusRequestEntityTooLarge, "config_too_large")
-		return
-	}
-	ctx := c.Request.Context()
-	existing, err := s.cfg.Get(ctx, key)
-	if err != nil {
-		if !errors.Is(err, db.ErrConfigNotFound) {
-			fail(c, http.StatusInternalServerError, "db_error")
-			return
-		}
-		existing = nil
-	}
-	merged, err := providers.MergeMasked(body, existing)
-	if err != nil {
-		fail(c, http.StatusBadRequest, "invalid_config")
-		return
-	}
-	if err := providers.Validate(ctx, key, merged); err != nil {
-		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "detail": err.Error()})
 		return
 	}
 	masked, err := providers.Mask(merged)

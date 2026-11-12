@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -119,17 +118,7 @@ func main() {
 	// Platform credentials live in sys_config and are read through its 30s cache,
 	// so editing extractor.bilibili takes effect without a restart (§2.3).
 	bilibili := extractor.NewBilibiliDynamic(func() string {
-		raw, err := cfgStore.Get(ctx, "extractor.bilibili")
-		if err != nil {
-			return ""
-		}
-		var m struct {
-			Sessdata string `json:"sessdata"`
-		}
-		if json.Unmarshal(raw, &m) != nil {
-			return ""
-		}
-		return m.Sessdata
+		return cfgStore.String(ctx, "extractor.bilibili", "sessdata", "")
 	})
 	youtube := extractor.NewYouTube(cfg.YtDLP)
 	extractors := extractor.NewRegistry([]extractor.Extractor{bilibili, youtube}, nil)

@@ -2,7 +2,6 @@ package pipeline
 
 import (
 	"context"
-	"encoding/json"
 	"log/slog"
 
 	"upseek/internal/db"
@@ -50,48 +49,22 @@ func ReconcilePending(ctx context.Context, database *db.DB, pub queue.Publisher,
 
 	sent := 0
 	for _, j := range jobs {
-		if j.task == tasks.TypeMedia {
-			var p struct {
-				Driver string `json:"driver"`
-			}
-			if len(j.payload) > 0 && json.Unmarshal(j.payload, &p) == nil && p.Driver == "upload" {
-				continue
-			}
+		if tasks.IsUploadMedia(j.task, j.payload) {
+			continue
 		}
-		if err := pub.PublishWork(ctx, queue.WorkMessage{
-			TraceID:     queue.NewTraceID(),
+		if orchestrator.PublishPending(ctx, pub, orch, database, queue.WorkMessage{
 			VideoItemID: j.videoID,
 			TaskID:      j.id,
 			TaskType:    j.task,
 			CreatorID:   j.creatorID,
 			ExternalID:  j.externalID,
 			PartID:      j.partID,
-			Stage:       queue.TagForType(j.task),
 			Attempt:     j.attempt,
-		}); err != nil {
-			slog.Error("reconcile publish", "task_id", j.id, "err", err)
-			if orch != nil {
-				if ferr := orch.FailPendingTask(ctx, j.id, publishFailure(err)); ferr != nil {
-					slog.Error("reconcile mark failed", "task_id", j.id, "err", ferr)
-				}
-			} else if ferr := tasks.FailIfPending(ctx, database, j.id, publishFailure(err)); ferr != nil {
-				slog.Error("reconcile mark failed", "task_id", j.id, "err", ferr)
-			}
-			continue
+		}) {
+			sent++
 		}
-		sent++
 	}
 	if sent > 0 {
 		slog.Info("reconcile republished", "tasks", sent)
 	}
-}
-
-// publishFailure keeps error_msg readable while preserving the cause; it
-// mirrors the dispatch helper so startup reconciliation leaves the same trace.
-func publishFailure(err error) string {
-	msg := "publish_failed: " + err.Error()
-	if len(msg) > 480 {
-		msg = msg[:480]
-	}
-	return msg
 }

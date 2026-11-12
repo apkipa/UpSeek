@@ -4,6 +4,7 @@ package media
 #cgo pkg-config: libavformat libavcodec libavutil libswscale
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
+#include <libavutil/error.h>
 #include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
 #include <stdlib.h>
@@ -18,11 +19,6 @@ static int64_t format_start(AVFormatContext *f, AVStream *st) {
 	return av_rescale_q(f->start_time, AV_TIME_BASE_Q, st->time_base);
 }
 static AVStream *stream_at(AVFormatContext *f, int idx) { return f->streams[idx]; }
-static const char *err_text(int code) {
-    static char buf[AV_ERROR_MAX_STRING_SIZE];
-    av_strerror(code, buf, sizeof(buf));
-    return buf;
-}
 */
 import "C"
 
@@ -46,12 +42,12 @@ func Probe(path string) (Info, error) {
 
 	var f *C.AVFormatContext
 	if rc := C.avformat_open_input(&f, cpath, nil, nil); rc < 0 {
-		return Info{}, fmt.Errorf("open %s: %s", path, C.GoString(C.err_text(rc)))
+		return Info{}, fmt.Errorf("open %s: %s", path, avErr(int(rc)))
 	}
 	defer C.avformat_close_input(&f)
 
 	if rc := C.avformat_find_stream_info(f, nil); rc < 0 {
-		return Info{}, fmt.Errorf("stream info %s: %s", path, C.GoString(C.err_text(rc)))
+		return Info{}, fmt.Errorf("stream info %s: %s", path, avErr(int(rc)))
 	}
 
 	info := Info{}
@@ -78,21 +74,22 @@ type Decoder struct {
 	stream   C.int
 	timeBase C.AVRational
 	startTS  C.int64_t
+	info     Info
 	frame    *C.AVFrame
 	packet   *C.AVPacket
 
-	grayW, grayH int
-	swsGray      *C.struct_SwsContext
-	grayBuf      *C.uint8_t
+	swsGray *C.struct_SwsContext
+	grayBuf *C.uint8_t
 
 	swsRGB  *C.struct_SwsContext
 	rgbW    int
 	rgbH    int
 	rgbBuf  *C.uint8_t
 	rgbSize C.int
-
-	draining bool
 }
+
+// Info returns container duration and video geometry read when opening the file.
+func (d *Decoder) Info() Info { return d.info }
 
 // OpenDecoder sets up demux + decode for the first video stream.
 func OpenDecoder(path string) (*Decoder, error) {
@@ -101,11 +98,11 @@ func OpenDecoder(path string) (*Decoder, error) {
 
 	var f *C.AVFormatContext
 	if rc := C.avformat_open_input(&f, cpath, nil, nil); rc < 0 {
-		return nil, fmt.Errorf("open: %s", C.GoString(C.err_text(rc)))
+		return nil, fmt.Errorf("open: %s", avErr(int(rc)))
 	}
 	if rc := C.avformat_find_stream_info(f, nil); rc < 0 {
 		C.avformat_close_input(&f)
-		return nil, fmt.Errorf("stream info: %s", C.GoString(C.err_text(rc)))
+		return nil, fmt.Errorf("stream info: %s", avErr(int(rc)))
 	}
 
 	idx := C.av_find_best_stream(f, C.AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
@@ -128,19 +125,24 @@ func OpenDecoder(path string) (*Decoder, error) {
 	if rc := C.avcodec_parameters_to_context(cc, par); rc < 0 {
 		C.avcodec_free_context(&cc)
 		C.avformat_close_input(&f)
-		return nil, fmt.Errorf("params to context: %s", C.GoString(C.err_text(rc)))
+		return nil, fmt.Errorf("params to context: %s", avErr(int(rc)))
 	}
 	if rc := C.avcodec_open2(cc, dec, nil); rc < 0 {
 		C.avcodec_free_context(&cc)
 		C.avformat_close_input(&f)
-		return nil, fmt.Errorf("open codec: %s", C.GoString(C.err_text(rc)))
+		return nil, fmt.Errorf("open codec: %s", avErr(int(rc)))
 	}
 
+	info := Info{Width: int(par.width), Height: int(par.height)}
+	if f.duration > 0 {
+		info.DurationSec = float64(f.duration) / float64(C.AV_TIME_BASE)
+	}
 	d := &Decoder{
 		fmtCtx:   f,
 		codec:    cc,
 		stream:   idx,
 		timeBase: C.stream_tb(st),
+		info:     info,
 		frame:    C.av_frame_alloc(),
 		packet:   C.av_packet_alloc(),
 	}
@@ -170,7 +172,7 @@ func (d *Decoder) Next() (float64, []byte, bool, error) {
 			return 0, nil, false, nil
 		}
 		if rc != C.err_eagain() {
-			return 0, nil, false, fmt.Errorf("decode: %s", C.GoString(C.err_text(rc)))
+			return 0, nil, false, fmt.Errorf("decode: %s", avErr(int(rc)))
 		}
 
 		for {
@@ -181,7 +183,7 @@ func (d *Decoder) Next() (float64, []byte, bool, error) {
 			if d.packet.stream_index == d.stream {
 				if rc := C.avcodec_send_packet(d.codec, d.packet); rc < 0 && rc != C.err_eagain() {
 					C.av_packet_unref(d.packet)
-					return 0, nil, false, fmt.Errorf("send packet: %s", C.GoString(C.err_text(rc)))
+					return 0, nil, false, fmt.Errorf("send packet: %s", avErr(int(rc)))
 				}
 				C.av_packet_unref(d.packet)
 				break
@@ -224,7 +226,6 @@ func (d *Decoder) grayOf(frame *C.AVFrame) ([]byte, error) {
 			return nil, errors.New("sws gray context")
 		}
 		d.grayBuf = (*C.uint8_t)(C.av_malloc(graySize * graySize))
-		d.grayW, d.grayH = graySize, graySize
 	}
 	dst := []*C.uint8_t{d.grayBuf}
 	dstStride := []C.int{C.int(graySize)}
@@ -259,3 +260,13 @@ func (d *Decoder) Close() {
 }
 
 const graySize = 64
+
+func avErr(code int) string {
+	var buf [C.AV_ERROR_MAX_STRING_SIZE]byte
+	C.av_strerror(C.int(code), (*C.char)(unsafe.Pointer(&buf[0])), C.size_t(len(buf)))
+	n := 0
+	for n < len(buf) && buf[n] != 0 {
+		n++
+	}
+	return string(buf[:n])
+}

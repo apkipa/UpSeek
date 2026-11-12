@@ -3,9 +3,6 @@ package media
 /*
 #cgo pkg-config: libavformat libavcodec libavutil
 #include <libavformat/avformat.h>
-#include <libavutil/error.h>
-
-static void seg_err_text(int code, char *buf, int n) { av_strerror(code, buf, n); }
 static int seg_audio_stream(AVFormatContext *f) {
     return av_find_best_stream(f, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
 }
@@ -34,6 +31,10 @@ import (
 // into outPath with timestamps rebased to zero. ASR uses it to hand one
 // audio/mp4 segment to the inference service (DESIGN_v2 6.3 seg_{idx}.m4s).
 func RemuxSegment(inPath, outPath string, startMs, endMs int64) error {
+	return remuxAudioRange(inPath, outPath, startMs, endMs, true)
+}
+
+func remuxAudioRange(inPath, outPath string, startMs, endMs int64, windowed bool) error {
 	cin := C.CString(inPath)
 	defer C.free(unsafe.Pointer(cin))
 	cout := C.CString(outPath)
@@ -41,28 +42,31 @@ func RemuxSegment(inPath, outPath string, startMs, endMs int64) error {
 
 	var in *C.AVFormatContext
 	if rc := C.avformat_open_input(&in, cin, nil, nil); rc < 0 {
-		return fmt.Errorf("open: %s", segErr(rc))
+		return fmt.Errorf("open: %s", avErr(int(rc)))
 	}
 	defer C.avformat_close_input(&in)
 	if rc := C.avformat_find_stream_info(in, nil); rc < 0 {
-		return fmt.Errorf("stream info: %s", segErr(rc))
+		return fmt.Errorf("stream info: %s", avErr(int(rc)))
 	}
 	idx := C.seg_audio_stream(in)
 	if idx < 0 {
 		return ErrNoAudio
 	}
 	ist := C.seg_stream(in, idx)
-	startTS := C.seg_rescale(C.int64_t(startMs), ist.time_base)
-	endTS := C.seg_rescale(C.int64_t(endMs), ist.time_base)
-	if startTS > 0 {
-		if rc := C.av_seek_frame(in, idx, startTS, C.AVSEEK_FLAG_BACKWARD); rc < 0 {
-			return fmt.Errorf("seek: %s", segErr(rc))
+	var startTS, endTS C.int64_t
+	if windowed {
+		startTS = C.seg_rescale(C.int64_t(startMs), ist.time_base)
+		endTS = C.seg_rescale(C.int64_t(endMs), ist.time_base)
+		if startTS > 0 {
+			if rc := C.av_seek_frame(in, idx, startTS, C.AVSEEK_FLAG_BACKWARD); rc < 0 {
+				return fmt.Errorf("seek: %s", avErr(int(rc)))
+			}
 		}
 	}
 
 	var out *C.AVFormatContext
 	if rc := C.avformat_alloc_output_context2(&out, nil, nil, cout); rc < 0 || out == nil {
-		return fmt.Errorf("output context: %s", segErr(rc))
+		return fmt.Errorf("output context: %s", avErr(int(rc)))
 	}
 	defer C.avformat_free_context(out)
 
@@ -71,19 +75,19 @@ func RemuxSegment(inPath, outPath string, startMs, endMs int64) error {
 		return errors.New("new stream")
 	}
 	if rc := C.seg_copy_par(ost.codecpar, ist.codecpar); rc < 0 {
-		return fmt.Errorf("copy params: %s", segErr(rc))
+		return fmt.Errorf("copy params: %s", avErr(int(rc)))
 	}
 	ost.codecpar.codec_tag = 0
 	ost.time_base = ist.time_base
 
 	if out.oformat.flags&C.AVFMT_NOFILE == 0 {
 		if rc := C.avio_open(&out.pb, cout, C.AVIO_FLAG_WRITE); rc < 0 {
-			return fmt.Errorf("open output: %s", segErr(rc))
+			return fmt.Errorf("open output: %s", avErr(int(rc)))
 		}
 		defer C.avio_closep(&out.pb)
 	}
 	if rc := C.avformat_write_header(out, nil); rc < 0 {
-		return fmt.Errorf("write header: %s", segErr(rc))
+		return fmt.Errorf("write header: %s", avErr(int(rc)))
 	}
 
 	pkt := C.av_packet_alloc()
@@ -102,23 +106,25 @@ func RemuxSegment(inPath, outPath string, startMs, endMs int64) error {
 			C.av_packet_unref(pkt)
 			continue
 		}
-		ts := C.seg_pts(pkt)
-		if ts == nopts {
-			ts = C.seg_dts(pkt)
-		}
-		dur := C.seg_duration(pkt)
-		if ts != nopts && endTS > startTS && ts >= endTS {
-			C.av_packet_unref(pkt)
-			break
-		}
-		if ts != nopts && dur > 0 && ts+dur <= startTS {
-			C.av_packet_unref(pkt)
-			continue
+		if windowed {
+			ts := C.seg_pts(pkt)
+			if ts == nopts {
+				ts = C.seg_dts(pkt)
+			}
+			dur := C.seg_duration(pkt)
+			if ts != nopts && endTS > startTS && ts >= endTS {
+				C.av_packet_unref(pkt)
+				break
+			}
+			if ts != nopts && dur > 0 && ts+dur <= startTS {
+				C.av_packet_unref(pkt)
+				continue
+			}
 		}
 		C.av_packet_rescale_ts(pkt, ist.time_base, ost.time_base)
-		pts := C.seg_pts(pkt)
-		dts := C.seg_dts(pkt)
-		if startTS > 0 {
+		if windowed && startTS > 0 {
+			pts := C.seg_pts(pkt)
+			dts := C.seg_dts(pkt)
 			if pts != nopts {
 				pts -= startTS
 				if pts < 0 {
@@ -131,31 +137,23 @@ func RemuxSegment(inPath, outPath string, startMs, endMs int64) error {
 					dts = 0
 				}
 			}
+			C.seg_set_ts(pkt, pts, dts)
+		} else {
+			pkt.pos = -1
 		}
-		C.seg_set_ts(pkt, pts, dts)
 		pkt.stream_index = ost.index
 		if rc := C.av_interleaved_write_frame(out, pkt); rc < 0 {
 			C.av_packet_unref(pkt)
-			return fmt.Errorf("write frame: %s", segErr(rc))
+			return fmt.Errorf("write frame: %s", avErr(int(rc)))
 		}
 		written++
 		C.av_packet_unref(pkt)
 	}
-	if written == 0 {
+	if windowed && written == 0 {
 		return ErrNoAudio
 	}
 	if rc := C.av_write_trailer(out); rc < 0 {
-		return fmt.Errorf("write trailer: %s", segErr(rc))
+		return fmt.Errorf("write trailer: %s", avErr(int(rc)))
 	}
 	return nil
-}
-
-func segErr(code C.int) string {
-	buf := make([]byte, 256)
-	C.seg_err_text(code, (*C.char)(unsafe.Pointer(&buf[0])), C.int(len(buf)))
-	n := 0
-	for n < len(buf) && buf[n] != 0 {
-		n++
-	}
-	return string(buf[:n])
 }

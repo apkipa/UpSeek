@@ -174,46 +174,26 @@ func (s *Service) groups(ctx context.Context, terms []string, f Filters) ([]subt
 // attachMeta fills one page with video rows; videos deleted since the list was
 // cached drop out.
 func (s *Service) attachMeta(ctx context.Context, groups []subtitleGroup) ([]VideoResult, error) {
-	if len(groups) == 0 {
-		return []VideoResult{}, nil
-	}
-	ids := make([]uint64, 0, len(groups))
-	for _, g := range groups {
-		ids = append(ids, g.VideoItemID)
-	}
-	videos, err := s.loadVideos(ctx, ids, Filters{})
-	if err != nil {
-		return nil, err
-	}
-	items := make([]VideoResult, 0, len(groups))
-	for _, g := range groups {
-		v, ok := videos[g.VideoItemID]
-		if !ok {
-			continue
-		}
-		hits := make([]HitView, len(g.Hits))
-		copy(hits, g.Hits)
-		for i := range hits {
-			hits[i].JumpURL = extractor.RenderURL(v.platform, v.externalID, v.pageNo, v.sourceURL, int(hits[i].StartSec))
-		}
-		var mediaVer *uint64
-		if v.mediaVer.Valid {
-			ver := uint64(v.mediaVer.Int64)
-			mediaVer = &ver
-		}
-		items = append(items, VideoResult{
-			VideoItemID: g.VideoItemID,
-			Title:       v.title,
-			CreatorName: v.creator,
-			Platform:    v.platform,
-			CoverKey:    v.coverKey,
-			SourceURL:   v.sourceURL,
-			MediaVer:    mediaVer,
-			Score:       g.Score,
-			Hits:        hits,
+	return attachVideoMeta(ctx, s.db, groups,
+		func(g subtitleGroup) uint64 { return g.VideoItemID },
+		func(g subtitleGroup, v videoRow, mediaVer *uint64) VideoResult {
+			hits := make([]HitView, len(g.Hits))
+			copy(hits, g.Hits)
+			for i := range hits {
+				hits[i].JumpURL = extractor.RenderURL(v.platform, v.externalID, v.pageNo, v.sourceURL, int(hits[i].StartSec))
+			}
+			return VideoResult{
+				VideoItemID: g.VideoItemID,
+				Title:       v.title,
+				CreatorName: v.creator,
+				Platform:    v.platform,
+				CoverKey:    v.coverKey,
+				SourceURL:   v.sourceURL,
+				MediaVer:    mediaVer,
+				Score:       g.Score,
+				Hits:        hits,
+			}
 		})
-	}
-	return items, nil
 }
 
 func (s *Service) cacheKey(terms []string, f Filters) string {
@@ -611,16 +591,31 @@ func (s *Service) newReader() (index.IndexReader, error) {
 }
 
 func (s *Service) idfFunc(ctx context.Context, reader index.IndexReader) IDFFunc {
+	total, _ := reader.DocCount()
+	fields := [...]string{"", "g1", "g2", "g3"}
+	type key struct {
+		term string
+		n    int
+	}
+	memo := make(map[key]float64, 64)
 	return func(term string, n int) float64 {
-		field := fmt.Sprintf("g%d", n)
-		tfr, err := reader.TermFieldReader(ctx, []byte(term), field, false, false, false)
+		if n < 1 || n > 3 {
+			return 0
+		}
+		k := key{term: term, n: n}
+		if v, ok := memo[k]; ok {
+			return v
+		}
+		tfr, err := reader.TermFieldReader(ctx, []byte(term), fields[n], false, false, false)
 		if err != nil {
+			memo[k] = 0
 			return 0
 		}
 		df := tfr.Count()
 		_ = tfr.Close()
-		total, _ := reader.DocCount()
-		return math.Log(1 + float64(total)/(float64(df)+1))
+		v := math.Log(1 + float64(total)/(float64(df)+1))
+		memo[k] = v
+		return v
 	}
 }
 

@@ -2,10 +2,12 @@
 import { computed, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
 import { ArrowLeft, RefreshCw, Copy, Sparkles, Search as SearchIcon, Ban, RotateCcw, Wand2, Trash2, X, LoaderCircle, Captions, AudioLines, ScanSearch, Gauge, ExternalLink, Clock3, CalendarDays, Film, Images, TextSearch, Play, UserRound } from '@lucide/vue'
 import { api, fmtSeconds, type Snapshot, type SubtitleHit, type Video, type VisualHit } from '../api'
+import VideoCover from '../components/VideoCover.vue'
 import { fmtDay } from '../dates'
 import { friendlyError } from '../errors'
 import { toast } from '../toast'
 import { confirmDialog } from '../dialog'
+import { highlightParts, ingestModeText, type HighlightParts } from '../videoMeta'
 
 const props = defineProps<{ id: number; role?: string }>()
 const emit = defineEmits<{ back: []; deleted: []; openCreator: [id: number] }>()
@@ -17,7 +19,8 @@ const stale = ref(false)
 const error = ref('')
 const busy = ref(false)
 const query = ref('')
-const hits = ref<SubtitleHit[]>([])
+type RenderedSubtitleHit = SubtitleHit & { hl: HighlightParts }
+const hits = ref<RenderedSubtitleHit[]>([])
 const visualHits = ref<VisualHit[]>([])
 const searchedVisual = ref(false)
 const inVideoTrack = ref('')
@@ -39,7 +42,6 @@ watch(
 const searched = ref(false)
 const isAdmin = computed(() => props.role === 'ADMIN')
 const canWrite = computed(() => props.role === 'MEMBER' || props.role === 'ADMIN')
-const coverBroken = ref(false)
 const sseState = ref<'connecting' | 'live' | 'retrying' | 'closed'>('connecting')
 const retryCount = ref(0)
 
@@ -184,8 +186,6 @@ watch(
   async (ver) => {
     if (ver !== video.value?.media_ver) {
       try {
-        // A redo can replace the cover object; let the new URL be attempted.
-        coverBroken.value = false
         video.value = await api.video(props.id)
       } catch {
         // keep the previous row
@@ -218,7 +218,6 @@ async function refreshSnapshotFromREST() {
 
 async function loadAll() {
   const id = props.id
-  coverBroken.value = false
   try {
     const v = await api.video(id)
     if (id !== props.id) return
@@ -439,7 +438,7 @@ async function searchInside() {
       track: inVideoTrack.value || undefined,
     })
     if (id !== props.id) return
-    hits.value = res.items.flatMap((v) => v.hits)
+    hits.value = res.items.flatMap((v) => v.hits.map((h) => ({ ...h, hl: highlightParts(h) })))
     visualHits.value = []
     searched.value = true
     searchedVisual.value = false
@@ -482,18 +481,6 @@ async function searchInsideVisual() {
     error.value = friendlyError(e)
   } finally {
     if (id === props.id) busy.value = false
-  }
-}
-
-// Go returns rune offsets; slice by code points so CJK/emoji stay aligned.
-function highlight(h: SubtitleHit) {
-  const chars = Array.from(h.snippet ?? '')
-  const a = Math.max(0, Math.min(h.hl_start ?? 0, chars.length))
-  const b = Math.max(a, Math.min(h.hl_end ?? 0, chars.length))
-  return {
-    before: chars.slice(0, a).join(''),
-    mark: chars.slice(a, b).join(''),
-    after: chars.slice(b).join(''),
   }
 }
 
@@ -552,12 +539,6 @@ function taskIcon(type: string): Component {
   }
 }
 
-function ingestLabel(mode: string): string {
-  if (mode === 'FILE_UPLOAD') return '本地上传'
-  if (mode === 'URL_FETCH') return '链接抓取'
-  return mode
-}
-
 // The two retrieval tracks open independently once their own artifacts settle
 // (§1.2): subtitle needs INDEX DONE plus both source verdicts, visual needs a
 // positive generation. Controls stay hidden until then instead of failing at
@@ -583,8 +564,7 @@ function jump(url: string | undefined) {
 
     <section v-if="video" class="card head">
       <div v-if="video.cover_key" class="cover-wrap">
-        <img v-if="!coverBroken" class="cover" :src="api.cover(video.id, video.media_ver ?? 0)" :alt="video.title" @error="coverBroken = true" />
-        <div v-else class="cover placeholder">封面暂不可用</div>
+        <VideoCover :id="video.id" :ver="video.media_ver" :alt="video.title" />
       </div>
       <div class="title-row">
         <span class="icon-tile"><Film :size="18" /></span>
@@ -597,7 +577,7 @@ function jump(url: string | undefined) {
           <a v-if="video.creator_space_url" :href="video.creator_space_url" target="_blank" rel="noreferrer" class="creator-external" aria-label="打开创作者平台主页" title="打开创作者平台主页"><ExternalLink :size="12" /></a>
         </span>
         <span class="meta-item"><Clock3 :size="13" />{{ fmtSeconds(video.duration_sec) }}</span>
-        <span class="meta-item">{{ video.ingest_mode === 'FILE_UPLOAD' ? '本地上传' : video.ingest_mode === 'URL_FETCH' ? '链接抓取' : ingestLabel(video.ingest_mode) }}</span>
+        <span class="meta-item">{{ ingestModeText(video.ingest_mode) }}</span>
         <span v-if="video.pub_time" class="meta-item"><CalendarDays :size="13" />{{ fmtDay(video.pub_time) }}</span>
         <a v-if="video.source_url" :href="video.source_url" target="_blank" rel="noreferrer" class="src"><ExternalLink :size="13" />原片</a>
       </p>
@@ -681,7 +661,7 @@ function jump(url: string | undefined) {
           <span v-else>{{ fmtSeconds(h.start_sec) }} - {{ fmtSeconds(h.end_sec) }}</span>
           <span class="badge"><component :is="h.track === 'asr' ? AudioLines : Captions" :size="13" />{{ h.track === 'asr' ? 'ASR' : 'CC' }}{{ h.spk ? ' · ' + h.spk : '' }}</span>
           <span class="score"><Gauge :size="13" />{{ h.score.toFixed(3) }}</span>
-          <p>{{ highlight(h).before }}<mark>{{ highlight(h).mark }}</mark>{{ highlight(h).after }}</p>
+          <p>{{ h.hl.before }}<mark>{{ h.hl.mark }}</mark>{{ h.hl.after }}</p>
         </li>
       </ul>
       <ul class="hits">
@@ -729,8 +709,6 @@ function jump(url: string | undefined) {
   border-radius: 10px; overflow: hidden; border: 1px solid var(--line);
   box-shadow: var(--shadow); position: relative; z-index: 1;
 }
-.cover-wrap .cover { width: 100%; height: 100%; object-fit: cover; display: block; }
-.cover-wrap .placeholder { display: grid; place-items: center; height: 100%; color: var(--muted); font-size: 12px; background: var(--cover-bg); }
 .meta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 12px; position: relative; z-index: 1; }
 .meta-item { display: inline-flex; align-items: center; gap: 4px; }
 .meta-item svg { color: var(--muted); }
@@ -747,7 +725,7 @@ function jump(url: string | undefined) {
 .sec-head h3, section > h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; font-size: 15px; }
 .sec-icon {
   display: inline-grid; place-items: center; width: 26px; height: 26px;
-  border-radius: 8px; color: #becbff; background: var(--accent-soft); border: 1px solid rgba(124, 150, 255, .16);
+  border-radius: 8px; color: var(--accent); background: var(--accent-soft); border: 1px solid rgba(124, 150, 255, .16);
 }
 .tasks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; position: relative; z-index: 1; }
 .task-progress { font-style: normal; margin-left: 2px; opacity: .78; font-variant-numeric: tabular-nums; }
@@ -772,7 +750,7 @@ function jump(url: string | undefined) {
   padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px;
   background: rgba(255, 255, 255, .014);
 }
-.hits li > p { flex-basis: 100%; margin: 2px 0 0; color: #c6d0e2; font-size: 13px; line-height: 1.65; }
+.hits li > p { flex-basis: 100%; margin: 2px 0 0; color: var(--text-soft); font-size: 13px; line-height: 1.65; }
 .hits a { display: inline-flex; align-items: center; gap: 4px; color: var(--accent); text-decoration: none; font-variant-numeric: tabular-nums; font-size: 12px; }
 .score {
   display: inline-flex; align-items: center; gap: 4px;
@@ -781,13 +759,13 @@ function jump(url: string | undefined) {
   padding: 2px 7px; border-radius: 999px;
 }
 .warn {
-  color: #f5d28f; font-size: 12.5px; line-height: 1.6;
+  color: var(--warn); font-size: 12.5px; line-height: 1.6;
   background: rgba(242, 193, 92, .07); border: 1px solid rgba(242, 193, 92, .18);
   border-radius: 9px; padding: 9px 11px;
 }
 mark { background: rgba(124, 150, 255, .3); color: inherit; border-radius: 2px; padding: 0 1px; }
 .error {
-  color: #ffb3bc; font-size: 13px;
+  color: var(--err); font-size: 13px;
   background: rgba(255, 122, 138, .07); border: 1px solid rgba(255, 122, 138, .18);
   border-radius: 10px; padding: 10px 12px;
 }

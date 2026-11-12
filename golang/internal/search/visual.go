@@ -351,46 +351,26 @@ func (s *VisualService) groups(ctx context.Context, key, space string, vec []flo
 // attachMeta fills the page with video rows; videos deleted since the cached
 // list was written simply drop out.
 func (s *VisualService) attachMeta(ctx context.Context, groups []visualGroup) ([]VisualVideo, error) {
-	if len(groups) == 0 {
-		return []VisualVideo{}, nil
-	}
-	ids := make([]uint64, 0, len(groups))
-	for _, g := range groups {
-		ids = append(ids, g.VideoItemID)
-	}
-	rows, err := s.loadVideoRows(ctx, ids)
-	if err != nil {
-		return nil, err
-	}
-	items := make([]VisualVideo, 0, len(groups))
-	for _, g := range groups {
-		row, ok := rows[g.VideoItemID]
-		if !ok {
-			continue
-		}
-		hits := make([]VisualHit, len(g.Hits))
-		copy(hits, g.Hits)
-		for i := range hits {
-			hits[i].JumpURL = extractor.RenderURL(row.platform, row.externalID, row.pageNo, row.sourceURL, int(hits[i].RepSec))
-		}
-		var mediaVer *uint64
-		if row.mediaVer.Valid {
-			ver := uint64(row.mediaVer.Int64)
-			mediaVer = &ver
-		}
-		items = append(items, VisualVideo{
-			VideoItemID: g.VideoItemID,
-			Title:       row.title,
-			CreatorName: row.creator,
-			Platform:    row.platform,
-			CoverKey:    row.coverKey,
-			SourceURL:   row.sourceURL,
-			MediaVer:    mediaVer,
-			Score:       g.Score,
-			Hits:        hits,
+	return attachVideoMeta(ctx, s.db, groups,
+		func(g visualGroup) uint64 { return g.VideoItemID },
+		func(g visualGroup, row videoRow, mediaVer *uint64) VisualVideo {
+			hits := make([]VisualHit, len(g.Hits))
+			copy(hits, g.Hits)
+			for i := range hits {
+				hits[i].JumpURL = extractor.RenderURL(row.platform, row.externalID, row.pageNo, row.sourceURL, int(hits[i].RepSec))
+			}
+			return VisualVideo{
+				VideoItemID: g.VideoItemID,
+				Title:       row.title,
+				CreatorName: row.creator,
+				Platform:    row.platform,
+				CoverKey:    row.coverKey,
+				SourceURL:   row.sourceURL,
+				MediaVer:    mediaVer,
+				Score:       g.Score,
+				Hits:        hits,
+			}
 		})
-	}
-	return items, nil
 }
 
 // cachedEmbedding keeps the query vector for 24h and collapses concurrent

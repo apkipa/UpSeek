@@ -8,7 +8,7 @@
 |---|---|---|
 | Docker + Compose v2 | 近期版本 | 中间件 |
 | Go | 1.27+（见 `golang/go.mod`） | 后端 |
-| cgo 开发库 | `libavformat-dev`、`libavcodec-dev`、`libavutil-dev`、`libswresample-dev`、`libwebp-dev`，且 `pkg-config` 可见 | 抽帧、转码、WebP 编码 |
+| cgo 开发库 | `libavformat-dev`、`libavcodec-dev`、`libavutil-dev`、`libswscale-dev`、`libwebp-dev`，且 `pkg-config` 可见 | 抽帧、缩放、WebP 编码 |
 | Node.js + npm | 22.x（本仓库按 v22 验证） | 前端 |
 | `yt-dlp` | 任意近期版本（YouTube 提取器依赖，可用 `ytdlp` 或 `UPSEEK_YTDLP` 指定路径） | 平台抓取 |
 | Python + uv | 3.12+（见 `python/pyproject.toml`） | 推理服务，可后补 |

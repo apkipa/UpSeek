@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 
 	"upseek/internal/tasks"
 )
@@ -24,15 +23,5 @@ func (s *Server) dagNodes(ctx context.Context, mediaPayload any) []tasks.Node {
 }
 
 func (s *Server) summaryAuto(ctx context.Context) bool {
-	raw, err := s.cfg.Get(ctx, "summary.auto")
-	if err != nil {
-		return false
-	}
-	var m struct {
-		Enabled bool `json:"enabled"`
-	}
-	if json.Unmarshal(raw, &m) != nil {
-		return false
-	}
-	return m.Enabled
+	return s.cfg.Bool(ctx, "summary.auto", "enabled", false)
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"upseek/internal/retry"
@@ -26,7 +27,7 @@ type ASRClient struct {
 }
 
 func NewASR(base string) *ASRClient {
-	return &ASRClient{base: base, hc: &http.Client{Timeout: 30 * time.Minute}}
+	return &ASRClient{base: strings.TrimRight(base, "/"), hc: &http.Client{Timeout: 30 * time.Minute}}
 }
 
 // Transcribe sends one audio object to the stateless service. A 4xx is terminal
@@ -53,7 +54,7 @@ func (c *ASRClient) Transcribe(ctx context.Context, audioURL string, hotwords []
 
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		return nil, retry.After(fmt.Errorf("asr status %d: %s", resp.StatusCode, string(raw)), retryAfter(resp))
+		return nil, retry.After(fmt.Errorf("asr status %d: %s", resp.StatusCode, string(raw)), retry.HeaderAfter(resp))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("asr status %d: %s", resp.StatusCode, string(raw))

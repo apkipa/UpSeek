@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 
@@ -28,12 +27,7 @@ func (s *Server) deleteVideo(c *gin.Context) {
 		return
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := tasks.LockVideo(ctx, tx, videoID); err != nil {
-		if errors.Is(err, tasks.ErrVideoNotFound) {
-			fail(c, http.StatusNotFound, "not_found")
-		} else {
-			fail(c, http.StatusInternalServerError, "db_error")
-		}
+	if !s.lockVideoOrFail(c, tx, videoID) {
 		return
 	}
 

@@ -3,10 +3,12 @@ package retention
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log/slog"
 	"time"
 
 	"upseek/internal/db"
+	"upseek/internal/tasks"
 )
 
 // Retention windows used when task.retention has no stored value. The
@@ -93,34 +95,89 @@ func Cleanup(ctx context.Context, db *sql.DB, doneDays, failedDays int) (int, er
 
 	removed := 0
 	for _, g := range stale {
-		ids, err := memberIDs(ctx, db, g.groupID)
+		cutoff := cutoffFor(now, doneDays)
+		if g.failed > 0 {
+			cutoff = cutoffFor(now, failedDays)
+		}
+		ok, err := deleteExpiredGroup(ctx, db, g.groupID, cutoff)
 		if err != nil {
 			return removed, err
 		}
-		if len(ids) == 0 {
-			continue
+		if ok {
+			removed++
 		}
-		if _, err := db.ExecContext(ctx, "DELETE FROM video_task WHERE group_id = ?", g.groupID); err != nil {
-			return removed, err
-		}
-		removed++
 	}
 	return removed, nil
 }
 
-func memberIDs(ctx context.Context, db *sql.DB, groupID uint64) ([]uint64, error) {
-	rows, err := db.QueryContext(ctx, "SELECT id FROM video_task WHERE group_id = ?", groupID)
+func cutoffFor(now time.Time, days int) time.Time {
+	if days <= 0 {
+		return now
+	}
+	return now.AddDate(0, 0, -days)
+}
+
+// deleteExpiredGroup follows the same video_item -> video_task lock order as
+// close/retry/deleteTaskGroup so a concurrent retry cannot revive half a group
+// while retention deletes the rest (§3.1 ⑧).
+func deleteExpiredGroup(ctx context.Context, db *sql.DB, groupID uint64, cutoff time.Time) (bool, error) {
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	defer func() { _ = rows.Close() }()
-	var out []uint64
-	for rows.Next() {
-		var id uint64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
+	defer func() { _ = tx.Rollback() }()
+
+	var videoID uint64
+	if err := tx.QueryRowContext(ctx,
+		"SELECT video_item_id FROM video_task WHERE group_id = ? LIMIT 1", groupID).Scan(&videoID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
 		}
-		out = append(out, id)
+		return false, err
 	}
-	return out, rows.Err()
+	if err := tasks.LockVideo(ctx, tx, videoID); err != nil && !errors.Is(err, tasks.ErrVideoNotFound) {
+		return false, err
+	}
+
+	rows, err := tx.QueryContext(ctx,
+		"SELECT status, updated_at FROM video_task WHERE group_id = ? FOR UPDATE", groupID)
+	if err != nil {
+		return false, err
+	}
+	count := 0
+	var latest time.Time
+	eligible := true
+	for rows.Next() {
+		var (
+			status string
+			upd    time.Time
+		)
+		if err := rows.Scan(&status, &upd); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		count++
+		if !tasks.IsTerminal(status) {
+			eligible = false
+		}
+		if upd.After(latest) {
+			latest = upd
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	_ = rows.Close()
+
+	if count == 0 || !eligible || !latest.Before(cutoff) {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM video_task WHERE group_id = ?", groupID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }

@@ -11,7 +11,6 @@ import (
 	"math"
 	"math/rand"
 	"net/http"
-	"strconv"
 	"time"
 
 	"upseek/internal/retry"
@@ -48,37 +47,34 @@ type HTTPEmbedder struct {
 // NewHTTPEmbedder builds an OpenAI-compatible encoder. driver selects the
 // provider-specific request fields (bailian needs enable_fusion, §4.1).
 func NewHTTPEmbedder(base, model string, dim int, key, driver string) *HTTPEmbedder {
-	return &HTTPEmbedder{base: base, model: model, dim: dim, key: key, driver: driver, hc: &http.Client{Timeout: 10 * time.Minute}}
+	return &HTTPEmbedder{base: OpenAIBaseURL(base), model: model, dim: dim, key: key, driver: driver, hc: &http.Client{Timeout: 10 * time.Minute}}
 }
 
 func (e *HTTPEmbedder) Dimension() int { return e.dim }
 
 func (e *HTTPEmbedder) EmbedImages(ctx context.Context, urls []string) ([][]float32, error) {
+	if len(urls) == 0 {
+		return nil, nil
+	}
 	input := make([]map[string]string, 0, len(urls))
 	for _, u := range urls {
 		input = append(input, map[string]string{"image": u, "text": DocumentInstruction})
 	}
-	return e.call(ctx, input, e.fusion(false))
+	return e.call(ctx, input, len(urls), e.fusion(false))
 }
 
 func (e *HTTPEmbedder) EmbedImage(ctx context.Context, image, instruction string) ([]float32, error) {
-	vecs, err := e.call(ctx, []map[string]string{{"image": image, "text": instruction}}, e.fusion(true))
+	vecs, err := e.call(ctx, []map[string]string{{"image": image, "text": instruction}}, 1, e.fusion(true))
 	if err != nil {
 		return nil, err
-	}
-	if len(vecs) != 1 {
-		return nil, fmt.Errorf("expected one embedding, got %d", len(vecs))
 	}
 	return vecs[0], nil
 }
 
 func (e *HTTPEmbedder) EmbedText(ctx context.Context, text string) ([]float32, error) {
-	vecs, err := e.call(ctx, text, e.fusion(true))
+	vecs, err := e.call(ctx, text, 1, e.fusion(true))
 	if err != nil {
 		return nil, err
-	}
-	if len(vecs) != 1 {
-		return nil, fmt.Errorf("expected one embedding, got %d", len(vecs))
 	}
 	return vecs[0], nil
 }
@@ -93,7 +89,7 @@ func (e *HTTPEmbedder) fusion(query bool) *bool {
 	return &v
 }
 
-func (e *HTTPEmbedder) call(ctx context.Context, input any, fusion *bool) ([][]float32, error) {
+func (e *HTTPEmbedder) call(ctx context.Context, input any, want int, fusion *bool) ([][]float32, error) {
 	if err := embedLimiter.Wait(ctx); err != nil {
 		return nil, err
 	}
@@ -110,7 +106,7 @@ func (e *HTTPEmbedder) call(ctx context.Context, input any, fusion *bool) ([][]f
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.base+"/v1/embeddings", bytes.NewReader(rawBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.base+"/embeddings", bytes.NewReader(rawBody))
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +121,7 @@ func (e *HTTPEmbedder) call(ctx context.Context, input any, fusion *bool) ([][]f
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, retry.After(fmt.Errorf("embeddings: 429 %s", string(raw[:min(len(raw), 300)])), retryAfter(resp))
+		return nil, retry.After(fmt.Errorf("embeddings: 429 %s", string(raw[:min(len(raw), 300)])), retry.HeaderAfter(resp))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("embeddings: %d %s", resp.StatusCode, string(raw[:min(len(raw), 300)]))
@@ -139,8 +135,19 @@ func (e *HTTPEmbedder) call(ctx context.Context, input any, fusion *bool) ([][]f
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}
-	vecs := make([][]float32, len(out.Data))
+	if len(out.Data) != want {
+		return nil, fmt.Errorf("embeddings: got %d items, want %d", len(out.Data), want)
+	}
+	vecs := make([][]float32, want)
+	seen := make([]bool, want)
 	for _, d := range out.Data {
+		if d.Index < 0 || d.Index >= len(vecs) {
+			return nil, fmt.Errorf("embeddings: index %d out of range [0, %d)", d.Index, len(vecs))
+		}
+		if seen[d.Index] {
+			return nil, fmt.Errorf("embeddings: duplicate index %d", d.Index)
+		}
+		seen[d.Index] = true
 		vecs[d.Index] = d.Embedding
 	}
 	return vecs, nil
@@ -186,21 +193,4 @@ func (s *StubEmbedder) vector(seed string) []float32 {
 		v[i] = float32(float64(v[i]) / norm)
 	}
 	return v
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-// retryAfter honours the server's Retry-After seconds, defaulting to 30s.
-func retryAfter(resp *http.Response) time.Duration {
-	if v := resp.Header.Get("Retry-After"); v != "" {
-		if sec, err := strconv.Atoi(v); err == nil && sec > 0 {
-			return time.Duration(sec) * time.Second
-		}
-	}
-	return 0
 }

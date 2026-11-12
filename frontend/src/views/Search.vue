@@ -4,7 +4,9 @@ import { api, fmtSeconds, type SubtitleHit, type SubtitleVideo, type VisualVideo
 import { friendlyError } from '../errors'
 import SearchFilterDrawer, { type SearchFilterState } from '../components/SearchFilterDrawer.vue'
 import Pager from '../components/Pager.vue'
+import ToggleSwitch from '../components/ToggleSwitch.vue'
 import { dayEndUnix, dayStartUnix } from '../dates'
+import { highlightParts, type HighlightParts } from '../videoMeta'
 import { Search as SearchIcon, Captions, AudioLines, ScanSearch, ImagePlus, History, X, LoaderCircle, Gauge, Inbox, SlidersHorizontal } from '@lucide/vue'
 
 const emit = defineEmits<{ openCreator: [id: number]; open: [id: number] }>()
@@ -13,7 +15,9 @@ const mode = ref<'subtitle' | 'visual'>('subtitle')
 const query = ref('')
 const busy = ref(false)
 const error = ref('')
-const subtitleHits = ref<SubtitleVideo[]>([])
+type RenderedSubtitleHit = SubtitleHit & { hl: HighlightParts }
+type RenderedSubtitleVideo = Omit<SubtitleVideo, 'hits'> & { hits: RenderedSubtitleHit[] }
+const subtitleHits = ref<RenderedSubtitleVideo[]>([])
 const visualHits = ref<VisualVideo[]>([])
 const searched = ref(false)
 const page = ref(1)
@@ -226,7 +230,10 @@ async function run(target = 1) {
     } else {
       const res = await api.searchSubtitle(query.value, target, buildFilters())
       if (seq !== runSeq) return
-      subtitleHits.value = res.items
+      subtitleHits.value = res.items.map((v) => ({
+        ...v,
+        hits: v.hits.map((h) => ({ ...h, hl: highlightParts(h) })),
+      }))
       visualHits.value = []
       total.value = res.total
     }
@@ -392,18 +399,6 @@ function openVideo(id: number) {
   emit('open', id)
 }
 
-// Go returns rune offsets; slice by code points so CJK/emoji stay aligned.
-function highlight(h: SubtitleHit) {
-  const chars = Array.from(h.snippet ?? '')
-  const a = Math.max(0, Math.min(h.hl_start ?? 0, chars.length))
-  const b = Math.max(a, Math.min(h.hl_end ?? 0, chars.length))
-  return {
-    before: chars.slice(0, a).join(''),
-    mark: chars.slice(a, b).join(''),
-    after: chars.slice(b).join(''),
-  }
-}
-
 function trackLabel(track: string, spk?: string) {
   const name = track === 'asr' ? 'ASR' : 'CC'
   return spk ? name + ' · ' + spk : name
@@ -487,17 +482,13 @@ function trackIcon(track: string) {
     </div>
 
     <div v-if="mode === 'visual'" class="advanced">
-      <label class="advanced-toggle">
-        <input
-          v-model="advancedOpen"
-          type="checkbox"
-          role="switch"
-          class="switch-input"
-          aria-controls="visual-advanced"
-        />
-        <span class="switch" aria-hidden="true"></span>
-        <span>高级搜索</span>
-      </label>
+      <ToggleSwitch
+        v-model="advancedOpen"
+        class="advanced-toggle"
+        aria-controls="visual-advanced"
+      >
+        高级搜索
+      </ToggleSwitch>
       <div v-if="advancedOpen" id="visual-advanced" class="advanced-panel">
         <div class="advanced-head">
           <span>相似度阈值</span>
@@ -548,7 +539,7 @@ function trackIcon(track: string) {
           <div v-for="(h, i) in v.hits" :key="i" class="hit">
             <a href="#" @click.prevent="jump(h.jump_url, v.video_item_id)">{{ fmtSeconds(h.start_sec) }} - {{ fmtSeconds(h.end_sec) }}</a>
             <span class="badge"><component :is="trackIcon(h.track)" :size="13" />{{ trackLabel(h.track, h.spk) }}</span>
-            <span class="snip">{{ highlight(h).before }}<mark>{{ highlight(h).mark }}</mark>{{ highlight(h).after }}</span>
+            <span class="snip">{{ h.hl.before }}<mark>{{ h.hl.mark }}</mark>{{ h.hl.after }}</span>
           </div>
         </li>
       </ul>
@@ -649,25 +640,9 @@ function trackIcon(track: string) {
 .clear-btn { color: var(--muted); }
 .advanced { display: flex; flex-direction: column; gap: 9px; }
 .advanced-toggle {
-  position: relative; align-self: flex-start;
-  display: inline-flex; align-items: center; gap: 9px;
-  padding: 2px 0; color: var(--text); font-size: 13px; font-weight: 500;
-  cursor: pointer; user-select: none;
+  align-self: flex-start; padding: 2px 0;
+  color: var(--text); font-size: 13px; font-weight: 500;
 }
-.switch-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
-.switch {
-  position: relative; width: 36px; height: 20px; flex: 0 0 auto;
-  border: 1px solid var(--line-strong); border-radius: 999px;
-  background: var(--line); transition: background .18s ease, border-color .18s ease;
-}
-.switch::after {
-  content: ""; position: absolute; left: 2px; top: 2px; width: 14px; height: 14px;
-  border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .3);
-  transition: transform .18s ease;
-}
-.switch-input:checked + .switch { background: var(--accent); border-color: var(--accent); }
-.switch-input:checked + .switch::after { transform: translateX(16px); }
-.switch-input:focus-visible + .switch { outline: 2px solid var(--accent); outline-offset: 2px; }
 .advanced-panel {
   display: grid; gap: 8px; padding: 13px 15px;
   border: 1px solid var(--line); border-radius: 12px;
@@ -688,12 +663,7 @@ function trackIcon(track: string) {
 .small { font-size: 12px; }
 .dirty-hint { flex-basis: 100%; margin: 0; font-size: 13px; }
 .skeleton-list { display: grid; gap: 10px; }
-.skeleton {
-  height: 96px; border-radius: 12px; border: 1px solid var(--line);
-  background: linear-gradient(90deg, var(--skeleton-a), var(--skeleton-b), var(--skeleton-a)); background-size: 200% 100%;
-  animation: pulse 1.3s infinite;
-}
-@keyframes pulse { to { background-position: -200% 0; } }
+.skeleton { height: 96px; }
 .results { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
 .results .card { padding: 16px 18px; }
 .results .card.has-cover { position: relative; min-height: 80px; padding-left: 126px; }
@@ -716,7 +686,7 @@ function trackIcon(track: string) {
   color: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums;
   border: 1px solid var(--line); border-radius: 999px; padding: 1px 7px;
 }
-.snip { flex-basis: 100%; color: #c4cee2; font-size: 13px; line-height: 1.65; }
+.snip { flex-basis: 100%; color: var(--text-soft); font-size: 13px; line-height: 1.65; }
 .intervals { display: inline-flex; gap: 8px; flex-wrap: wrap; }
 .intervals summary { cursor: pointer; color: var(--muted); }
 .snip mark { background: rgba(124, 150, 255, .3); color: inherit; border-radius: 2px; padding: 0 1px; }

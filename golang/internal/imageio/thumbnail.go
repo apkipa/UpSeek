@@ -37,6 +37,9 @@ func Thumbnail(raw []byte, maxSide int, quality float32) ([]byte, error) {
 		dst = scaled
 	}
 
+	if rgba, ok := dst.(*image.RGBA); ok && rgba.Bounds().Min == image.Pt(0, 0) {
+		return EncodeWebP(rgba.Pix, rgba.Rect.Dx(), rgba.Rect.Dy(), rgba.Stride, quality)
+	}
 	rgba := image.NewRGBA(image.Rect(0, 0, dst.Bounds().Dx(), dst.Bounds().Dy()))
 	draw.Draw(rgba, rgba.Bounds(), dst, dst.Bounds().Min, draw.Src)
 	return EncodeWebP(rgba.Pix, rgba.Rect.Dx(), rgba.Rect.Dy(), rgba.Stride, quality)

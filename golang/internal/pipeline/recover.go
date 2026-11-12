@@ -106,25 +106,15 @@ func RebuildIndexes(ctx context.Context, database *db.DB, pub queue.Publisher, o
 			// insert; appendIndexGroup reports that as a nil id map.
 			continue
 		}
-		queued++
-		if err := pub.PublishWork(ctx, queue.WorkMessage{
-			TraceID:     queue.NewTraceID(),
+		if orchestrator.PublishPending(ctx, pub, orch, database, queue.WorkMessage{
 			VideoItemID: id,
 			TaskID:      taskID,
 			TaskType:    tasks.TypeIndex,
 			CreatorID:   it.creatorID,
 			ExternalID:  it.externalID,
 			PartID:      it.partID,
-			Stage:       queue.TagForType(tasks.TypeIndex),
-		}); err != nil {
-			slog.Error("rebuild index publish", "video_id", id, "err", err)
-			if orch != nil {
-				if ferr := orch.FailPendingTask(ctx, taskID, publishFailure(err)); ferr != nil {
-					slog.Error("rebuild index mark failed", "video_id", id, "err", ferr)
-				}
-			} else if ferr := tasks.FailIfPending(ctx, database, taskID, publishFailure(err)); ferr != nil {
-				slog.Error("rebuild index mark failed", "video_id", id, "err", ferr)
-			}
+		}) {
+			queued++
 		}
 		_ = groupID
 	}

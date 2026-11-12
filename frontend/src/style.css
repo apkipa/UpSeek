@@ -7,6 +7,7 @@
   --line: #222b3b;
   --line-strong: #34425c;
   --text: #eef2fb;
+  --text-soft: #c4cee2;
   --muted: #8b96ad;
   --accent: #7c96ff;
   --accent-2: #5b7cfa;
@@ -64,6 +65,7 @@ html[data-theme="light"] {
   --line: #dce3ef;
   --line-strong: #b9c4d8;
   --text: #162033;
+  --text-soft: #31405a;
   --muted: #5f6b81;
   --accent: #4c66e8;
   --accent-2: #4059d8;
@@ -160,7 +162,7 @@ button.primary:hover:not(:disabled) {
   border-color: rgba(176, 190, 255, .72);
 }
 button.danger {
-  color: #ffc1c8;
+  color: var(--err);
   border-color: rgba(255, 122, 138, .34);
   background: rgba(255, 122, 138, .08);
 }
@@ -175,9 +177,9 @@ button.link {
   color: var(--accent);
   font-weight: 500;
 }
-button.link:hover:not(:disabled) { background: none; color: #a3b6ff; text-decoration: underline; }
+button.link:hover:not(:disabled) { background: none; color: var(--accent-2); text-decoration: underline; }
 button.plain { background: transparent; border-color: transparent; color: var(--muted); }
-button.plain:hover:not(:disabled) { color: var(--text); background: rgba(255, 255, 255, .05); border-color: transparent; }
+button.plain:hover:not(:disabled) { color: var(--text); background: var(--hover); border-color: transparent; }
 button:disabled { opacity: .46; cursor: default; box-shadow: none; }
 /* Sonner's close button is a 20px floating circle; exclude it from our 36px button min-height. */
 [data-sonner-toast] [data-close-button] { min-height: 0; border-color: var(--line); color: var(--muted); }
@@ -335,6 +337,14 @@ option { background: var(--panel-2); color: var(--text); }
 
 .spin { animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+.skeleton {
+  border-radius: 12px; border: 1px solid var(--line);
+  background: linear-gradient(90deg, var(--skeleton-a), var(--skeleton-b), var(--skeleton-a));
+  background-size: 200% 100%;
+  animation: pulse 1.3s infinite;
+}
+@keyframes pulse { to { background-position: -200% 0; } }
 
 progress { accent-color: var(--accent); }
 * { scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }

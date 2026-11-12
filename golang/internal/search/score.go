@@ -92,31 +92,46 @@ func FragmentIDF(s string, idf IDFFunc) float64 {
 // partial match never reports a non-maximal block.
 func FindFragments(terms []string, doc string, idf IDFFunc) []Fragment {
 	docRunes := []rune(doc)
+	if len(docRunes) == 0 || len(terms) == 0 {
+		return nil
+	}
 	out := make([]Fragment, 0, 8)
+	stride := len(docRunes) + 1
+	var flat []int
 
 	for ti, term := range terms {
 		tr := []rune(term)
+		if len(tr) == 0 {
+			continue
+		}
 		minLen := 2
 		if len(tr) == 1 {
 			minLen = 1
 		}
 
-		// lcp[i][j] = length of the common prefix of term[i:] and doc[j:].
-		lcp := make([][]int, len(tr)+1)
-		for i := range lcp {
-			lcp[i] = make([]int, len(docRunes)+1)
+		// lcp[(i)*stride + j] = length of the common prefix of term[i:] and doc[j:].
+		need := (len(tr) + 1) * stride
+		if cap(flat) < need {
+			flat = make([]int, need)
+		} else {
+			flat = flat[:need]
+			clear(flat)
 		}
 		for i := len(tr) - 1; i >= 0; i-- {
+			row := flat[i*stride : (i+1)*stride]
+			nextRow := flat[(i+1)*stride : (i+2)*stride]
+			tiRune := tr[i]
 			for j := len(docRunes) - 1; j >= 0; j-- {
-				if tr[i] == docRunes[j] {
-					lcp[i][j] = lcp[i+1][j+1] + 1
+				if tiRune == docRunes[j] {
+					row[j] = nextRow[j+1] + 1
 				}
 			}
 		}
 
 		for i := 0; i < len(tr); i++ {
+			row := flat[i*stride : (i+1)*stride]
 			for j := 0; j < len(docRunes); j++ {
-				l := lcp[i][j]
+				l := row[j]
 				if l < minLen {
 					continue
 				}

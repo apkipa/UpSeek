@@ -72,45 +72,48 @@ func (v Visual) BatchSize() int {
 }
 
 // VisualSnapshot is pinned into a VISUAL task payload on first claim so a
-// mid-run config change cannot mix model spaces.
+// mid-run config change cannot mix model spaces (§2.3, §6.1). Credentials stay
+// in sys_config and are never copied into task rows.
 type VisualSnapshot struct {
-	Space      string `json:"space"`
-	Driver     string `json:"driver"`
-	Endpoint   string `json:"endpoint,omitempty"`
-	Credential string `json:"credential,omitempty"`
-	Model      string `json:"model,omitempty"`
-	Dim        int    `json:"dim,omitempty"`
-	BatchSize  int    `json:"batch_size,omitempty"`
-	Vision     bool   `json:"vision,omitempty"`
+	Space string `json:"space"`
+	Model
 }
 
-// Snapshot flattens the resolution for storage in payload_json.
+// Snapshot flattens the resolution for storage in payload_json without secrets.
 func (v Visual) Snapshot() VisualSnapshot {
-	return VisualSnapshot{
-		Space:      v.Space,
-		Driver:     v.Model.Driver,
-		Endpoint:   v.Model.Endpoint,
-		Credential: v.Model.Credential,
-		Model:      v.Model.Model,
-		Dim:        v.Model.Dim,
-		BatchSize:  v.Model.BatchSize,
-		Vision:     v.Model.Vision,
+	m := v.Model
+	m.Credential = ""
+	if v.Embedder != nil {
+		m.Dim = v.Embedder.Dimension()
+	} else if m.Dim <= 0 {
+		m.Dim = defaultDim
 	}
+	m.BatchSize = v.BatchSize()
+	return VisualSnapshot{Space: v.Space, Model: m}
 }
 
-// FromSnapshot rebuilds a visual target from a pinned payload.
-func FromSnapshot(s VisualSnapshot) (Visual, error) {
+// FromSnapshot rebuilds a visual target from a pinned payload, resolving the
+// space's current credential from store when provided.
+func FromSnapshot(ctx context.Context, store *db.SysConfig, s VisualSnapshot) (Visual, error) {
 	if s.Space == "" {
 		return Visual{}, errors.New("providers: snapshot without space")
 	}
-	m := Model{
-		Driver:     s.Driver,
-		Endpoint:   s.Endpoint,
-		Credential: s.Credential,
-		Model:      s.Model,
-		Dim:        s.Dim,
-		BatchSize:  s.BatchSize,
-		Vision:     s.Vision,
+	m := s.Model
+	m.Credential = ""
+	if store != nil && s.Driver != DriverStub {
+		raw, err := store.Get(ctx, KeyVisual)
+		if err != nil && !errors.Is(err, db.ErrConfigNotFound) {
+			return Visual{}, fmt.Errorf("providers: read %s: %w", KeyVisual, err)
+		}
+		if err == nil {
+			cfg, err := parse(raw)
+			if err != nil {
+				return Visual{}, fmt.Errorf("providers: %s: %w", KeyVisual, err)
+			}
+			if cur, ok := cfg.Models[s.Space]; ok {
+				m.Credential = cur.Credential
+			}
+		}
 	}
 	emb, err := visualEmbedder(s.Space, m)
 	if err != nil {

@@ -109,3 +109,30 @@ func TestMaskAndMergeCredential(t *testing.T) {
 		t.Fatalf("credential not restored: %q", got)
 	}
 }
+
+func TestValidateOpenAICompatNormalizesEndpoints(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models", "/compatible-mode/v1/models", "/api/v3/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen-plus"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	for _, ep := range []string{
+		srv.URL,
+		srv.URL + "/",
+		srv.URL + "/v1",
+		srv.URL + "/v1/",
+		srv.URL + "/compatible-mode/v1/",
+		srv.URL + "/api/v3",
+		srv.URL + "/api/v3/",
+	} {
+		raw := []byte(fmt.Sprintf(`{"active_model":"q","models":{"q":{"driver":"openai_compat","endpoint":%q,"model":"qwen-plus"}}}`, ep))
+		if err := Validate(context.Background(), KeyLLM, raw); err != nil {
+			t.Fatalf("endpoint %q rejected: %v", ep, err)
+		}
+	}
+}

@@ -1,9 +1,14 @@
 package providers
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+)
 
 func TestFromSnapshotBuildsStubEmbedder(t *testing.T) {
-	v, err := FromSnapshot(VisualSnapshot{Space: "stub_8", Driver: DriverStub, Dim: 8})
+	v, err := FromSnapshot(context.Background(), nil, VisualSnapshot{Space: "stub_8", Model: Model{Driver: DriverStub, Dim: 8}})
 	if err != nil {
 		t.Fatalf("FromSnapshot: %v", err)
 	}
@@ -12,16 +17,24 @@ func TestFromSnapshotBuildsStubEmbedder(t *testing.T) {
 	}
 }
 
-func TestSnapshotRoundTripsModel(t *testing.T) {
+func TestSnapshotRoundTripsModelWithoutLeakingCredential(t *testing.T) {
 	v := Visual{Space: "wemm_2b_2048d", Model: Model{
-		Driver: DriverLocalPython, Endpoint: "http://127.0.0.1:8102",
-		Model: "tencent/WeMM-Embedding-2B", Dim: 2048, BatchSize: 32,
+		Driver: DriverOpenAICompat, Endpoint: "http://127.0.0.1:8102",
+		Credential: "sk-secret-must-not-persist",
+		Model:      "tencent/WeMM-Embedding-2B", Dim: 2048, BatchSize: 32,
 	}}
 	snap := v.Snapshot()
-	if snap.Model != v.Model.Model {
-		t.Fatalf("snapshot model = %q, want %q", snap.Model, v.Model.Model)
+	if snap.Model.Model != v.Model.Model {
+		t.Fatalf("snapshot model = %q, want %q", snap.Model.Model, v.Model.Model)
 	}
-	back, err := FromSnapshot(snap)
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	if strings.Contains(string(raw), "sk-secret") || strings.Contains(string(raw), "credential") {
+		t.Fatalf("snapshot leaked credential: %s", raw)
+	}
+	back, err := FromSnapshot(context.Background(), nil, snap)
 	if err != nil {
 		t.Fatalf("FromSnapshot: %v", err)
 	}
@@ -31,7 +44,7 @@ func TestSnapshotRoundTripsModel(t *testing.T) {
 }
 
 func TestFromSnapshotRequiresEndpointForHTTP(t *testing.T) {
-	if _, err := FromSnapshot(VisualSnapshot{Space: "wemm", Driver: DriverLocalPython}); err == nil {
+	if _, err := FromSnapshot(context.Background(), nil, VisualSnapshot{Space: "wemm", Model: Model{Driver: DriverLocalPython}}); err == nil {
 		t.Fatal("expected an error without an endpoint")
 	}
 }

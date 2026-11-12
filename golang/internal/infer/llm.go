@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"upseek/internal/retry"
 	"upseek/internal/throttle"
@@ -39,10 +40,10 @@ type HTTPLLM struct {
 
 func NewHTTPLLM(base, key, model string) *HTTPLLM {
 	return &HTTPLLM{
-		base:  strings.TrimRight(base, "/"),
+		base:  OpenAIBaseURL(base),
 		key:   key,
 		model: model,
-		hc:    &http.Client{},
+		hc:    &http.Client{Timeout: 5 * time.Minute},
 	}
 }
 
@@ -103,7 +104,7 @@ func (c *HTTPLLM) complete(ctx context.Context, system, user, imageURL string, s
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, retry.After(fmt.Errorf("llm: 429 %s", strings.TrimSpace(string(raw[:min(len(raw), 300)]))), retryAfter(resp))
+		return nil, retry.After(fmt.Errorf("llm: 429 %s", strings.TrimSpace(string(raw[:min(len(raw), 300)]))), retry.HeaderAfter(resp))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("llm: %d %s: %s", resp.StatusCode, http.StatusText(resp.StatusCode), strings.TrimSpace(string(raw[:min(len(raw), 300)])))

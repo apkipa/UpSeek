@@ -12,7 +12,7 @@ func TestFoldRendersAnchorFrame(t *testing.T) {
 		t.Skip("UPSEEK_FOLD_SAMPLE not set")
 	}
 	var first []byte
-	frames, _, err := Fold(path, DefaultFold, func(seq int, render func(w, h int) ([]byte, error)) error {
+	frames, _, err := Fold(path, DefaultFold, func(seq int, _ Info, render func(w, h int) ([]byte, error)) error {
 		rgb, err := render(64, 64)
 		if err != nil {
 			return err

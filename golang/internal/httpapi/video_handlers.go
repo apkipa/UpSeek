@@ -364,9 +364,8 @@ func (s *Server) listVideos(c *gin.Context) {
 // <img src> cannot attach a Bearer header, so the session cookie is what makes
 // cover rendering work for the SPA; the object key itself never leaves the DB.
 func (s *Server) getCover(c *gin.Context) {
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
-	if err != nil || id == 0 {
-		fail(c, http.StatusBadRequest, "invalid_id")
+	id, ok := s.videoIDParam(c)
+	if !ok {
 		return
 	}
 	ctx := c.Request.Context()
@@ -447,9 +446,8 @@ func (s *Server) getCreatorAvatar(c *gin.Context) {
 }
 
 func (s *Server) getVideo(c *gin.Context) {
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
-	if err != nil {
-		fail(c, http.StatusBadRequest, "invalid_id")
+	id, ok := s.videoIDParam(c)
+	if !ok {
 		return
 	}
 

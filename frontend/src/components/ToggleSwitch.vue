@@ -3,6 +3,7 @@ const props = defineProps<{
   modelValue: boolean
   disabled?: boolean
   ariaLabel?: string
+  ariaControls?: string
 }>()
 const emit = defineEmits<{ 'update:modelValue': [value: boolean] }>()
 
@@ -19,6 +20,7 @@ function toggle() {
     role="switch"
     :aria-checked="modelValue"
     :aria-label="ariaLabel"
+    :aria-controls="ariaControls"
     :disabled="disabled"
     @click="toggle"
   >

@@ -274,8 +274,8 @@ async function call<T>(path: string, init?: RequestInit, timeoutOverride?: numbe
   }
 }
 
-const jsonInit = (body: unknown): RequestInit => ({
-  method: 'POST',
+const jsonInit = (body: unknown, method = 'POST'): RequestInit => ({
+  method,
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify(body),
 })
@@ -425,33 +425,17 @@ export const api = {
   createUser: (body: { username: string; password: string; role: string }) =>
     call<{ id: number; username: string; role: string; status: string }>('/api/v1/users', jsonInit(body)),
   updateUser: (id: number, body: { status?: string; role?: string; password?: string; revoke_sessions?: boolean }) =>
-    call<{ id: number; status: string; role: string }>('/api/v1/users/' + id, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
+    call<{ id: number; status: string; role: string }>('/api/v1/users/' + id, jsonInit(body, 'PATCH')),
   deleteUser: (id: number) => call<{ deleted: number }>('/api/v1/users/' + id, { method: 'DELETE' }),
 
   aiConfig: () => call<{ configs: AIConfigMap }>('/api/v1/config/ai'),
   putAIConfig: (name: AIConfigName, body: ProviderConfig) =>
-    call<{ key: string; config: ProviderConfig }>('/api/v1/config/ai/' + name, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
+    call<{ key: string; config: ProviderConfig }>('/api/v1/config/ai/' + name, jsonInit(body, 'PUT')),
   testAIConfig: (name: AIConfigName, body: ProviderConfig) =>
-    call<{ ok: boolean }>('/api/v1/config/ai/' + name + '/test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
+    call<{ ok: boolean }>('/api/v1/config/ai/' + name + '/test', jsonInit(body)),
   sysConfigs: () => call<{ items: SysConfigItem[] }>('/api/v1/config/sys'),
   patchSysConfigs: (body: SysConfigPatch) =>
-    call<{ items: SysConfigItem[] }>('/api/v1/config/sys', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
+    call<{ items: SysConfigItem[] }>('/api/v1/config/sys', jsonInit(body, 'PATCH')),
 
   searchSubtitle: (query: string, page = 1, filters: Record<string, unknown> = {}) =>
     call<Paged<SubtitleVideo>>('/api/v1/search/subtitle', jsonInit({ query, filters, page })),

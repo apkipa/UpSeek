@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, type Component } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api, fmtSeconds, type Video } from '../api'
 import VideoCover from '../components/VideoCover.vue'
 import LibraryFilterDrawer, { type FilterState } from '../components/LibraryFilterDrawer.vue'
 import Pager from '../components/Pager.vue'
 import { friendlyError } from '../errors'
 import { dayEndUnix, dayStartUnix, fmtDay } from '../dates'
-import { LibraryBig, Search, X, SlidersHorizontal, UserRound, Clock3, CalendarDays, Upload, Link2, ChevronRight, Inbox, Captions, AudioLines, TextSearch, ScanSearch, Sparkles, Ban, Film, LoaderCircle, TriangleAlert } from '@lucide/vue'
+import { ingestModeIcon, ingestModeText, videoBadges } from '../videoMeta'
+import { LibraryBig, Search, X, SlidersHorizontal, UserRound, Clock3, CalendarDays, ChevronRight, Inbox, Film } from '@lucide/vue'
 
 const emit = defineEmits<{ open: [id: number]; openCreator: [id: number] }>()
 
@@ -155,52 +156,6 @@ function retryLoad() {
   void load(page.value)
 }
 
-function modeText(value: string): string {
-  switch (value) {
-    case 'FILE_UPLOAD':
-      return '本地上传'
-    case 'URL_FETCH':
-      return '链接抓取'
-    default:
-      return value
-  }
-}
-
-function modeIcon(value: string) {
-  return value === 'URL_FETCH' ? Link2 : Upload
-}
-
-// 0 and NULL both mean "this track has no asset" once the pipeline settles, so
-// they stay neutral; only > 0 is lit.
-function badge(kind: string, ver: number | null, icon: Component) {
-  return { text: kind, cls: ver && ver > 0 ? 'ok' : 'na', icon }
-}
-
-function isCancelled(v: Video) {
-  return (!v.media_ver || v.media_ver <= 0) && v.task_status === 'CANCELLED'
-}
-
-function badges(v: Video) {
-  // A cancelled ingest has no track versions at all; five grey badges read as
-  // "not processed yet" rather than "this archive was abandoned".
-  if (isCancelled(v)) return [{ text: '已取消', cls: 'na', icon: Ban }]
-  const out: Array<{ text: string; cls: string; icon: Component }> = []
-  const state = (v.task_status || '').toUpperCase()
-  if (state === 'PENDING' || state === 'RUNNING' || state === 'WAITING') {
-    out.push({ text: '处理中', cls: 'run', icon: LoaderCircle })
-  } else if (state === 'FAILED') {
-    out.push({ text: '有失败', cls: 'err', icon: TriangleAlert })
-  }
-  out.push(
-    badge('CC', v.cc_ver, Captions),
-    badge('ASR', v.asr_ver, AudioLines),
-    badge('台词索引', v.norm_version > 0 ? 1 : 0, TextSearch),
-    badge('画面索引', v.visual_ver, ScanSearch),
-    badge('AI 导读', v.summary_ver, Sparkles),
-  )
-  return out
-}
-
 function open(v: Video) {
   emit('open', v.id)
 }
@@ -277,12 +232,12 @@ function openCreatorDetail() {
             </div>
             <div class="meta muted small">
               <span><UserRound :size="13" />{{ v.creator_name }}</span>
-              <span><component :is="modeIcon(v.ingest_mode)" :size="13" />{{ modeText(v.ingest_mode) }}</span>
+              <span><component :is="ingestModeIcon(v.ingest_mode)" :size="13" />{{ ingestModeText(v.ingest_mode) }}</span>
               <span><Clock3 :size="13" />{{ fmtSeconds(v.duration_sec) }}</span>
               <span v-if="v.pub_time"><CalendarDays :size="13" />{{ fmtDay(v.pub_time) }}</span>
             </div>
             <div class="badges">
-              <span v-for="b in badges(v)" :key="b.text" class="badge" :class="b.cls">
+              <span v-for="b in videoBadges(v)" :key="b.text" class="badge" :class="b.cls">
                 <component :is="b.icon" :size="13" />{{ b.text }}
               </span>
             </div>
@@ -373,12 +328,7 @@ function openCreatorDetail() {
 .error .link { color: var(--accent); }
 .small { font-size: 12px; }
 .skeleton-list { display: grid; gap: 9px; }
-.skeleton {
-  height: 114px; border-radius: 12px; border: 1px solid var(--line);
-  background: linear-gradient(90deg, var(--skeleton-a), var(--skeleton-b), var(--skeleton-a)); background-size: 200% 100%;
-  animation: pulse 1.3s infinite;
-}
-@keyframes pulse { to { background-position: -200% 0; } }
+.skeleton { height: 114px; }
 @media (max-width: 940px) {
   .cover-wrap { width: 118px; height: 66px; }
 }

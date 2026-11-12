@@ -3,6 +3,8 @@ package retry
 
 import (
 	"errors"
+	"net/http"
+	"strconv"
 	"time"
 )
 
@@ -33,4 +35,18 @@ func Delay(err error) (time.Duration, bool) {
 		return e.After, true
 	}
 	return 0, false
+}
+
+// HeaderAfter reads positive Retry-After seconds from an HTTP response; callers
+// pass the result to After, which defaults 0 to 30s.
+func HeaderAfter(resp *http.Response) time.Duration {
+	if resp == nil {
+		return 0
+	}
+	if v := resp.Header.Get("Retry-After"); v != "" {
+		if sec, err := strconv.Atoi(v); err == nil && sec > 0 {
+			return time.Duration(sec) * time.Second
+		}
+	}
+	return 0
 }
