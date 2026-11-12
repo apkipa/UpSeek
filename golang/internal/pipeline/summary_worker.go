@@ -14,7 +14,7 @@ import (
 	"upseek/internal/infer"
 	"upseek/internal/orchestrator"
 	"upseek/internal/providers"
-	"upseek/internal/search"
+	"upseek/internal/subtitle"
 	"upseek/internal/tasks"
 )
 
@@ -159,7 +159,7 @@ func (d *Dispatcher) subtitleText(ctx context.Context, videoID uint64, ccVer, as
 		if err != nil {
 			return fmt.Errorf("subtitleText: %w", err)
 		}
-		var segs []search.Segment
+		var segs []subtitle.Segment
 		if err := json.Unmarshal(raw, &segs); err != nil {
 			return fmt.Errorf("subtitleText: %w", err)
 		}

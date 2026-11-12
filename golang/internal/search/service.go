@@ -20,6 +20,7 @@ import (
 	"upseek/internal/blob"
 	"upseek/internal/db"
 	"upseek/internal/extractor"
+	"upseek/internal/subtitle"
 )
 
 type Filters struct {
@@ -77,15 +78,16 @@ type Result struct {
 }
 
 type Service struct {
-	idx   bleve.Index
-	db    *db.DB
-	blob  *blob.Client
-	cache *redis.Client
-	cfg   *db.SysConfig
+	idx        bleve.Index
+	db         *db.DB
+	blob       *blob.Client
+	cache      *redis.Client
+	cfg        *db.SysConfig
+	extractors *extractor.Registry
 }
 
-func NewService(idx bleve.Index, database *db.DB, bl *blob.Client, cache *redis.Client, cfg *db.SysConfig) *Service {
-	return &Service{idx: idx, db: database, blob: bl, cache: cache, cfg: cfg}
+func NewService(idx bleve.Index, database *db.DB, bl *blob.Client, cache *redis.Client, cfg *db.SysConfig, extractors *extractor.Registry) *Service {
+	return &Service{idx: idx, db: database, blob: bl, cache: cache, cfg: cfg, extractors: extractors}
 }
 
 // maxHits reads search.subtitle.m on each query: the Top-M window applies to
@@ -179,8 +181,10 @@ func (s *Service) attachMeta(ctx context.Context, groups []subtitleGroup) ([]Vid
 		func(g subtitleGroup, v videoRow, mediaVer *uint64) VideoResult {
 			hits := make([]HitView, len(g.Hits))
 			copy(hits, g.Hits)
+			r := s.extractors.RendererFor(v.platform)
+			ids := extractor.IDs{Platform: v.platform, ExternalID: v.externalID, PageNo: v.pageNo, RawURL: v.sourceURL}
 			for i := range hits {
-				hits[i].JumpURL = extractor.RenderURL(v.platform, v.externalID, v.pageNo, v.sourceURL, int(hits[i].StartSec))
+				hits[i].JumpURL = r.Render(ids, int(hits[i].StartSec))
 			}
 			return VideoResult{
 				VideoItemID: g.VideoItemID,
@@ -635,7 +639,7 @@ func (s *Service) loadDoc(ctx context.Context, videoID uint64, track string, ver
 	if err != nil {
 		return Doc{}, err
 	}
-	var segs []Segment
+	var segs []subtitle.Segment
 	if err := json.Unmarshal(raw, &segs); err != nil {
 		return Doc{}, err
 	}

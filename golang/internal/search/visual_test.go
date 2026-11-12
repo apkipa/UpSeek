@@ -49,7 +49,7 @@ func TestEmbeddingInstructionPerInputShape(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := &recordingEmbedder{dim: 2048}
-			svc := NewVisualService(nil, nil, nil, nil, 10)
+			svc := NewVisualService(nil, nil, nil, nil, nil, 10)
 			if _, err := svc.cachedEmbedding(context.Background(), "key", rec, tc.image, tc.text); err != nil {
 				t.Fatalf("cachedEmbedding: %v", err)
 			}

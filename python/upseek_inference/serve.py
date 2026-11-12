@@ -16,6 +16,7 @@ expandable_segments), queue-depth admission control (semaphore / 503 busy),
 and possibly MPS / green-context SM isolation if query-path tail latency
 matters."""
 import argparse
+import os
 
 import uvicorn
 
@@ -23,12 +24,18 @@ DEFAULT_PORTS = {"asr": 8101, "visual": 8102}
 
 
 def main():
+    env_port = os.environ.get("UPSEEK_INFER_PORT")
     p = argparse.ArgumentParser(prog="upseek-inference")
     p.add_argument("app", choices=sorted(DEFAULT_PORTS), help="which inference app to serve")
-    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--host", default=os.environ.get("UPSEEK_INFER_HOST") or "127.0.0.1")
     p.add_argument("--port", type=int, default=None)
-    p.add_argument("--log-level", default="info")
+    p.add_argument("--log-level", default=os.environ.get("UPSEEK_INFER_LOG_LEVEL") or "info")
     a = p.parse_args()
+    if a.port is None and env_port:
+        try:
+            a.port = int(env_port)
+        except ValueError:
+            p.error(f"invalid UPSEEK_INFER_PORT: {env_port!r}")
     uvicorn.run(
         f"upseek_inference.api_{a.app}:app",
         host=a.host,

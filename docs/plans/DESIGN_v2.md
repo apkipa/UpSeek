@@ -140,22 +140,23 @@
 
 ### 2.4 启动配置 `config.yaml`
 
-进程级接线（HTTP 监听、MySQL、Redis、S3、Qdrant、Bleve、yt-dlp、RocketMQ、初始管理员、会话 TTL）由 **`golang/config.yaml`** 承载；`sys_config`（§2.3）只承载运行期可热改参数，二者不重叠。
+进程级接线（HTTP 监听与代理/Cookie 策略、进程日志、MySQL、Redis、S3、Qdrant、Bleve、yt-dlp、RocketMQ、初始管理员、会话 TTL）由 **`golang/config.yaml`** 承载（经 `knadh/koanf/v2` 多源合并加载）；`sys_config`（§2.3）只承载运行期可热改参数，二者不重叠。
 
-* **读取顺序**：内置默认值 → `config.yaml` → 环境变量覆盖。`UPSEEK_CONFIG` 可指定其他文件路径；未设置时读取工作目录下的 `config.yaml`（后端按 `cd golang && ./upseek` 启动，即仓库内的 `golang/config.yaml`）。
+* **读取顺序与环境变量映射**：内置默认值 → `config.yaml` → 环境变量覆盖。`UPSEEK_CONFIG` 可指定其他文件路径；未设置时读取工作目录下的 `config.yaml`（后端按 `cd golang && ./upseek` 启动，即仓库内的 `golang/config.yaml`）。环境变量名与 YAML 路径严格按 `UPSEEK_` + 首段 `_` 切分为 `.` 对齐（如 `redis.core_addr` ↔ `UPSEEK_REDIS_CORE_ADDR`、`dispatch.in_process` ↔ `UPSEEK_DISPATCH_IN_PROCESS`、`ytdlp` ↔ `UPSEEK_YTDLP`），并按 `os.LookupEnv` 区分“未设置”与“显式设空”。
 * **配置结构**：
-  * `http.addr`
-  * `mysql.dsn`
-  * `redis.core_addr` / `redis.cache_addr`
+  * `http.addr` / `http.cookie_secure` / `http.trusted_proxies`
+  * `log.level` / `log.format`
+  * `mysql.dsn`（打开前强制校验并补齐 `parseTime=true`、`loc=UTC` 与 `time_zone='+00:00'` 会话时区约束）
+  * `redis.core_addr` / `redis.cache_addr`（接受裸 `host:port` 或带认证/TLS/DB 的 `redis://` / `rediss://` URL）
   * `s3.endpoint` / `s3.access_key` / `s3.secret_key` / `s3.region` / `s3.perm_bucket` / `s3.tmp_bucket`
-  * `qdrant.url`、`bleve.root`、`ytdlp`
+  * `qdrant.url` / `qdrant.api_key`、`bleve.root`、`ytdlp`
   * `mq.endpoint` / `mq.access_key` / `mq.secret_key`
   * `dispatch.in_process`
   * `admin.username` / `admin.password`
-  * `session.ttl`（Go duration，如 `168h`）
-* **校验与失败语义**：未知字段、非法 duration、显式 `UPSEEK_CONFIG` 指向的文件不存在均使启动失败；默认 `config.yaml` 缺失时回退内置默认值 + 环境变量并打印日志提示，兼容既有仅环境变量的部署。
-* **凭据边界**：仓库内 `config.yaml` 只放本地开发默认值；生产部署用 `UPSEEK_CONFIG` 指向仓库外文件，或用环境变量注入凭据，禁止把真实密钥提交进仓库。
-* **队列**：`mq.endpoint` 为空且 `dispatch.in_process` 为 false 时启动失败；`dispatch.in_process` 仅用于单进程调试，不构成部署形态（§6.3）。
+  * `session.ttl`（Go duration 或正整数秒，如 `168h`）
+* **校验与失败语义**：未知字段、非法 duration/boolean、显式配置的 `admin.password` 少于 8 位、显式 `UPSEEK_CONFIG` 指向的文件不存在均使启动失败；默认 `config.yaml` 缺失时回退内置默认值 + 环境变量并打印日志提示。
+* **初始管理员与凭据边界**：代码内置默认 `admin.password` 为空——首次空库启动若未显式提供口令，`BootstrapAdmin` 用 `crypto/rand` 生成一次性高熵随机口令入库并在启动日志告警提示登录后改密；仓库内 `golang/config.yaml` 仅提供本地开发固定口令（`admin1234`），生产部署用 `UPSEEK_CONFIG` 指向仓库外文件或用环境变量注入凭据，禁止把真实密钥提交进仓库。
+* **队列**：`dispatch.in_process` 为 `true` 时强制走单进程轮询（忽略 `mq.endpoint`，仅用于单进程调试，不构成部署形态，见 §6.3）；为 `false` 时 `mq.endpoint` 必填，为空则拒绝启动。
 
 ---
 
@@ -463,7 +464,6 @@ CREATE TABLE video_item (
     pub_time            DATETIME        NULL     COMMENT '视频发布时间',
     cover_key           VARCHAR(255)    NOT NULL DEFAULT '' COMMENT 'upseek-perm 封面对象 key',
     source_url          VARCHAR(512)    NOT NULL DEFAULT '' COMMENT '外部原视频跳转 URL',
-    extractor_meta_json JSON            NULL     COMMENT '平台 Extractor 私有元数据',
     -- 资产版本戳三值事实: NULL=未判定, 0=终态NONE(确认无), >0=就绪且值等于产出该资产的 video_task.id
     media_ver           BIGINT UNSIGNED NULL     COMMENT '媒体流版本戳 -> media/{id}/{audio,video}.m4s',
     cc_ver              BIGINT UNSIGNED NULL     COMMENT 'CC字幕版本戳 -> content/{id}/cc.{ver}.json',
@@ -606,7 +606,7 @@ MEDIA 的 `cc_state` 是拉取时对“平台是否提供 CC”的观测结论�
 
 #### 3. RocketMQ 5.x 消息契约（Topic：`UPSEEK_INGEST_TASK`）
 * **延迟重试管线**：出口限流退避（§1.3）使用独立 Topic UPSEEK_RETRY_TASK（message.type=DELAY），与 UPSEEK_INGEST_TASK 共用同一批订阅组；RocketMQ 5.5 local mode 的普通 topic 拒绝定时消息（实测）。
-* **队列与消费语义**：采用 `namesrv` + `mqbroker --enable-proxy` Local 同进程模式部署；Topic 队列为存储分片，与消费组数量无关（全部消费组共享同一组队列）；`SimpleConsumer`（POP 模型）无队列绑定、不依赖队列 FIFO，阶段先后由 `video_task` DAG 状态机与产物依赖保证。生产/多进程部署必须在 `config.yaml` 的 `mq.endpoint`（或环境变量 `UPSEEK_MQ_ENDPOINT`）配置 RocketMQ gRPC 端点；单进程调试可通过 `dispatch.in_process`（或 `UPSEEK_INPROCESS_DISPATCH=1`）显式启用进程内轮询，该模式没有延迟重试 Topic、DLQ 接管与跨进程租约，不属于部署形态。
+* **队列与消费语义**：采用 `namesrv` + `mqbroker --enable-proxy` Local 同进程模式部署；Topic 队列为存储分片，与消费组数量无关（全部消费组共享同一组队列）；`SimpleConsumer`（POP 模型）无队列绑定、不依赖队列 FIFO，阶段先后由 `video_task` DAG 状态机与产物依赖保证。生产/多进程部署必须在 `config.yaml` 的 `mq.endpoint`（或环境变量 `UPSEEK_MQ_ENDPOINT`）配置 RocketMQ gRPC 端点；单进程调试可通过 `dispatch.in_process`（或 `UPSEEK_DISPATCH_IN_PROCESS=1`）显式启用进程内轮询，该模式没有延迟重试 Topic、DLQ 接管与跨进程租约，不属于部署形态。
 * **工作消息（Tag：`FETCH_MEDIA | EXTRACT_FRAMES | TRANSCRIBE_AUDIO | BUILD_INDEX | EMBED_VISUAL | GENERATE_SUMMARY`，Message Key：`"{video_item_id}:{stage}"`，`attempt` 与工单 `retry_count` 同步）**：
   ```json
   {

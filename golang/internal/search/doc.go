@@ -3,15 +3,9 @@ package search
 import (
 	"strings"
 	"unicode/utf8"
-)
 
-// Segment is one subtitle cue as stored under content/{id}/{track}.{ver}.json.
-type Segment struct {
-	StartMs int64  `json:"start_ms"`
-	EndMs   int64  `json:"end_ms"`
-	Spk     string `json:"spk"`
-	Text    string `json:"text"`
-}
+	"upseek/internal/subtitle"
+)
 
 // Anchor maps a normalized codepoint range back to its original subtitle cue.
 type Anchor struct {
@@ -25,17 +19,17 @@ type Anchor struct {
 
 // Doc is the cached SubtitleDoc from DESIGN_v2 §4.2.3.
 type Doc struct {
-	VideoItemID uint64    `json:"video_item_id"`
-	Track       string    `json:"track"`
-	NormSeq     string    `json:"norm_seq"`
-	CaseMask    string    `json:"case_mask"`
-	Anchors     []Anchor  `json:"anchors"`
-	Segments    []Segment `json:"segments"`
+	VideoItemID uint64             `json:"video_item_id"`
+	Track       string             `json:"track"`
+	NormSeq     string             `json:"norm_seq"`
+	CaseMask    string             `json:"case_mask"`
+	Anchors     []Anchor           `json:"anchors"`
+	Segments    []subtitle.Segment `json:"segments"`
 }
 
 // BuildDoc normalizes each cue and records the anchors. Cues that normalize to
 // nothing (pure punctuation or whitespace) contribute no anchor.
-func BuildDoc(videoID uint64, track string, segs []Segment) Doc {
+func BuildDoc(videoID uint64, track string, segs []subtitle.Segment) Doc {
 	var (
 		b       strings.Builder
 		anchors = make([]Anchor, 0, len(segs))

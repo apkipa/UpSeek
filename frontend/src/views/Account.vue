@@ -99,7 +99,7 @@ async function revokeOthers() {
 </script>
 
 <template>
-  <div class="account-page page-column">
+  <div class="account-page">
     <header class="page-head">
       <div class="title">
         <span class="icon-tile"><UserRound :size="19" /></span>

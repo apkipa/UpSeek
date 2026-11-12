@@ -13,12 +13,17 @@ import (
 // Client talks to Qdrant's REST API. The collection name encodes the vector
 // space, so different embedding models never share points.
 type Client struct {
-	base string
-	hc   *http.Client
+	base   string
+	apiKey string
+	hc     *http.Client
 }
 
-func New(base string) *Client {
-	return &Client{base: base, hc: &http.Client{Timeout: 60 * time.Second}}
+func New(base string, apiKeys ...string) *Client {
+	var apiKey string
+	if len(apiKeys) > 0 {
+		apiKey = apiKeys[0]
+	}
+	return &Client{base: base, apiKey: apiKey, hc: &http.Client{Timeout: 60 * time.Second}}
 }
 
 // Point and ScoredPoint carry the payload as raw JSON: each collection has its
@@ -213,6 +218,9 @@ func (c *Client) do(ctx context.Context, method, path string, body any) (int, []
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.apiKey != "" {
+		req.Header.Set("api-key", c.apiKey)
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {

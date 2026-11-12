@@ -22,6 +22,8 @@
   --ctl-h-sm: 28px;
   --ctl-radius: 9px;
   --shadow: 0 18px 50px rgba(0, 0, 0, .28);
+  --modal-shadow: 0 28px 72px rgba(0, 0, 0, .56), 0 0 0 1px rgba(255, 255, 255, .045), inset 0 1px 0 rgba(255, 255, 255, .06);
+  --modal-foot-bg: rgba(9, 13, 21, .52);
   --row-shadow: 0 10px 30px rgba(0, 0, 0, .2);
   --input-bg: #0b0f17;
   --card-bg: linear-gradient(180deg, rgba(21, 28, 42, .96), rgba(16, 22, 33, .98));
@@ -74,6 +76,8 @@ html[data-theme="light"] {
   --warn: #a86a12;
   --err: #cf3349;
   --shadow: 0 16px 40px rgba(36, 52, 89, .10);
+  --modal-shadow: 0 24px 64px rgba(20, 34, 66, .18), 0 4px 16px rgba(20, 34, 66, .06), inset 0 1px 0 rgba(255, 255, 255, .9);
+  --modal-foot-bg: rgba(240, 244, 252, .68);
   --row-shadow: 0 10px 28px rgba(36, 52, 89, .09);
   --input-bg: #ffffff;
   --card-bg: linear-gradient(180deg, #ffffff, #fbfcff);
@@ -102,13 +106,7 @@ html[data-theme="light"] {
   --avatar-text: #3f55c4;
 }
 
-html[data-theme="light"] .icon-tile {
-  color: var(--accent);
-  background: var(--accent-soft);
-  border-color: rgba(76, 102, 232, .18);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .6);
-}
-
+@layer base {
 * { box-sizing: border-box; }
 html { color-scheme: dark; }
 body {
@@ -128,6 +126,10 @@ a:hover { text-decoration: underline; }
 h2, h3 { letter-spacing: -.01em; }
 
 button {
+  font: inherit;
+  cursor: pointer;
+}
+button:not([data-slot]):not([data-close-button]) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -137,15 +139,13 @@ button {
   border: 1px solid var(--line);
   border-radius: var(--ctl-radius);
   padding: 7px 12px;
-  font: inherit;
   font-size: 13px;
   font-weight: 500;
   line-height: 1.35;
   min-height: var(--ctl-h);
-  cursor: pointer;
   transition: border-color .16s ease, background .16s ease, color .16s ease, box-shadow .16s ease, transform .16s ease;
 }
-button:hover:not(:disabled) { border-color: var(--line-strong); background: var(--panel-3); }
+button:not([data-slot]):not([data-close-button]):hover:not(:disabled) { border-color: var(--line-strong); background: var(--panel-3); }
 button:active:not(:disabled) { transform: translateY(1px); }
 button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   outline: 2px solid var(--accent);
@@ -181,30 +181,25 @@ button.link:hover:not(:disabled) { background: none; color: var(--accent-2); tex
 button.plain { background: transparent; border-color: transparent; color: var(--muted); }
 button.plain:hover:not(:disabled) { color: var(--text); background: var(--hover); border-color: transparent; }
 button:disabled { opacity: .46; cursor: default; box-shadow: none; }
-/* Sonner's close button is a 20px floating circle; exclude it from our 36px button min-height. */
-[data-sonner-toast] [data-close-button] { min-height: 0; border-color: var(--line); color: var(--muted); }
-[data-sonner-toast] [data-close-button]:hover { background: var(--panel-2); color: var(--text); border-color: var(--line-strong); }
-[data-sonner-toast][data-type="success"] [data-icon] { color: var(--ok); }
-[data-sonner-toast][data-type="error"] [data-icon] { color: var(--err); }
 
-input, select, textarea {
+input, select, textarea { font: inherit; }
+input:not([data-slot]), select, textarea {
   background: var(--input-bg);
   color: var(--text);
   border: 1px solid var(--line);
   border-radius: var(--ctl-radius);
   padding: 8px 10px;
   width: 100%;
-  font: inherit;
   font-size: 13px;
   line-height: 1.35;
   transition: border-color .16s ease, box-shadow .16s ease, background .16s ease;
 }
 /* Fields and selects share the 36px button height so every row lines up; the
    native checkbox/radio/range boxes keep their own size. */
-input, select { height: var(--ctl-h); }
+input:not([data-slot]), select { height: var(--ctl-h); }
 input[type="checkbox"], input[type="radio"], input[type="range"] { height: auto; }
-input:hover:not(:disabled), select:hover:not(:disabled), textarea:hover:not(:disabled) { border-color: var(--line-strong); }
-input:focus, select:focus, textarea:focus {
+input:not([data-slot]):hover:not(:disabled), select:hover:not(:disabled), textarea:hover:not(:disabled) { border-color: var(--line-strong); }
+input:not([data-slot]):focus, select:focus, textarea:focus {
   outline: none;
   border-color: rgba(124, 150, 255, .72);
   box-shadow: 0 0 0 3px var(--accent-soft);
@@ -241,7 +236,14 @@ input[type="checkbox"].check-input:focus-visible {
 }
 input[type="checkbox"].check-input:disabled { opacity: .46; cursor: not-allowed; }
 option { background: var(--panel-2); color: var(--text); }
+progress { accent-color: var(--accent); }
+* { scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--scrollbar); border: 3px solid transparent; background-clip: content-box; border-radius: 99px; }
+::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-hover); border: 3px solid transparent; background-clip: content-box; }
+}
 
+@layer components {
 .card {
   background: var(--card-bg);
   border: 1px solid var(--line);
@@ -279,12 +281,8 @@ option { background: var(--panel-2); color: var(--text); }
 .badge.err { color: var(--err); border-color: rgba(255, 122, 138, .28); background: rgba(255, 122, 138, .07); }
 .badge.run { color: var(--warn); border-color: rgba(242, 193, 92, .28); background: rgba(242, 193, 92, .07); }
 
-/* Two content measures only: browse/flow pages fill the shell, management and
-   account pages take this one. A narrower page must centre itself — otherwise it
-   hugs the sidebar and stops lining up with its own header and sibling tabs — and
-   it must not invent its own width, because two settings pages would then differ
-   by a few pixels that read as a bug. */
-.page-column { width: 100%; max-width: 1080px; margin-inline: auto; }
+/* Full-site content width is governed once by App.vue's <main> (max-width: 1440px),
+   so every tab shares the exact same left/right measure without layout jumps. */
 .page-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
 .page-head .title { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .page-head h2 { margin: 0; font-size: 23px; font-weight: 650; line-height: 1.2; }
@@ -297,6 +295,12 @@ option { background: var(--panel-2); color: var(--text); }
   background: linear-gradient(145deg, rgba(124, 150, 255, .24), rgba(124, 150, 255, .07));
   border: 1px solid rgba(124, 150, 255, .24);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .08);
+}
+html[data-theme="light"] .icon-tile {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: rgba(76, 102, 232, .18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .6);
 }
 .count-pill {
   display: inline-flex; align-items: center; gap: 6px;
@@ -345,9 +349,19 @@ option { background: var(--panel-2); color: var(--text); }
   animation: pulse 1.3s infinite;
 }
 @keyframes pulse { to { background-position: -200% 0; } }
+}
 
-progress { accent-color: var(--accent); }
-* { scrollbar-width: thin; scrollbar-color: var(--scrollbar) transparent; }
-::-webkit-scrollbar { width: 10px; height: 10px; }
-::-webkit-scrollbar-thumb { background: var(--scrollbar); border: 3px solid transparent; background-clip: content-box; border-radius: 99px; }
-::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-hover); border: 3px solid transparent; background-clip: content-box; }
+/* vue-sonner/style.css is imported unlayered inside Sonner.vue, so overrides
+   must also stay unlayered to beat its [data-styled="true"] rules in dark mode. */
+[data-sonner-toast][data-styled="true"] [data-close-button] {
+  border-color: var(--line);
+  color: var(--muted);
+  background: var(--panel);
+}
+[data-sonner-toast][data-styled="true"]:hover [data-close-button]:hover {
+  background: var(--panel-2);
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+[data-sonner-toast][data-type="success"] [data-icon] { color: var(--ok); }
+[data-sonner-toast][data-type="error"] [data-icon] { color: var(--err); }

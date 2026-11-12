@@ -21,8 +21,8 @@ func TestYouTubeAnalyze(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Analyze(%q): %v", raw, err)
 		}
-		if ids.BVID != want {
-			t.Fatalf("Analyze(%q) = %q, want %q", raw, ids.BVID, want)
+		if ids.ExternalID != want {
+			t.Fatalf("Analyze(%q) = %q, want %q", raw, ids.ExternalID, want)
 		}
 	}
 	if !y.Match("https://www.youtube.com/@jawed") {

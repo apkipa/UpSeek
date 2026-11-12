@@ -86,21 +86,24 @@ UPSEEK_RETRY_TASK 必须是 message.type=DELAY 类型：出口限流遇到 429/-
 
 ## 4. 启动配置（config.yaml + 环境变量覆盖）
 
-模型端点、维度、凭据等运行期参数不在这里，它们在 `sys_config`（第 12 节）。进程级接线读 `golang/config.yaml`，环境变量只作为部署/CI 的覆盖层。
+模型端点、维度、凭据等运行期参数不在这里，它们在 `sys_config`（第 12 节）。进程级接线由 `knadh/koanf/v2` 读取 `golang/config.yaml` 并叠加环境变量覆盖。
 
-读取顺序：内置默认值 → `config.yaml` → 环境变量。`UPSEEK_CONFIG` 未设置时读取工作目录下的 `config.yaml`；显式指定的文件不存在、YAML 未知字段或非法 duration 都会让启动失败，默认文件缺失则回退默认值并打印日志提示。
+读取顺序：内置默认值 → `config.yaml` → 环境变量。`UPSEEK_CONFIG` 未设置时读取工作目录下的 `config.yaml`；显式指定的文件不存在、YAML 未知字段、非法 duration/boolean 或少于 8 位的显式 `admin.password` 都会让启动失败，默认文件缺失则回退默认值并打印日志提示。环境变量名统一为 `UPSEEK_` + YAML 路径大写（首段 `_` 对应层级 `.`），并按 `os.LookupEnv` 生效（显式设为空串同样会覆盖文件值）。
 
-仓库内的 `golang/config.yaml` 只含本地开发默认值。生产环境用 `UPSEEK_CONFIG` 指向仓库外的部署配置，或用环境变量注入凭据，不要把真实密钥提交进仓库。
+仓库内的 `golang/config.yaml` 只含本地开发默认值（例如开发口令 `admin1234` 与控制台 `text` 日志）。生产环境用 `UPSEEK_CONFIG` 指向仓库外的部署配置，或用环境变量注入凭据，不要把真实密钥提交进仓库。
 
-### 基础设施
+### 基础设施与日志
 
-| YAML 键 | 环境变量覆盖 | 默认 | 说明 |
+| YAML 键 | 环境变量覆盖 | 内置默认 | 说明 |
 |---|---|---|---|
 | `http.addr` | `UPSEEK_HTTP_ADDR` | `:8090` | HTTP 监听地址 |
-| `mysql.dsn` | `UPSEEK_MYSQL_DSN` | `root:upseek@tcp(127.0.0.1:3307)/upseek?parseTime=true...` | MySQL DSN |
-| `redis.core_addr` | `UPSEEK_REDIS_CORE` | `127.0.0.1:6380` | 会话/限流 Redis |
-| `redis.cache_addr` | `UPSEEK_REDIS_CACHE` | `127.0.0.1:6381` | 缓存 Redis |
-| `qdrant.url` | `UPSEEK_QDRANT_URL` | `http://127.0.0.1:6333` | Qdrant REST |
+| `http.cookie_secure` | `UPSEEK_HTTP_COOKIE_SECURE` | `false` | TLS 反代后置 `true`，为会话 Cookie 附带 `Secure` |
+| `http.trusted_proxies` | `UPSEEK_HTTP_TRUSTED_PROXIES` | 空（不信任转发头） | 可信反代 IP/CIDR 列表（环境变量以逗号分隔），供登录限流识别真实客户端 IP |
+| `log.level` / `log.format` | `UPSEEK_LOG_LEVEL` / `UPSEEK_LOG_FORMAT` | `info` / `json` | 进程日志级别（`debug/info/warn/error`）与格式（`json/text`；`golang/config.yaml` 设为 `text`） |
+| `mysql.dsn` | `UPSEEK_MYSQL_DSN` | `root:upseek@tcp(127.0.0.1:3307)/upseek?parseTime=true...` | MySQL DSN（打开时自动补齐 `parseTime=true`、`loc=UTC` 与 `time_zone='+00:00'`） |
+| `redis.core_addr` | `UPSEEK_REDIS_CORE_ADDR` | `127.0.0.1:6380` | 会话/限流 Redis（支持 `host:port` 或 `redis://` / `rediss://` URL） |
+| `redis.cache_addr` | `UPSEEK_REDIS_CACHE_ADDR` | `127.0.0.1:6381` | 缓存 Redis（同上） |
+| `qdrant.url` / `qdrant.api_key` | `UPSEEK_QDRANT_URL` / `UPSEEK_QDRANT_API_KEY` | `http://127.0.0.1:6333` / 空 | Qdrant REST 地址与可选 `api-key` 请求头 |
 | `bleve.root` | `UPSEEK_BLEVE_ROOT` | `./data/bleve` | 字幕索引目录（单实例持有） |
 | `s3.endpoint` | `UPSEEK_S3_ENDPOINT` | `http://127.0.0.1:8333` | S3 网关 |
 | `s3.access_key` / `s3.secret_key` | `UPSEEK_S3_ACCESS_KEY` / `UPSEEK_S3_SECRET_KEY` | `upseek` / `upseeksecret` | S3 凭据 |
@@ -110,28 +113,28 @@ UPSEEK_RETRY_TASK 必须是 message.type=DELAY 类型：出口限流遇到 429/-
 
 ### 队列与调度
 
-| YAML 键 | 环境变量覆盖 | 默认 | 说明 |
+| YAML 键 | 环境变量覆盖 | 内置默认 | 说明 |
 |---|---|---|---|
-| `mq.endpoint` | `UPSEEK_MQ_ENDPOINT` | 空 | RocketMQ gRPC 端点（如 `127.0.0.1:8081`）；为空且未显式开启进程内调度时启动失败 |
+| `mq.endpoint` | `UPSEEK_MQ_ENDPOINT` | 空 | RocketMQ gRPC 端点（如 `127.0.0.1:8081`）；`dispatch.in_process=false` 时必填 |
 | `mq.access_key` / `mq.secret_key` | `UPSEEK_MQ_ACCESS_KEY` / `UPSEEK_MQ_SECRET_KEY` | 空 | broker 未开 ACL 时留空 |
-| `dispatch.in_process` | `UPSEEK_INPROCESS_DISPATCH` | `false` | 仅单进程开发：`true` 时允许无 MQ 的进程内轮询；该模式没有延迟重试 Topic、DLQ 接管与跨进程租约，不得用于部署 |
+| `dispatch.in_process` | `UPSEEK_DISPATCH_IN_PROCESS` | `false` | 仅单进程开发：`true` 时强制走进程内轮询（忽略 `mq.endpoint`）；该模式没有延迟重试 Topic、DLQ 接管与跨进程租约，不得用于部署 |
 
 仓库内的 `golang/config.yaml` 把 `mq.endpoint` 设为 `127.0.0.1:8081`；内置默认仍为空，所以不提供 `config.yaml` 的部署必须显式给端点，或显式开启进程内调度。
 
 ### 账号与会话
 
-| YAML 键 | 环境变量覆盖 | 默认 | 说明 |
+| YAML 键 | 环境变量覆盖 | 内置默认 | 说明 |
 |---|---|---|---|
-| `admin.username` / `admin.password` | `UPSEEK_ADMIN_USER` / `UPSEEK_ADMIN_PASSWORD` | `admin` / `admin` | 初始管理员；仅在用户表为空时创建一次 |
-| `session.ttl` | `UPSEEK_SESSION_TTL` | `168h` | 会话有效期；接受 Go duration 或整数秒 |
+| `admin.username` / `admin.password` | `UPSEEK_ADMIN_USERNAME` / `UPSEEK_ADMIN_PASSWORD` | `admin` / 空 | 初始管理员（仅空库首次启动写入）；未配密码时自动生成随机密码打印到启动日志，仓库内 `golang/config.yaml` 设为 `admin1234` |
+| `session.ttl` | `UPSEEK_SESSION_TTL` | `168h` | 会话有效期；接受正数 Go duration 或整数秒 |
 
-环境变量为空字符串时不覆盖文件值；`UPSEEK_INPROCESS_DISPATCH` 接受 `1/true/yes/on` 与 `0/false/no/off`。
+布尔型环境变量接受 `1/true/yes/on` 与 `0/false/no/off`。
 
 ## 5. 不需要手动创建的东西
 
 | 资源 | 创建方式 |
 |---|---|
-| MySQL 库与 5 张表 | compose 的 `MYSQL_DATABASE` + 后端启动时 `db.Migrate` 用 goose 跑内嵌迁移（`golang/internal/db/migrations`，已应用版本记在 `goose_db_version`）；`0002` 把走过 `video_tag` 字典的库折回 `video_item.tags_json` 再删表 |
+| MySQL 库与 5 张表 | compose 的 `MYSQL_DATABASE` + 后端启动时 `db.Migrate` 用 goose 跑内嵌迁移（`golang/internal/db/migrations`，已应用版本记在 `goose_db_version`） |
 | 初始管理员 | `db.BootstrapAdmin`（用户表为空时写一条 ADMIN） |
 | `ai.visual/asr/llm.config` | 首次启动由 `providers.SeedDefaults` 写入默认值，已存在的行不覆盖 |
 | S3 两个桶与生命周期规则 | compose 的 `s3-init` 一次性任务 |
@@ -169,7 +172,7 @@ go build ./cmd/upseek
 UPSEEK_CONFIG=/etc/upseek/config.yaml ./upseek
 
 # C) 进程内轮询（仅单进程调试：无延迟重试 Topic / DLQ / 跨进程租约）
-UPSEEK_INPROCESS_DISPATCH=1 ./upseek
+UPSEEK_DISPATCH_IN_PROCESS=1 ./upseek
 ```
 
 - 模型来自 `sys_config`：启动会补写缺失的 `ai.*.config`，并打印当前 `visual model` / `summary model`。
@@ -187,7 +190,7 @@ curl -s http://127.0.0.1:8090/readyz    # mysql / redis_core 状态
 
 ```bash
 curl -s -c /tmp/jar -H 'Content-Type: application/json' \
-  -d '{"username":"admin","password":"admin"}' \
+  -d '{"username":"admin","password":"admin1234"}' \
   http://127.0.0.1:8090/api/v1/auth/login
 ```
 
@@ -215,7 +218,7 @@ curl -s -c /tmp/jar -H 'Content-Type: application/json' \
 ```bash
 cd frontend
 npm ci
-npm run dev       # http://127.0.0.1:5173，/api 代理到 127.0.0.1:8090
+npm run dev       # http://127.0.0.1:5173，/api 默认代理到 127.0.0.1:8090（可用 UPSEEK_API_PROXY 覆盖）
 npm run build     # 产物在 dist/
 npm run preview   # http://127.0.0.1:4173，同样代理 /api
 ```
@@ -238,7 +241,7 @@ uv run python -m upseek_inference.serve asr    --port 8101
 uv run python -m upseek_inference.serve visual --port 8102
 ```
 
-- 默认监听 `127.0.0.1`；`GET /healthz`，`GET /readyz`（模型加载中返回 503）。
+- 默认监听 `127.0.0.1`（可用 `--host / --port / --log-level` 或环境变量 `UPSEEK_INFER_HOST / UPSEEK_INFER_PORT / UPSEEK_INFER_LOG_LEVEL` 指定）；`GET /healthz`，`GET /readyz`（模型加载中返回 503）。
 - 权重离线加载（`HF_HUB_OFFLINE=1` + `local_files_only`）：`OpenMOSS-Team/MOSS-Transcribe-Diarize` 与 `tencent/WeMM-Embedding-2B` 必须事先在 HuggingFace 缓存里（默认 `~/.cache/huggingface`，可用 `HF_HOME` 改）。
 - 两个进程可同卡并发；实测同时驻留约 10.9 GB 显存（16 GB 卡），显存与并发约束见 `upseek_inference/serve.py` 顶部注释。
 
@@ -289,7 +292,7 @@ uv run python -m upseek_inference.serve visual --port 8102
 - `GET /api/v1/users`：列出 `id / username / role / status / created_at`。
 - `POST /api/v1/users`：请求体 `{"username":"...","password":"...","role":"VIEWER|MEMBER|ADMIN"}`；用户名唯一，密码至少 8 位。
 - `PATCH /api/v1/users/{id}`：`{"status"?: "ACTIVE|DISABLED", "role"?: "..."}`。禁用或改角色会删除该用户全部 Redis 会话（旧 Cookie 立即 401）；不允许禁用自己。
-- 首次启动仍按 `admin.username` / `admin.password`（或 `UPSEEK_ADMIN_USER` / `UPSEEK_ADMIN_PASSWORD` 覆盖）初始化默认 ADMIN。
+- 首次启动仍按 `admin.username` / `admin.password`（或 `UPSEEK_ADMIN_USERNAME` / `UPSEEK_ADMIN_PASSWORD` 覆盖；空密码自动生成随机初始口令并打日志）初始化默认 ADMIN。
 
 ### 其他旋钮
 
@@ -309,10 +312,7 @@ uv run python -m upseek_inference.serve visual --port 8102
 
 任务中心面板里的"运行日志"是另一套：`golang/internal/tasklive` 写 Redis `upseek:task:log:{group_id}`（TTL 7d、上限 200 条），面向用户展示过程，不是运维日志。
 
-| 环境变量 | 默认 | 说明 |
-|---|---|---|
-| `UPSEEK_LOG_LEVEL` | `info` | `debug / info / warn / error` |
-| `UPSEEK_LOG_FORMAT` | `json` | `json` 或 `text`（本地调试用控制台格式） |
+日志级别与格式由 `config.yaml` 的 `log.level` / `log.format`（或 `UPSEEK_LOG_LEVEL` / `UPSEEK_LOG_FORMAT`）统一配置，见第 4 节。
 
 ## 13. 重置与清理
 
@@ -336,4 +336,4 @@ docker exec upseek-redis-cache-1 sh -lc \
 4. 按服务画像配 `deploy.resources` 上限。
 5. 镜像 tag 已 pin 到 compose 实值（mysql:8.4.13 / redis:8.8-alpine / qdrant:v1.20.0 / seaweedfs:4.48 / rocketmq:5.5.0）；升级前先查 registry 再同步 compose 与本表。
 
-另：HTTP 侧目前没有 TLS，Session Cookie 也未加 `Secure`；对外暴露必须放在 TLS 反向代理之后。
+另：HTTP 侧本身不终止 TLS；对外暴露时请放在 TLS 反向代理之后，并开启 `http.cookie_secure: true` 与精确的 `http.trusted_proxies`。

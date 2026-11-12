@@ -1,6 +1,10 @@
 package search
 
-import "testing"
+import (
+	"testing"
+
+	"upseek/internal/subtitle"
+)
 
 func TestNormalizeCaseMask(t *testing.T) {
 	out, mask := NormalizeWithCase("Hello World")
@@ -28,7 +32,7 @@ func TestNormalizeTreatsSingleQuotesAsPausePunctuation(t *testing.T) {
 }
 
 func TestBuildDocCarriesCaseMask(t *testing.T) {
-	doc := BuildDoc(1, "cc", []Segment{
+	doc := BuildDoc(1, "cc", []subtitle.Segment{
 		{StartMs: 0, EndMs: 1000, Text: "Hello"},
 		{StartMs: 1000, EndMs: 2000, Text: "World"},
 	})

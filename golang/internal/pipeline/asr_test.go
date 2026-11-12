@@ -3,16 +3,16 @@ package pipeline
 import (
 	"testing"
 
-	"upseek/internal/infer"
+	"upseek/internal/subtitle"
 )
 
 func TestMergeSeamPicksNearestBoundary(t *testing.T) {
-	left := []infer.Segment{
+	left := []subtitle.Segment{
 		{StartMs: 0, EndMs: 1000, Text: "a"},
 		{StartMs: 1000, EndMs: 2000, Text: "b"},
 		{StartMs: 2000, EndMs: 3000, Text: "c"},
 	}
-	right := []infer.Segment{
+	right := []subtitle.Segment{
 		{StartMs: 2000, EndMs: 3000, Text: "c"},
 		{StartMs: 3000, EndMs: 4000, Text: "d"},
 	}
@@ -51,7 +51,7 @@ func TestDedupeTextDropsRepeatedPrefix(t *testing.T) {
 }
 
 func TestTagSpeakers(t *testing.T) {
-	segs := []infer.Segment{{Spk: "S01", Text: "a"}, {Spk: "", Text: "b"}}
+	segs := []subtitle.Segment{{Spk: "S01", Text: "a"}, {Spk: "", Text: "b"}}
 	tagSpeakers(segs, 2)
 	if segs[0].Spk != "S01@2" {
 		t.Fatalf("spk = %q", segs[0].Spk)

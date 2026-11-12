@@ -4,319 +4,290 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/goccy/go-yaml"
+	"github.com/go-viper/mapstructure/v2"
+	kmaps "github.com/knadh/koanf/maps"
+	"github.com/knadh/koanf/parsers/yaml"
+	"github.com/knadh/koanf/providers/confmap"
+	"github.com/knadh/koanf/providers/env/v2"
+	"github.com/knadh/koanf/providers/rawbytes"
+	"github.com/knadh/koanf/v2"
 )
 
 // Config holds process-level wiring. Runtime knobs live in sys_config instead;
-// everything here is bootstrap-only. The default source is config.yaml, with
-// environment variables as deployment overrides.
+// everything here is bootstrap-only. Precedence is built-in defaults <
+// config.yaml < UPSEEK_* environment variables (DESIGN_v2 §2.4).
 type Config struct {
-	HTTPAddr string
+	HTTPAddr           string   `koanf:"http.addr"`
+	HTTPCookieSecure   bool     `koanf:"http.cookie_secure"`
+	HTTPTrustedProxies []string `koanf:"http.trusted_proxies"`
 
-	MySQLDSN string
+	LogLevel  string `koanf:"log.level"`
+	LogFormat string `koanf:"log.format"`
 
-	RedisCoreAddr  string
-	RedisCacheAddr string
+	MySQLDSN string `koanf:"mysql.dsn"`
 
-	S3Endpoint   string
-	S3AccessKey  string
-	S3SecretKey  string
-	S3Region     string
-	S3PermBucket string
-	S3TmpBucket  string
+	RedisCoreAddr  string `koanf:"redis.core_addr"`
+	RedisCacheAddr string `koanf:"redis.cache_addr"`
 
-	QdrantURL string
-	BleveRoot string
+	S3Endpoint   string `koanf:"s3.endpoint"`
+	S3AccessKey  string `koanf:"s3.access_key"`
+	S3SecretKey  string `koanf:"s3.secret_key"`
+	S3Region     string `koanf:"s3.region"`
+	S3PermBucket string `koanf:"s3.perm_bucket"`
+	S3TmpBucket  string `koanf:"s3.tmp_bucket"`
+
+	QdrantURL    string `koanf:"qdrant.url"`
+	QdrantAPIKey string `koanf:"qdrant.api_key"`
+	BleveRoot    string `koanf:"bleve.root"`
 
 	// YtDLP is the yt-dlp binary used by the YouTube extractor.
-	YtDLP string
+	YtDLP string `koanf:"ytdlp"`
 
-	MQEndpoint  string
-	MQAccessKey string
-	MQSecretKey string
+	MQEndpoint  string `koanf:"mq.endpoint"`
+	MQAccessKey string `koanf:"mq.access_key"`
+	MQSecretKey string `koanf:"mq.secret_key"`
 
 	// InProcessDispatch is an explicit single-process development escape hatch.
 	// Without it an empty MQ endpoint is a startup error, so a deployment cannot
 	// silently lose the broker's retry/DLQ/lease guarantees (§3.1.4, §6.3).
-	InProcessDispatch bool
+	InProcessDispatch bool `koanf:"dispatch.in_process"`
 
-	AdminUsername string
-	AdminPassword string
+	AdminUsername string `koanf:"admin.username"`
+	AdminPassword string `koanf:"admin.password"`
 
-	SessionTTL time.Duration
+	SessionTTL time.Duration `koanf:"session.ttl"`
 
 	// Source is the config file that was loaded, or empty when only built-in
 	// defaults and environment overrides were used.
-	Source string
+	Source string `koanf:"-"`
 }
 
 const defaultPath = "config.yaml"
 
-// fileConfig mirrors the YAML schema. Pointer fields distinguish an omitted key
-// from an explicit zero value so a config file can override only what it sets.
-type fileConfig struct {
-	HTTP     *fileHTTP     `yaml:"http"`
-	MySQL    *fileMySQL    `yaml:"mysql"`
-	Redis    *fileRedis    `yaml:"redis"`
-	S3       *fileS3       `yaml:"s3"`
-	Qdrant   *fileQdrant   `yaml:"qdrant"`
-	Bleve    *fileBleve    `yaml:"bleve"`
-	YtDLP    *string       `yaml:"ytdlp"`
-	MQ       *fileMQ       `yaml:"mq"`
-	Dispatch *fileDispatch `yaml:"dispatch"`
-	Admin    *fileAdmin    `yaml:"admin"`
-	Session  *fileSession  `yaml:"session"`
-}
-
-type fileHTTP struct {
-	Addr *string `yaml:"addr"`
-}
-
-type fileMySQL struct {
-	DSN *string `yaml:"dsn"`
-}
-
-type fileRedis struct {
-	CoreAddr  *string `yaml:"core_addr"`
-	CacheAddr *string `yaml:"cache_addr"`
-}
-
-type fileS3 struct {
-	Endpoint   *string `yaml:"endpoint"`
-	AccessKey  *string `yaml:"access_key"`
-	SecretKey  *string `yaml:"secret_key"`
-	Region     *string `yaml:"region"`
-	PermBucket *string `yaml:"perm_bucket"`
-	TmpBucket  *string `yaml:"tmp_bucket"`
-}
-
-type fileQdrant struct {
-	URL *string `yaml:"url"`
-}
-
-type fileBleve struct {
-	Root *string `yaml:"root"`
-}
-
-type fileMQ struct {
-	Endpoint  *string `yaml:"endpoint"`
-	AccessKey *string `yaml:"access_key"`
-	SecretKey *string `yaml:"secret_key"`
-}
-
-type fileDispatch struct {
-	InProcess *bool `yaml:"in_process"`
-}
-
-type fileAdmin struct {
-	Username *string `yaml:"username"`
-	Password *string `yaml:"password"`
-}
-
-type fileSession struct {
-	TTL *string `yaml:"ttl"`
+// knownSections lists the top-level YAML sections (plus single-word "ytdlp")
+// owned by Config so unrelated UPSEEK_* test/probe variables are ignored.
+var knownSections = map[string]bool{
+	"http":     true,
+	"log":      true,
+	"mysql":    true,
+	"redis":    true,
+	"s3":       true,
+	"qdrant":   true,
+	"bleve":    true,
+	"ytdlp":    true,
+	"mq":       true,
+	"dispatch": true,
+	"admin":    true,
+	"session":  true,
 }
 
 // Load reads bootstrap configuration in this order: built-in defaults, then the
-// config file, then environment overrides. An explicitly selected file must
-// exist; the default config.yaml is optional so existing env-only deployments
-// keep working.
+// config file, then UPSEEK_* environment overrides. An explicitly selected file
+// must exist; the default config.yaml is optional so env-only deployments keep
+// working.
 func Load() (Config, error) {
-	cfg := defaults()
+	k := koanf.New(".")
+	if err := k.Load(confmap.Provider(defaultMap(), "."), nil); err != nil {
+		return Config{}, fmt.Errorf("load defaults: %w", err)
+	}
 
 	path := os.Getenv("UPSEEK_CONFIG")
 	explicit := path != ""
 	if !explicit {
 		path = defaultPath
 	}
-	if err := applyFile(&cfg, path, explicit); err != nil {
+
+	var source string
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) || explicit {
+			return Config{}, fmt.Errorf("config file %q: %w", path, err)
+		}
+	} else {
+		// A section header with all children commented out (e.g. "s3:\n  # ...")
+		// parses as map[string]any{"s3": nil} in YAML; keep existing section
+		// defaults instead of letting nil overwrite the sub-map.
+		if err := k.Load(rawbytes.Provider(data), yaml.Parser(), koanf.WithMergeFunc(func(src, dest map[string]any) error {
+			for key, val := range src {
+				if val == nil {
+					if _, isSection := dest[key].(map[string]any); isSection {
+						delete(src, key)
+					}
+				}
+			}
+			kmaps.Merge(src, dest)
+			return nil
+		})); err != nil {
+			return Config{}, fmt.Errorf("config file %q: %w", path, err)
+		}
+		source = path
+	}
+
+	if err := k.Load(env.Provider(".", env.Opt{
+		Prefix:        "UPSEEK_",
+		TransformFunc: transformEnv,
+	}), nil); err != nil {
+		return Config{}, fmt.Errorf("environment config: %w", err)
+	}
+
+	var cfg Config
+	decCfg := &mapstructure.DecoderConfig{
+		TagName:          "koanf",
+		Result:           &cfg,
+		ErrorUnused:      true,
+		WeaklyTypedInput: false,
+		DecodeHook: mapstructure.ComposeDecodeHookFunc(
+			boolDecodeHook,
+			durationDecodeHook,
+			stringSliceDecodeHook,
+		),
+	}
+	if err := k.UnmarshalWithConf("", &cfg, koanf.UnmarshalConf{
+		Tag:           "koanf",
+		FlatPaths:     true,
+		DecoderConfig: decCfg,
+	}); err != nil {
 		return Config{}, err
 	}
-	if err := applyEnv(&cfg); err != nil {
+
+	if err := validate(&cfg); err != nil {
 		return Config{}, err
 	}
+	cfg.Source = source
 	return cfg, nil
 }
 
-func defaults() Config {
-	return Config{
-		HTTPAddr: ":8090",
+func defaultMap() map[string]any {
+	return map[string]any{
+		"http.addr":          ":8090",
+		"http.cookie_secure": false,
+
+		"log.level":  "info",
+		"log.format": "json",
 
 		// The DATETIME columns hold UTC wall-clock, written by CURRENT_TIMESTAMP
 		// and NOW, and the API renders that same value as UTC (loc=UTC). The
 		// session time zone is pinned to +00:00 so this holds whatever the
 		// server's system or global zone is: the app must not inherit the
 		// database container's clock configuration.
-		MySQLDSN: "root:upseek@tcp(127.0.0.1:3307)/upseek?parseTime=true&charset=utf8mb4&collation=utf8mb4_0900_ai_ci&loc=UTC&time_zone=%27%2B00%3A00%27",
+		"mysql.dsn": "root:upseek@tcp(127.0.0.1:3307)/upseek?parseTime=true&charset=utf8mb4&collation=utf8mb4_0900_ai_ci&loc=UTC&time_zone=%27%2B00%3A00%27",
 
-		RedisCoreAddr:  "127.0.0.1:6380",
-		RedisCacheAddr: "127.0.0.1:6381",
+		"redis.core_addr":  "127.0.0.1:6380",
+		"redis.cache_addr": "127.0.0.1:6381",
 
-		S3Endpoint:   "http://127.0.0.1:8333",
-		S3AccessKey:  "upseek",
-		S3SecretKey:  "upseeksecret",
-		S3Region:     "us-east-1",
-		S3PermBucket: "upseek-perm",
-		S3TmpBucket:  "upseek-tmp",
+		"s3.endpoint":    "http://127.0.0.1:8333",
+		"s3.access_key":  "upseek",
+		"s3.secret_key":  "upseeksecret",
+		"s3.region":      "us-east-1",
+		"s3.perm_bucket": "upseek-perm",
+		"s3.tmp_bucket":  "upseek-tmp",
 
-		QdrantURL: "http://127.0.0.1:6333",
-		BleveRoot: "./data/bleve",
+		"qdrant.url":     "http://127.0.0.1:6333",
+		"qdrant.api_key": "",
+		"bleve.root":     "./data/bleve",
 
-		YtDLP: "yt-dlp",
+		"ytdlp": "yt-dlp",
 
-		AdminUsername: "admin",
-		AdminPassword: "admin",
+		"mq.endpoint":   "",
+		"mq.access_key": "",
+		"mq.secret_key": "",
 
-		SessionTTL: 7 * 24 * time.Hour,
+		"dispatch.in_process": false,
+
+		"admin.username": "admin",
+		"admin.password": "",
+
+		"session.ttl": 7 * 24 * time.Hour,
 	}
 }
 
-func applyFile(cfg *Config, path string, explicit bool) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			if explicit {
-				return fmt.Errorf("config file %q: %w", path, err)
-			}
-			return nil
-		}
-		return fmt.Errorf("config file %q: %w", path, err)
+// transformEnv maps UPSEEK_<SECTION>_<FIELD> onto <section>.<field> by
+// splitting only on the first underscore so snake_case field names (such as
+// s3.access_key or dispatch.in_process) map without special-case tables.
+func transformEnv(k, v string) (string, any) {
+	if k == "UPSEEK_CONFIG" {
+		return "", nil
 	}
-
-	var f fileConfig
-	if err := yaml.UnmarshalWithOptions(data, &f, yaml.DisallowUnknownField()); err != nil {
-		return fmt.Errorf("config file %q: %w", path, err)
+	rest := strings.ToLower(strings.TrimPrefix(k, "UPSEEK_"))
+	if rest == "ytdlp" {
+		return "ytdlp", v
 	}
-
-	if f.HTTP != nil && f.HTTP.Addr != nil {
-		cfg.HTTPAddr = *f.HTTP.Addr
+	sec, field, ok := strings.Cut(rest, "_")
+	if !ok || field == "" || !knownSections[sec] {
+		return "", nil
 	}
-	if f.MySQL != nil && f.MySQL.DSN != nil {
-		cfg.MySQLDSN = *f.MySQL.DSN
-	}
-	if f.Redis != nil {
-		if f.Redis.CoreAddr != nil {
-			cfg.RedisCoreAddr = *f.Redis.CoreAddr
-		}
-		if f.Redis.CacheAddr != nil {
-			cfg.RedisCacheAddr = *f.Redis.CacheAddr
-		}
-	}
-	if f.S3 != nil {
-		if f.S3.Endpoint != nil {
-			cfg.S3Endpoint = *f.S3.Endpoint
-		}
-		if f.S3.AccessKey != nil {
-			cfg.S3AccessKey = *f.S3.AccessKey
-		}
-		if f.S3.SecretKey != nil {
-			cfg.S3SecretKey = *f.S3.SecretKey
-		}
-		if f.S3.Region != nil {
-			cfg.S3Region = *f.S3.Region
-		}
-		if f.S3.PermBucket != nil {
-			cfg.S3PermBucket = *f.S3.PermBucket
-		}
-		if f.S3.TmpBucket != nil {
-			cfg.S3TmpBucket = *f.S3.TmpBucket
-		}
-	}
-	if f.Qdrant != nil && f.Qdrant.URL != nil {
-		cfg.QdrantURL = *f.Qdrant.URL
-	}
-	if f.Bleve != nil && f.Bleve.Root != nil {
-		cfg.BleveRoot = *f.Bleve.Root
-	}
-	if f.YtDLP != nil {
-		cfg.YtDLP = *f.YtDLP
-	}
-	if f.MQ != nil {
-		if f.MQ.Endpoint != nil {
-			cfg.MQEndpoint = *f.MQ.Endpoint
-		}
-		if f.MQ.AccessKey != nil {
-			cfg.MQAccessKey = *f.MQ.AccessKey
-		}
-		if f.MQ.SecretKey != nil {
-			cfg.MQSecretKey = *f.MQ.SecretKey
-		}
-	}
-	if f.Dispatch != nil && f.Dispatch.InProcess != nil {
-		cfg.InProcessDispatch = *f.Dispatch.InProcess
-	}
-	if f.Admin != nil {
-		if f.Admin.Username != nil {
-			cfg.AdminUsername = *f.Admin.Username
-		}
-		if f.Admin.Password != nil {
-			cfg.AdminPassword = *f.Admin.Password
-		}
-	}
-	if f.Session != nil && f.Session.TTL != nil {
-		ttl, err := parseDuration(*f.Session.TTL)
-		if err != nil {
-			return fmt.Errorf("config file %q: session.ttl: %w", path, err)
-		}
-		if ttl <= 0 {
-			return fmt.Errorf("config file %q: session.ttl must be positive", path)
-		}
-		cfg.SessionTTL = ttl
-	}
-
-	cfg.Source = path
-	return nil
+	return sec + "." + field, v
 }
 
-func applyEnv(cfg *Config) error {
-	cfg.HTTPAddr = envOr("UPSEEK_HTTP_ADDR", cfg.HTTPAddr)
-	cfg.MySQLDSN = envOr("UPSEEK_MYSQL_DSN", cfg.MySQLDSN)
-	cfg.RedisCoreAddr = envOr("UPSEEK_REDIS_CORE", cfg.RedisCoreAddr)
-	cfg.RedisCacheAddr = envOr("UPSEEK_REDIS_CACHE", cfg.RedisCacheAddr)
-	cfg.S3Endpoint = envOr("UPSEEK_S3_ENDPOINT", cfg.S3Endpoint)
-	cfg.S3AccessKey = envOr("UPSEEK_S3_ACCESS_KEY", cfg.S3AccessKey)
-	cfg.S3SecretKey = envOr("UPSEEK_S3_SECRET_KEY", cfg.S3SecretKey)
-	cfg.S3Region = envOr("UPSEEK_S3_REGION", cfg.S3Region)
-	cfg.S3PermBucket = envOr("UPSEEK_S3_PERM_BUCKET", cfg.S3PermBucket)
-	cfg.S3TmpBucket = envOr("UPSEEK_S3_TMP_BUCKET", cfg.S3TmpBucket)
-	cfg.QdrantURL = envOr("UPSEEK_QDRANT_URL", cfg.QdrantURL)
-	cfg.BleveRoot = envOr("UPSEEK_BLEVE_ROOT", cfg.BleveRoot)
-	cfg.YtDLP = envOr("UPSEEK_YTDLP", cfg.YtDLP)
-	cfg.MQEndpoint = envOr("UPSEEK_MQ_ENDPOINT", cfg.MQEndpoint)
-	cfg.MQAccessKey = envOr("UPSEEK_MQ_ACCESS_KEY", cfg.MQAccessKey)
-	cfg.MQSecretKey = envOr("UPSEEK_MQ_SECRET_KEY", cfg.MQSecretKey)
-	cfg.AdminUsername = envOr("UPSEEK_ADMIN_USER", cfg.AdminUsername)
-	cfg.AdminPassword = envOr("UPSEEK_ADMIN_PASSWORD", cfg.AdminPassword)
-
-	if v := os.Getenv("UPSEEK_INPROCESS_DISPATCH"); v != "" {
-		b, err := parseBool(v)
-		if err != nil {
-			return fmt.Errorf("UPSEEK_INPROCESS_DISPATCH: %w", err)
-		}
-		cfg.InProcessDispatch = b
+func boolDecodeHook(from, to reflect.Type, data any) (any, error) {
+	if to.Kind() != reflect.Bool || from.Kind() != reflect.String {
+		return data, nil
 	}
-	if v := os.Getenv("UPSEEK_SESSION_TTL"); v != "" {
-		ttl, err := parseDuration(v)
-		if err != nil {
-			return fmt.Errorf("UPSEEK_SESSION_TTL: %w", err)
+	return parseBool(data.(string))
+}
+
+func durationDecodeHook(from, to reflect.Type, data any) (any, error) {
+	if to != reflect.TypeFor[time.Duration]() {
+		return data, nil
+	}
+	switch v := data.(type) {
+	case time.Duration:
+		return v, nil
+	case int:
+		return time.Duration(v) * time.Second, nil
+	case int64:
+		return time.Duration(v) * time.Second, nil
+	case string:
+		return parseDuration(v)
+	default:
+		return data, nil
+	}
+}
+
+func stringSliceDecodeHook(from, to reflect.Type, data any) (any, error) {
+	if to != reflect.TypeFor[[]string]() || from.Kind() != reflect.String {
+		return data, nil
+	}
+	s := strings.TrimSpace(data.(string))
+	if s == "" {
+		return []string(nil), nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
 		}
-		if ttl <= 0 {
-			return fmt.Errorf("UPSEEK_SESSION_TTL must be positive")
-		}
-		cfg.SessionTTL = ttl
+	}
+	return out, nil
+}
+
+func validate(cfg *Config) error {
+	if cfg.SessionTTL <= 0 {
+		return fmt.Errorf("session.ttl must be positive")
+	}
+	if strings.TrimSpace(cfg.AdminUsername) == "" {
+		return fmt.Errorf("admin.username must not be empty")
+	}
+	if cfg.AdminPassword != "" && len(cfg.AdminPassword) < 8 {
+		return fmt.Errorf("admin.password must be at least 8 characters when set")
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.LogLevel)) {
+	case "", "debug", "info", "warn", "warning", "error":
+	default:
+		return fmt.Errorf("log.level: unsupported level %q", cfg.LogLevel)
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.LogFormat)) {
+	case "", "json", "text":
+	default:
+		return fmt.Errorf("log.format: unsupported format %q", cfg.LogFormat)
 	}
 	return nil
-}
-
-func envOr(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
 }
 
 func parseBool(v string) (bool, error) {
@@ -331,6 +302,9 @@ func parseBool(v string) (bool, error) {
 }
 
 func parseDuration(v string) (time.Duration, error) {
+	if v == "" {
+		return 0, fmt.Errorf("invalid duration %q", v)
+	}
 	if d, err := time.ParseDuration(v); err == nil {
 		return d, nil
 	}

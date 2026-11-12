@@ -16,7 +16,7 @@ func TestBilibiliLive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("analyze: %v", err)
 	}
-	if ids.BVID != "BV1GJ411x7h7" || ids.PageNo != 1 {
+	if ids.ExternalID != "BV1GJ411x7h7" || ids.PageNo != 1 {
 		t.Fatalf("ids %+v", ids)
 	}
 
@@ -49,13 +49,6 @@ func TestBilibiliLive(t *testing.T) {
 	}
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 func TestBilibiliDynamicSessdata(t *testing.T) {
 	v := "first"
 	b := NewBilibiliDynamic(func() string { return v })
@@ -68,5 +61,24 @@ func TestBilibiliDynamicSessdata(t *testing.T) {
 	}
 	if static := NewBilibili("fixed"); static.sess() != "fixed" {
 		t.Fatalf("static constructor broken")
+	}
+}
+
+func TestRegistryRenderPolymorphicDispatch(t *testing.T) {
+	reg := NewRegistry([]Extractor{NewBilibili(""), NewYouTube("yt-dlp")}, nil)
+	if got := reg.Render(IDs{Platform: "bilibili", ExternalID: "BV1GJ411x7h7", PageNo: 2}, 134); got != "https://www.bilibili.com/video/BV1GJ411x7h7?p=2&t=134" {
+		t.Fatalf("bilibili render = %q", got)
+	}
+	if got := reg.Render(IDs{Platform: "bilibili", ExternalID: "BV1GJ411x7h7", PageNo: 0}, 12); got != "https://www.bilibili.com/video/BV1GJ411x7h7?p=1&t=12" {
+		t.Fatalf("bilibili page clamp = %q", got)
+	}
+	if got := reg.Render(IDs{Platform: "youtube", ExternalID: "jNQXAC9IVRw"}, 42); got != "https://www.youtube.com/watch?v=jNQXAC9IVRw&t=42s" {
+		t.Fatalf("youtube render = %q", got)
+	}
+	if got := reg.Render(IDs{Platform: "other", RawURL: "https://example.com/v"}, 99); got != "https://example.com/v" {
+		t.Fatalf("other fallback = %q", got)
+	}
+	if got := (*Registry)(nil).Render(IDs{Platform: "bilibili", RawURL: "https://fallback"}, 5); got != "https://fallback" {
+		t.Fatalf("nil registry fallback = %q", got)
 	}
 }

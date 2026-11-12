@@ -8,6 +8,7 @@ import (
 
 	"upseek/internal/orchestrator"
 	"upseek/internal/search"
+	"upseek/internal/subtitle"
 	"upseek/internal/tasks"
 )
 
@@ -57,7 +58,7 @@ func (d *Dispatcher) runIndex(ctx context.Context, row *tasks.Row) (orchestrator
 		if err != nil {
 			return orchestrator.Result{}, fmt.Errorf("read %s: %w", key, err)
 		}
-		var segs []search.Segment
+		var segs []subtitle.Segment
 		if err := json.Unmarshal(raw, &segs); err != nil {
 			return orchestrator.Result{}, fmt.Errorf("decode %s: %w", key, err)
 		}

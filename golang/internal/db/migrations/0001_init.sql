@@ -42,7 +42,6 @@ CREATE TABLE IF NOT EXISTS video_item (
     pub_time            DATETIME        NULL     COMMENT '视频发布时间',
     cover_key           VARCHAR(255)    NOT NULL DEFAULT '' COMMENT 'upseek-perm 封面对象 key',
     source_url          VARCHAR(512)    NOT NULL DEFAULT '' COMMENT '外部原视频跳转 URL',
-    extractor_meta_json JSON            NULL     COMMENT '平台 Extractor 私有元数据',
     media_ver           BIGINT UNSIGNED NULL     COMMENT '媒体流版本戳 -> media/{id}/{audio,video}.m4s',
     cc_ver              BIGINT UNSIGNED NULL     COMMENT 'CC字幕版本戳 -> content/{id}/cc.{ver}.json',
     asr_ver             BIGINT UNSIGNED NULL     COMMENT 'ASR字幕版本戳 -> content/{id}/asr.{ver}.json',

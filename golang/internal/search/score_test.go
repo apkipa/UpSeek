@@ -3,12 +3,14 @@ package search
 import (
 	"math"
 	"testing"
+
+	"upseek/internal/subtitle"
 )
 
 func idfOne(string, int) float64 { return 1 }
 
 func TestExactQueryScoresOne(t *testing.T) {
-	doc := BuildDoc(1, "asr", []Segment{{StartMs: 0, EndMs: 1000, Text: "你好世界"}})
+	doc := BuildDoc(1, "asr", []subtitle.Segment{{StartMs: 0, EndMs: 1000, Text: "你好世界"}})
 	terms := SplitTerms("你好世界")
 	frags := FindFragments(terms, doc.NormSeq, idfOne)
 	hits := ScoreWindows(frags, terms, idfOne)
@@ -24,7 +26,7 @@ func TestExactQueryScoresOne(t *testing.T) {
 }
 
 func TestPartialMatchIsHalved(t *testing.T) {
-	doc := BuildDoc(1, "asr", []Segment{{StartMs: 0, EndMs: 1000, Text: "你好世界"}})
+	doc := BuildDoc(1, "asr", []subtitle.Segment{{StartMs: 0, EndMs: 1000, Text: "你好世界"}})
 	terms := SplitTerms("你好")
 	// Only "你好" of the four-rune query appears: 2/4 of the weight.
 	doc.NormSeq = "你好"
@@ -36,7 +38,7 @@ func TestPartialMatchIsHalved(t *testing.T) {
 }
 
 func TestCrossTermCooccurrence(t *testing.T) {
-	doc := BuildDoc(1, "asr", []Segment{{StartMs: 0, EndMs: 1000, Text: "甲乙"}})
+	doc := BuildDoc(1, "asr", []subtitle.Segment{{StartMs: 0, EndMs: 1000, Text: "甲乙"}})
 	terms := SplitTerms("甲 乙")
 	if len(terms) != 2 {
 		t.Fatalf("terms %v", terms)
@@ -49,7 +51,7 @@ func TestCrossTermCooccurrence(t *testing.T) {
 }
 
 func TestAnchorsMapBackToSeconds(t *testing.T) {
-	doc := BuildDoc(1, "asr", []Segment{
+	doc := BuildDoc(1, "asr", []subtitle.Segment{
 		{StartMs: 0, EndMs: 1000, Text: "你好"},
 		{StartMs: 1000, EndMs: 2000, Text: "世界"},
 	})

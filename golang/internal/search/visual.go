@@ -108,19 +108,20 @@ type VisualResult struct {
 // VisualService runs frame retrieval against the active model space, resolved
 // from ai.visual.config on every query (§2.3).
 type VisualService struct {
-	vectors  *vector.Client
-	db       *db.DB
-	cache    *redis.Client
-	cfg      *db.SysConfig
-	k        int
-	inflight singleflight.Group
+	vectors    *vector.Client
+	db         *db.DB
+	cache      *redis.Client
+	cfg        *db.SysConfig
+	extractors *extractor.Registry
+	k          int
+	inflight   singleflight.Group
 }
 
-func NewVisualService(v *vector.Client, database *db.DB, cache *redis.Client, cfg *db.SysConfig, k int) *VisualService {
+func NewVisualService(v *vector.Client, database *db.DB, cache *redis.Client, cfg *db.SysConfig, extractors *extractor.Registry, k int) *VisualService {
 	if k <= 0 {
 		k = DefaultVisualK
 	}
-	return &VisualService{vectors: v, db: database, cache: cache, cfg: cfg, k: k}
+	return &VisualService{vectors: v, db: database, cache: cache, cfg: cfg, extractors: extractors, k: k}
 }
 
 // limit reads search.visual.k on each query so the knob is hot-configurable.
@@ -356,8 +357,10 @@ func (s *VisualService) attachMeta(ctx context.Context, groups []visualGroup) ([
 		func(g visualGroup, row videoRow, mediaVer *uint64) VisualVideo {
 			hits := make([]VisualHit, len(g.Hits))
 			copy(hits, g.Hits)
+			r := s.extractors.RendererFor(row.platform)
+			ids := extractor.IDs{Platform: row.platform, ExternalID: row.externalID, PageNo: row.pageNo, RawURL: row.sourceURL}
 			for i := range hits {
-				hits[i].JumpURL = extractor.RenderURL(row.platform, row.externalID, row.pageNo, row.sourceURL, int(hits[i].RepSec))
+				hits[i].JumpURL = r.Render(ids, int(hits[i].RepSec))
 			}
 			return VisualVideo{
 				VideoItemID: g.VideoItemID,

@@ -403,7 +403,7 @@ onUnmounted(() => {
         />
         <Search v-show="activeTab === 'search' && !creating" @open-creator="openCreator" @open="openVideo" />
         <Tasks v-if="activeTab === 'tasks' && !creating" @open="openFromTasks" />
-        <Admin v-if="activeTab === 'admin' && isAdmin && !creating" />
+        <Admin v-if="activeTab === 'admin' && isAdmin && !creating" :me="me" />
       </template>
       <!-- Always mounted: an in-flight upload keeps running while the user is
            elsewhere; the component renders nothing unless the route is /new. -->

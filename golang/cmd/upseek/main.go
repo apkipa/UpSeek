@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -48,13 +49,27 @@ func fail(msg string, args ...any) {
 	os.Exit(1)
 }
 
+func openRedis(addrOrURL string) (*redis.Client, error) {
+	if strings.Contains(addrOrURL, "://") {
+		opts, err := redis.ParseURL(addrOrURL)
+		if err != nil {
+			return nil, err
+		}
+		return redis.NewClient(opts), nil
+	}
+	return redis.NewClient(&redis.Options{Addr: addrOrURL}), nil
+}
+
 func main() {
+	// Install an env-seeded logger first so config load errors still format cleanly,
+	// then re-install once config.yaml + UPSEEK_LOG_* are merged.
 	logging.New(logging.FromEnv())
 
 	cfg, err := config.Load()
 	if err != nil {
 		fail("config", "err", err)
 	}
+	logging.New(logging.Config{Level: cfg.LogLevel, Format: cfg.LogFormat})
 	if cfg.Source != "" {
 		slog.Info("config loaded", "source", cfg.Source)
 	} else {
@@ -77,7 +92,10 @@ func main() {
 		fail("bootstrap", "err", err)
 	}
 
-	core := redis.NewClient(&redis.Options{Addr: cfg.RedisCoreAddr})
+	core, err := openRedis(cfg.RedisCoreAddr)
+	if err != nil {
+		fail("redis-core url", "err", err)
+	}
 	defer func() { _ = core.Close() }()
 	corePingCtx, cancelCore := context.WithTimeout(ctx, 5*time.Second)
 	if err := core.Ping(corePingCtx).Err(); err != nil {
@@ -97,7 +115,7 @@ func main() {
 	}
 	defer func() { _ = idx.Close() }()
 
-	vectors := vector.New(cfg.QdrantURL)
+	vectors := vector.New(cfg.QdrantURL, cfg.QdrantAPIKey)
 
 	hub := progress.NewHub()
 
@@ -145,15 +163,17 @@ func main() {
 		}
 	}()
 
-	// Transport switch: with a RocketMQ endpoint the row CAS stays the claim
-	// primitive, but dispatch travels as messages instead of polling. An empty
-	// endpoint is only valid for the explicit single-process dev poller; otherwise
-	// startup fails instead of silently dropping broker retry/DLQ/lease semantics.
+	// Transport switch: explicit dispatch.in_process wins even when config.yaml
+	// carries a default mq.endpoint so `UPSEEK_DISPATCH_IN_PROCESS=1 ./upseek`
+	// works out of the box. When in_process is false, mq.endpoint is mandatory.
 	var publisher queue.Publisher = queue.NoopPublisher{}
-	if cfg.MQEndpoint == "" && !cfg.InProcessDispatch {
-		fail("mq.endpoint (or UPSEEK_MQ_ENDPOINT) is required; set dispatch.in_process (or UPSEEK_INPROCESS_DISPATCH=1) only for single-process development")
-	}
-	if cfg.MQEndpoint != "" {
+	if cfg.InProcessDispatch {
+		go func() {
+			recoverAndRebuild(ctx, database, orch, publisher, idx)
+			go dispatcher.Run(ctx)
+		}()
+		slog.Info("dispatch mode", "mode", "in-process")
+	} else if cfg.MQEndpoint != "" {
 		rp, err := queue.NewRocketPublisher(cfg.MQEndpoint, cfg.MQAccessKey, cfg.MQSecretKey)
 		if err != nil {
 			fail("rocketmq", "err", err)
@@ -170,15 +190,14 @@ func main() {
 		}()
 		slog.Info("dispatch mode", "mq", cfg.MQEndpoint)
 	} else {
-		go func() {
-			recoverAndRebuild(ctx, database, orch, publisher, idx)
-			go dispatcher.Run(ctx)
-		}()
-		slog.Info("dispatch mode", "mode", "in-process")
+		fail("mq.endpoint (or UPSEEK_MQ_ENDPOINT) is required; set dispatch.in_process (or UPSEEK_DISPATCH_IN_PROCESS=1) only for single-process development")
 	}
 	go retention.Run(ctx, database, cfgStore, 24*time.Hour)
 
-	cache := redis.NewClient(&redis.Options{Addr: cfg.RedisCacheAddr})
+	cache, err := openRedis(cfg.RedisCacheAddr)
+	if err != nil {
+		fail("redis-cache url", "err", err)
+	}
 	cfgStore.WithRedis(cache)
 	orch.WithDocCache(cache)
 	defer func() { _ = cache.Close() }()
@@ -192,17 +211,20 @@ func main() {
 	}
 	cancelCache()
 
-	searchSvc := search.NewService(idx, database, storage, cache, cfgStore)
+	searchSvc := search.NewService(idx, database, storage, cache, cfgStore, extractors)
 	if n, err := searchSvc.SyncMeta(ctx); err != nil {
 		slog.Error("meta index sync", "err", err)
 	} else if n > 0 {
 		slog.Info("meta index rebuilt", "docs", n)
 	}
-	visualSvc := search.NewVisualService(vectors, database, cache, cfgStore, search.DefaultVisualK)
+	visualSvc := search.NewVisualService(vectors, database, cache, cfgStore, extractors, search.DefaultVisualK)
 
 	sessions := auth.NewSessions(core, cfg.SessionTTL)
 	limiter := ratelimit.New(core, cfgStore)
-	srv := httpapi.New(database, cfgStore, sessions, core, storage, searchSvc, visualSvc, hub, extractors, orch, publisher, limiter, cfg.SessionTTL)
+	srv := httpapi.New(database, cfgStore, sessions, core, storage, searchSvc, visualSvc, hub, extractors, orch, publisher, limiter, cfg.SessionTTL, httpapi.HTTPOptions{
+		CookieSecure:   cfg.HTTPCookieSecure,
+		TrustedProxies: cfg.HTTPTrustedProxies,
+	})
 
 	httpServer := &http.Server{
 		Addr:              cfg.HTTPAddr,

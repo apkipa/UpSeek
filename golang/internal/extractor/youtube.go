@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"upseek/internal/retry"
+	"upseek/internal/subtitle"
 	"upseek/internal/throttle"
 )
 
@@ -65,16 +66,16 @@ func (y *YouTube) Analyze(rawURL string) (IDs, error) {
 	if m == nil {
 		return IDs{}, fmt.Errorf("no youtube video id in %q", rawURL)
 	}
-	return IDs{Platform: "youtube", BVID: m[1], PartID: m[1], PageNo: 1, RawURL: rawURL}, nil
+	return IDs{Platform: "youtube", ExternalID: m[1], PartID: m[1], PageNo: 1, RawURL: rawURL}, nil
 }
 
 func (y *YouTube) Meta(ctx context.Context, ids IDs) (Meta, error) {
-	info, err := y.infoFor(ctx, ids.BVID)
+	info, err := y.infoFor(ctx, ids.ExternalID)
 	if err != nil {
 		return Meta{}, err
 	}
 	m := Meta{
-		PartID:        ids.BVID,
+		PartID:        ids.ExternalID,
 		Title:         info.Title,
 		Description:   info.Description,
 		DurationSec:   info.durationSec(),
@@ -93,7 +94,7 @@ func (y *YouTube) Meta(ctx context.Context, ids IDs) (Meta, error) {
 }
 
 func (y *YouTube) Streams(ctx context.Context, ids IDs) (Streams, error) {
-	info, err := y.infoFor(ctx, ids.BVID)
+	info, err := y.infoFor(ctx, ids.ExternalID)
 	if err != nil {
 		return Streams{}, err
 	}
@@ -111,8 +112,8 @@ func (y *YouTube) Streams(ctx context.Context, ids IDs) (Streams, error) {
 	}, nil
 }
 
-func (y *YouTube) Subtitles(ctx context.Context, ids IDs) ([]Segment, CCState, error) {
-	info, err := y.infoFor(ctx, ids.BVID)
+func (y *YouTube) Subtitles(ctx context.Context, ids IDs) ([]subtitle.Segment, CCState, error) {
+	info, err := y.infoFor(ctx, ids.ExternalID)
 	if err != nil {
 		return nil, CCUnknown, err
 	}
@@ -160,7 +161,10 @@ func (y *YouTube) Subtitles(ctx context.Context, ids IDs) ([]Segment, CCState, e
 }
 
 func (y *YouTube) Render(ids IDs, sec int) string {
-	return fmt.Sprintf("https://www.youtube.com/watch?v=%s&t=%ds", ids.BVID, sec)
+	if ids.ExternalID == "" {
+		return ids.RawURL
+	}
+	return fmt.Sprintf("https://www.youtube.com/watch?v=%s&t=%ds", ids.ExternalID, sec)
 }
 
 // Preview returns the video itself or the newest entries of a channel page.
@@ -180,9 +184,9 @@ func (y *YouTube) Preview(ctx context.Context, rawURL string, limit int) ([]Prev
 		return nil, err
 	}
 	return []PreviewItem{{
-		SourceURL:   "https://www.youtube.com/watch?v=" + ids.BVID,
-		ExternalID:  ids.BVID,
-		PartID:      ids.BVID,
+		SourceURL:   "https://www.youtube.com/watch?v=" + ids.ExternalID,
+		ExternalID:  ids.ExternalID,
+		PartID:      ids.ExternalID,
 		PageNo:      1,
 		Title:       meta.Title,
 		DurationSec: meta.DurationSec,
@@ -409,7 +413,7 @@ func firstNonEmpty(values ...string) string {
 }
 
 // parseYtSubtitles dispatches on the subtitle format yt-dlp offered.
-func parseYtSubtitles(ext string, raw []byte) ([]Segment, error) {
+func parseYtSubtitles(ext string, raw []byte) ([]subtitle.Segment, error) {
 	switch ext {
 	case "vtt":
 		return parseVTT(raw), nil
@@ -424,10 +428,10 @@ func parseYtSubtitles(ext string, raw []byte) ([]Segment, error) {
 
 var vttCueRe = regexp.MustCompile(`^\s*(\d{1,2}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})\s+-->\s+(\d{1,2}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3})`)
 
-func parseVTT(raw []byte) []Segment {
+func parseVTT(raw []byte) []subtitle.Segment {
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 	var (
-		segs  []Segment
+		segs  []subtitle.Segment
 		start int64 = -1
 		end   int64
 		text  []string
@@ -438,7 +442,7 @@ func parseVTT(raw []byte) []Segment {
 		}
 		s := cleanYTText(strings.Join(text, " "))
 		if s != "" {
-			segs = append(segs, Segment{StartMs: start, EndMs: end, Text: s})
+			segs = append(segs, subtitle.Segment{StartMs: start, EndMs: end, Text: s})
 		}
 		start, text = -1, nil
 	}
@@ -497,12 +501,12 @@ type srv3Doc struct {
 	} `xml:"body"`
 }
 
-func parseSRV3(raw []byte) ([]Segment, error) {
+func parseSRV3(raw []byte) ([]subtitle.Segment, error) {
 	var doc srv3Doc
 	if err := xml.Unmarshal(raw, &doc); err != nil {
 		return nil, err
 	}
-	segs := make([]Segment, 0, len(doc.Body.P))
+	segs := make([]subtitle.Segment, 0, len(doc.Body.P))
 	for _, p := range doc.Body.P {
 		var b strings.Builder
 		for _, s := range p.S {
@@ -515,7 +519,7 @@ func parseSRV3(raw []byte) ([]Segment, error) {
 		if txt == "" {
 			continue
 		}
-		segs = append(segs, Segment{StartMs: p.T, EndMs: p.T + p.D, Text: txt})
+		segs = append(segs, subtitle.Segment{StartMs: p.T, EndMs: p.T + p.D, Text: txt})
 	}
 	return segs, nil
 }
@@ -530,12 +534,12 @@ type json3Doc struct {
 	} `json:"events"`
 }
 
-func parseJSON3(raw []byte) ([]Segment, error) {
+func parseJSON3(raw []byte) ([]subtitle.Segment, error) {
 	var doc json3Doc
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, err
 	}
-	segs := make([]Segment, 0, len(doc.Events))
+	segs := make([]subtitle.Segment, 0, len(doc.Events))
 	for _, e := range doc.Events {
 		var b strings.Builder
 		for _, s := range e.Segs {
@@ -545,7 +549,7 @@ func parseJSON3(raw []byte) ([]Segment, error) {
 		if txt == "" {
 			continue
 		}
-		segs = append(segs, Segment{StartMs: e.TStartMs, EndMs: e.TStartMs + e.DDurationMs, Text: txt})
+		segs = append(segs, subtitle.Segment{StartMs: e.TStartMs, EndMs: e.TStartMs + e.DDurationMs, Text: txt})
 	}
 	return segs, nil
 }

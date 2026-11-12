@@ -3,6 +3,8 @@ package search
 import (
 	"context"
 	"testing"
+
+	"upseek/internal/subtitle"
 )
 
 func TestNormalizeRules(t *testing.T) {
@@ -23,7 +25,7 @@ func TestNormalizeRules(t *testing.T) {
 }
 
 func TestBuildDocAnchors(t *testing.T) {
-	segs := []Segment{
+	segs := []subtitle.Segment{
 		{StartMs: 0, EndMs: 1000, Spk: "S01", Text: "你好"},
 		{StartMs: 1000, EndMs: 2000, Spk: "S02", Text: "世界"},
 		{StartMs: 2000, EndMs: 2500, Spk: "S02", Text: "，"},
@@ -53,7 +55,7 @@ func TestIndexStoresAbsolutePositions(t *testing.T) {
 	}
 	defer idx.Close()
 
-	doc := BuildDoc(1, "asr", []Segment{{StartMs: 0, EndMs: 1000, Text: "你好世界"}})
+	doc := BuildDoc(1, "asr", []subtitle.Segment{{StartMs: 0, EndMs: 1000, Text: "你好世界"}})
 	if err := Upsert(idx, doc, Meta{CreatorID: 3, Platform: "bilibili", PubTS: 100}); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}

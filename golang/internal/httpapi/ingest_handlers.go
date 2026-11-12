@@ -142,7 +142,7 @@ func (s *Server) createVideo(c *gin.Context) {
 				fail(c, http.StatusBadRequest, "platform_mismatch")
 				return
 			}
-			externalID = ids.BVID
+			externalID = ids.ExternalID
 			if req.PartID == "" && ids.PartID != "" {
 				partID = ids.PartID
 			}

@@ -86,7 +86,7 @@ func (s *Server) redoVideo(c *gin.Context) {
 		mediaPayload = map[string]any{
 			"driver":   "fetch",
 			"platform": ext.Platform(),
-			"bvid":     ids.BVID,
+			"bvid":     ids.ExternalID,
 			"cid":      ids.PartID,
 			"page_no":  ids.PageNo,
 		}

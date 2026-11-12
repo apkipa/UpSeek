@@ -1,6 +1,6 @@
 # UpSeek backend bootstrap configuration.
 #
-# Precedence: built-in defaults < this file < environment variables.
+# Precedence: built-in defaults < this file < UPSEEK_* environment variables.
 # Runtime knobs (AI providers, credentials, rate limits, search tuning, retention)
 # live in the sys_config table and are intentionally absent here.
 #
@@ -9,6 +9,12 @@
 # or override secrets with environment variables; do not commit real credentials.
 http:
   addr: ":8090"
+  cookie_secure: false
+  trusted_proxies: []
+
+log:
+  level: "info"
+  format: "text"
 
 mysql:
   dsn: "root:upseek@tcp(127.0.0.1:3307)/upseek?parseTime=true&charset=utf8mb4&collation=utf8mb4_0900_ai_ci&loc=UTC&time_zone=%27%2B00%3A00%27"
@@ -27,6 +33,7 @@ s3:
 
 qdrant:
   url: "http://127.0.0.1:6333"
+  api_key: ""
 
 bleve:
   root: "./data/bleve"
@@ -45,7 +52,7 @@ dispatch:
 
 admin:
   username: "admin"
-  password: "admin"
+  password: "admin1234"
 
 session:
   ttl: "168h"

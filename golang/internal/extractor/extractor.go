@@ -3,16 +3,19 @@ package extractor
 import (
 	"context"
 	"time"
+
+	"upseek/internal/subtitle"
 )
 
-// IDs are what Analyze extracts from a URL: enough to address one part.
+// IDs are what Analyze extracts from a URL and what Render consumes: enough to
+// address one part or render an exact-second jump link.
 type IDs struct {
-	Platform string
-	BVID     string
-	AID      string
-	PartID   string
-	PageNo   int
-	RawURL   string
+	Platform   string
+	ExternalID string
+	AID        string
+	PartID     string
+	PageNo     int
+	RawURL     string
 }
 
 // Meta is the metadata the archive row needs.
@@ -31,14 +34,6 @@ type Meta struct {
 	// OwnerAvatarURL lets MEDIA store the creator avatar, which the design only
 	// fetches while creator.avatar_key is still empty.
 	OwnerAvatarURL string
-}
-
-// Segment is one subtitle cue in the pipeline's storage format.
-type Segment struct {
-	StartMs int64  `json:"start_ms"`
-	EndMs   int64  `json:"end_ms"`
-	Spk     string `json:"spk,omitempty"`
-	Text    string `json:"text"`
 }
 
 // PreviewItem is one archive candidate resolved from a pasted link.
@@ -88,7 +83,7 @@ type Fetcher interface {
 	// Preview resolves a video or creator-page link into selectable items.
 	Preview(ctx context.Context, rawURL string, limit int) ([]PreviewItem, error)
 	// Subtitles returns cues and whether the platform has a subtitle track.
-	Subtitles(ctx context.Context, ids IDs) ([]Segment, CCState, error)
+	Subtitles(ctx context.Context, ids IDs) ([]subtitle.Segment, CCState, error)
 }
 
 // Renderer builds the exact-second source link; the creator homepage is stored
@@ -104,7 +99,14 @@ type Extractor interface {
 	Renderer
 }
 
-// Registry resolves a URL to its extractor; unknown hosts fall back to Other.
+// otherRenderer is the fallback Renderer for unknown platforms ("other") or
+// local uploads without a registered Extractor: it returns RawURL verbatim.
+type otherRenderer struct{}
+
+func (otherRenderer) Render(ids IDs, _ int) string { return ids.RawURL }
+
+// Registry resolves URLs and platform names to their extractor; unknown hosts
+// fall back to Other.
 type Registry struct {
 	items []Extractor
 	other Extractor
@@ -115,6 +117,9 @@ func NewRegistry(items []Extractor, other Extractor) *Registry {
 }
 
 func (r *Registry) For(rawURL string) Extractor {
+	if r == nil {
+		return nil
+	}
 	for _, e := range r.items {
 		if e.Match(rawURL) {
 			return e
@@ -124,6 +129,9 @@ func (r *Registry) For(rawURL string) Extractor {
 }
 
 func (r *Registry) ByPlatform(name string) Extractor {
+	if r == nil {
+		return nil
+	}
 	for _, e := range r.items {
 		if e.Platform() == name {
 			return e
@@ -132,4 +140,26 @@ func (r *Registry) ByPlatform(name string) Extractor {
 	return nil
 }
 
-func (r *Registry) Other() Extractor { return r.other }
+func (r *Registry) Other() Extractor {
+	if r == nil {
+		return nil
+	}
+	return r.other
+}
+
+// RendererFor resolves the platform's Renderer without platform switch-cases at
+// call sites, always returning a non-nil Renderer (falling back to RawURL).
+func (r *Registry) RendererFor(platform string) Renderer {
+	if e := r.ByPlatform(platform); e != nil {
+		return e
+	}
+	if other := r.Other(); other != nil {
+		return other
+	}
+	return otherRenderer{}
+}
+
+// Render dispatches exact-second URL rendering through the platform's Renderer.
+func (r *Registry) Render(ids IDs, sec int) string {
+	return r.RendererFor(ids.Platform).Render(ids, sec)
+}

@@ -64,7 +64,7 @@ func (s *Server) login(c *gin.Context) {
 	}
 
 	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(sessionCookie, sid, int(s.ttl.Seconds()), "/", "", false, true)
+	c.SetCookie(sessionCookie, sid, int(s.ttl.Seconds()), "/", "", s.cookieSecure, true)
 	c.JSON(http.StatusOK, gin.H{
 		"session_id": sid,
 		"user": gin.H{
@@ -80,7 +80,7 @@ func (s *Server) logout(c *gin.Context) {
 		_ = s.sess.Delete(c.Request.Context(), id)
 	}
 	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(sessionCookie, "", -1, "/", "", false, true)
+	c.SetCookie(sessionCookie, "", -1, "/", "", s.cookieSecure, true)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 

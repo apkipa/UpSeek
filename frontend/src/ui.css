@@ -1,7 +1,6 @@
-/* Tailwind is here for the shadcn-vue components only. Preflight is left out on
-   purpose: the app owns its reset and globals, and Tailwind's would rewrite every
-   button, heading and list in the existing views. Unlayered app CSS still wins
-   over any utility class because style.css is imported after this file. */
+/* Tailwind 4 + shadcn-vue layer order. Global element rules and shared semantic
+   classes in style.css live inside @layer base and @layer components so Tailwind
+   utilities in @layer utilities override them without specificity hacks. */
 @layer theme, base, components, utilities;
 @import "tailwindcss/theme.css" layer(theme);
 @import "tailwindcss/utilities.css" layer(utilities);
@@ -9,9 +8,10 @@
 
 @source "./";
 
-/* The shadcn components name their colours by role; map every role onto the
-   existing design tokens so they follow the app theme instead of shipping a
-   second palette. */
+@custom-variant dark (&:where(:root:not([data-theme="light"]), :root:not([data-theme="light"]) *));
+
+/* Map shadcn-vue colour roles onto UpSeek's design tokens so dark/light themes
+   share a single palette. */
 @theme inline {
   --color-background: var(--bg);
   --color-foreground: var(--text);
@@ -33,7 +33,7 @@
   --color-ring: var(--accent);
 }
 
-/* Roles the components read through inline styles rather than utilities. */
+/* Roles read via inline CSS variables (e.g. vue-sonner). */
 :root {
   --popover: var(--panel);
   --popover-foreground: var(--text);

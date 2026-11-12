@@ -8,8 +8,10 @@ import (
 )
 
 const (
-	// enableParallelInitialMatrix is deliberately false: the row-parallel fill
-	// is kept for later, but the current path stays single-threaded.
+	// enableParallelInitialMatrix stays false until the DESIGN_v2 §4.1 large-n
+	// benchmark is settled: keeping a single VISUAL worker single-threaded avoids
+	// oversubscribing CPU cores when multiple pipeline tasks run concurrently,
+	// while preserving the verified row-parallel fill behind a compile-time gate.
 	enableParallelInitialMatrix = false
 	// pruneSlack widens the exact 2*tau^2-1 bound slightly so that pairs just
 	// below it survive when embeddings are only approximately unit norm.

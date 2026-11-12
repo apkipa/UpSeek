@@ -57,7 +57,7 @@ func (d *Dispatcher) runMedia(ctx context.Context, row *tasks.Row) (orchestrator
 	if ext == nil {
 		return orchestrator.Result{}, fmt.Errorf("no extractor for platform %q", p.Platform)
 	}
-	ids := extractor.IDs{Platform: p.Platform, BVID: p.BVID, PartID: p.CID, PageNo: p.PageNo}
+	ids := extractor.IDs{Platform: p.Platform, ExternalID: p.BVID, PartID: p.CID, PageNo: p.PageNo}
 	d.report(ctx, row, 5, "解析平台元数据")
 	d.log(ctx, row, "info", fmt.Sprintf("开始抓取 %s 元数据", p.Platform))
 

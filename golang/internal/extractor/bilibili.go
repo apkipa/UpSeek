@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"upseek/internal/retry"
+	"upseek/internal/subtitle"
 	"upseek/internal/throttle"
 )
 
@@ -79,8 +80,8 @@ func (b *Bilibili) Preview(ctx context.Context, rawURL string, limit int) ([]Pre
 	items := make([]PreviewItem, 0, len(v.Data.Pages))
 	for _, page := range v.Data.Pages {
 		items = append(items, PreviewItem{
-			SourceURL:   fmt.Sprintf("https://www.bilibili.com/video/%s?p=%d", ids.BVID, page.Page),
-			ExternalID:  ids.BVID,
+			SourceURL:   fmt.Sprintf("https://www.bilibili.com/video/%s?p=%d", ids.ExternalID, page.Page),
+			ExternalID:  ids.ExternalID,
 			PartID:      strconv.FormatInt(page.CID, 10),
 			PageNo:      page.Page,
 			Title:       v.Data.Title,
@@ -91,9 +92,9 @@ func (b *Bilibili) Preview(ctx context.Context, rawURL string, limit int) ([]Pre
 	}
 	if len(items) == 0 {
 		items = append(items, PreviewItem{
-			SourceURL:   "https://www.bilibili.com/video/" + ids.BVID,
-			ExternalID:  ids.BVID,
-			PartID:      ids.BVID,
+			SourceURL:   "https://www.bilibili.com/video/" + ids.ExternalID,
+			ExternalID:  ids.ExternalID,
+			PartID:      ids.ExternalID,
 			PageNo:      1,
 			Title:       v.Data.Title,
 			DurationSec: v.Data.Duration,
@@ -215,7 +216,7 @@ func (b *Bilibili) Analyze(rawURL string) (IDs, error) {
 			}
 		}
 	}
-	return IDs{Platform: "bilibili", BVID: m[1], PageNo: pageNo, RawURL: rawURL}, nil
+	return IDs{Platform: "bilibili", ExternalID: m[1], PageNo: pageNo, RawURL: rawURL}, nil
 }
 
 type viewResp struct {
@@ -246,7 +247,7 @@ type viewResp struct {
 func (b *Bilibili) view(ctx context.Context, ids IDs) (viewResp, error) {
 	var out viewResp
 	q := url.Values{}
-	q.Set("bvid", ids.BVID)
+	q.Set("bvid", ids.ExternalID)
 	if err := b.getJSON(ctx, biliAPI+"/x/web-interface/wbi/view?"+q.Encode(), &out); err != nil {
 		return out, err
 	}
@@ -315,7 +316,7 @@ func (b *Bilibili) cid(ctx context.Context, ids IDs) (int64, error) {
 	if len(v.Data.Pages) == 1 {
 		return v.Data.Pages[0].CID, nil
 	}
-	return 0, fmt.Errorf("page %d not found in %s", ids.PageNo, ids.BVID)
+	return 0, fmt.Errorf("page %d not found in %s", ids.PageNo, ids.ExternalID)
 }
 
 type playURLResp struct {
@@ -345,7 +346,7 @@ func (b *Bilibili) Streams(ctx context.Context, ids IDs) (Streams, error) {
 		return Streams{}, err
 	}
 	q := url.Values{}
-	q.Set("bvid", ids.BVID)
+	q.Set("bvid", ids.ExternalID)
 	q.Set("cid", strconv.FormatInt(cid, 10))
 	q.Set("fnval", "16")
 	q.Set("fnver", "0")
@@ -409,7 +410,7 @@ type playerV2Resp struct {
 	} `json:"data"`
 }
 
-func (b *Bilibili) Subtitles(ctx context.Context, ids IDs) ([]Segment, CCState, error) {
+func (b *Bilibili) Subtitles(ctx context.Context, ids IDs) ([]subtitle.Segment, CCState, error) {
 	if err := b.lim.Wait(ctx); err != nil {
 		return nil, CCUnknown, err
 	}
@@ -421,7 +422,7 @@ func (b *Bilibili) Subtitles(ctx context.Context, ids IDs) ([]Segment, CCState, 
 		return nil, CCUnknown, err
 	}
 	q := url.Values{}
-	q.Set("bvid", ids.BVID)
+	q.Set("bvid", ids.ExternalID)
 	q.Set("cid", strconv.FormatInt(cid, 10))
 	signed, err := b.sign(ctx, q)
 	if err != nil {
@@ -442,7 +443,7 @@ func (b *Bilibili) Subtitles(ctx context.Context, ids IDs) ([]Segment, CCState, 
 	}
 	if pv.Code != 0 {
 		if pv.Code == -101 && b.sess() != "" {
-			slog.Warn("SESSDATA_STALE: bilibili rejected the login", "bvid", ids.BVID, "code", pv.Code)
+			slog.Warn("SESSDATA_STALE: bilibili rejected the login", "bvid", ids.ExternalID, "code", pv.Code)
 			return nil, CCUnknown, nil
 		}
 		if pv.Code == -352 {
@@ -452,7 +453,7 @@ func (b *Bilibili) Subtitles(ctx context.Context, ids IDs) ([]Segment, CCState, 
 	}
 	if len(pv.Data.Subtitle.Subtitles) == 0 {
 		if b.sess() != "" && pv.Data.Subtitle.NeedLoginSubtitle {
-			slog.Warn("SESSDATA_STALE: bilibili requires login for subtitles", "bvid", ids.BVID)
+			slog.Warn("SESSDATA_STALE: bilibili requires login for subtitles", "bvid", ids.ExternalID)
 			return nil, CCUnknown, nil
 		}
 		return nil, CCAbsent, nil
@@ -479,9 +480,9 @@ func (b *Bilibili) Subtitles(ctx context.Context, ids IDs) ([]Segment, CCState, 
 		// Head for an object fetch_worker never wrote (§3.3).
 		return nil, CCAbsent, nil
 	}
-	segs := make([]Segment, 0, len(body.Body))
+	segs := make([]subtitle.Segment, 0, len(body.Body))
 	for _, c := range body.Body {
-		segs = append(segs, Segment{
+		segs = append(segs, subtitle.Segment{
 			StartMs: int64(c.From * 1000),
 			EndMs:   int64(c.To * 1000),
 			Text:    c.Content,
@@ -491,7 +492,10 @@ func (b *Bilibili) Subtitles(ctx context.Context, ids IDs) ([]Segment, CCState, 
 }
 
 func (b *Bilibili) Render(ids IDs, sec int) string {
-	return fmt.Sprintf("https://www.bilibili.com/video/%s?p=%d&t=%d", ids.BVID, ids.PageNo, sec)
+	if ids.ExternalID == "" {
+		return ids.RawURL
+	}
+	return fmt.Sprintf("https://www.bilibili.com/video/%s?p=%d&t=%d", ids.ExternalID, max(ids.PageNo, 1), sec)
 }
 
 // sign applies the WBI mixin-key signature required by the web API.

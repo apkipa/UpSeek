@@ -16,6 +16,7 @@ import (
 	"upseek/internal/media"
 	"upseek/internal/orchestrator"
 	"upseek/internal/providers"
+	"upseek/internal/subtitle"
 	"upseek/internal/tasks"
 )
 
@@ -140,17 +141,17 @@ func (d *Dispatcher) runASR(ctx context.Context, row *tasks.Row) (orchestrator.R
 
 // transcribe runs one service call for short audio and 530s-stride segments
 // with a 10s overlap for long audio, merging at the seam.
-func (d *Dispatcher) transcribe(ctx context.Context, client *infer.ASRClient, src, prefix string, durationMs int64, hotwords []string, row *tasks.Row) ([]infer.Segment, error) {
+func (d *Dispatcher) transcribe(ctx context.Context, client *infer.ASRClient, src, prefix string, durationMs int64, hotwords []string, row *tasks.Row) ([]subtitle.Segment, error) {
 	dir, err := os.MkdirTemp("", "upseek-asr-seg-")
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	call := func(idx int, startMs, endMs int64) ([]infer.Segment, error) {
+	call := func(idx int, startMs, endMs int64) ([]subtitle.Segment, error) {
 		cacheKey := fmt.Sprintf("%s/%d.json", prefix, idx)
 		if raw, err := d.blob.GetBytes(ctx, d.blob.Tmp, cacheKey); err == nil {
-			var cached []infer.Segment
+			var cached []subtitle.Segment
 			if json.Unmarshal(raw, &cached) == nil {
 				slog.Info("reusing cached ASR segment", "task_id", row.ID, "segment", idx, "cues", len(cached))
 				return cached, nil
@@ -192,7 +193,7 @@ func (d *Dispatcher) transcribe(ctx context.Context, client *infer.ASRClient, sr
 	stride := segmentMs - overlapMs
 	total := int((durationMs + stride - 1) / stride)
 	d.log(ctx, row, "info", fmt.Sprintf("音频超过 10 分钟，拆分为 %d 段识别", total))
-	var merged []infer.Segment
+	var merged []subtitle.Segment
 	for k, start := int64(0), int64(0); start < durationMs; k, start = k+1, start+stride {
 		if d.cancelled(ctx, row.ID) {
 			return nil, errTaskCancelled
@@ -223,7 +224,7 @@ func (d *Dispatcher) transcribe(ctx context.Context, client *infer.ASRClient, sr
 }
 
 // tagSpeakers marks the local part number for segmented audio (§6.3 S01@k).
-func tagSpeakers(segs []infer.Segment, part int) {
+func tagSpeakers(segs []subtitle.Segment, part int) {
 	for i := range segs {
 		if segs[i].Spk != "" {
 			segs[i].Spk = fmt.Sprintf("%s@%d", segs[i].Spk, part)
@@ -233,7 +234,7 @@ func tagSpeakers(segs []infer.Segment, part int) {
 
 // mergeSeam keeps the left side before the overlap window and the right side
 // after it, handing over at the sentence boundary closest to the midpoint.
-func mergeSeam(left, right []infer.Segment, s, e int64) []infer.Segment {
+func mergeSeam(left, right []subtitle.Segment, s, e int64) []subtitle.Segment {
 	mid := (s + e) / 2
 
 	bestLeft := int64(1 << 62)
@@ -256,7 +257,7 @@ func mergeSeam(left, right []infer.Segment, s, e int64) []infer.Segment {
 		return left
 	}
 
-	out := append([]infer.Segment{}, left[:iCut+1]...)
+	out := append([]subtitle.Segment{}, left[:iCut+1]...)
 	tail := right[jCut:]
 	if len(out) > 0 && len(tail) > 0 {
 		tail[0].Text = dedupeText(out[len(out)-1].Text, tail[0].Text)

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { TriangleAlert, X } from '@lucide/vue'
+import { CircleAlert, Info, TextCursorInput, TriangleAlert, X } from '@lucide/vue'
 import {
   Dialog,
   DialogClose,
@@ -43,6 +43,10 @@ function onOpenAutoFocus(ev: Event) {
   })
 }
 
+function onInput() {
+  if (error.value) error.value = ''
+}
+
 function accept() {
   if (props.req.kind === 'prompt') {
     if (props.req.required && !input.value.trim()) {
@@ -74,61 +78,78 @@ function cancel() {
   <Dialog :open="true" @update:open="(open: boolean) => { if (!open) cancel() }">
     <DialogContent
       :show-close-button="false"
-      class="max-h-[calc(100vh-32px)] w-[min(460px,100%)] max-w-[460px] gap-0 overflow-auto p-[18px]"
+      class="max-h-[calc(100vh-32px)] w-[min(440px,calc(100%-32px))] max-w-[440px] gap-0 overflow-hidden p-0"
       @open-auto-focus="onOpenAutoFocus"
     >
-      <form class="grid gap-3" @submit.prevent="accept">
-        <DialogHeader class="flex-row items-center gap-2.5 text-left">
-          <span
-            class="grid size-[34px] flex-none place-items-center rounded-[10px] border"
-            :class="danger
-              ? 'border-[color:rgba(255,122,138,.26)] bg-[color:rgba(255,122,138,.1)] text-destructive'
-              : 'border-[color:rgba(124,150,255,.24)] bg-[color:var(--accent-soft)] text-primary'"
-            aria-hidden="true"
-          >
-            <TriangleAlert v-if="danger" :size="17" />
-            <span v-else class="text-[17px] font-bold leading-none">?</span>
-          </span>
-          <DialogTitle class="min-w-0 flex-1 text-base font-semibold">{{ req.title }}</DialogTitle>
-          <DialogClose as-child>
-            <button
-              type="button"
-              class="grid size-[30px] flex-none place-items-center rounded-md border-0 bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground"
-              aria-label="关闭对话框"
+      <form class="grid" @submit.prevent="accept">
+        <div class="grid gap-4 overflow-auto px-6 pt-5 pb-5">
+          <DialogHeader class="gap-2.5 space-y-0 text-left">
+            <div class="flex items-center gap-3">
+              <span
+                class="grid size-9 flex-none place-items-center rounded-[10px] border shadow-[inset_0_1px_0_rgba(255,255,255,.08)]"
+                :class="danger
+                  ? 'border-[color:rgba(255,122,138,.28)] bg-[image:linear-gradient(145deg,rgba(255,122,138,.2),rgba(255,122,138,.06))] text-destructive'
+                  : 'border-[color:rgba(124,150,255,.26)] bg-[image:linear-gradient(145deg,rgba(124,150,255,.22),rgba(124,150,255,.06))] text-[color:var(--accent)]'"
+                aria-hidden="true"
+              >
+                <TriangleAlert v-if="danger" :size="17" :stroke-width="2" />
+                <TextCursorInput v-else-if="prompt" :size="17" :stroke-width="2" />
+                <Info v-else :size="17" :stroke-width="2" />
+              </span>
+              <DialogTitle class="min-w-0 flex-1 text-[15.5px] leading-[1.35] font-semibold tracking-[-0.01em] text-foreground">
+                {{ req.title }}
+              </DialogTitle>
+              <DialogClose as-child>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  class="-mr-1.5 flex-none"
+                  aria-label="关闭对话框"
+                >
+                  <X :size="15" />
+                </Button>
+              </DialogClose>
+            </div>
+
+            <DialogDescription
+              v-if="req.message"
+              class="pl-12 whitespace-pre-wrap text-[13px] leading-[1.62] text-muted-foreground"
             >
-              <X :size="16" />
-            </button>
-          </DialogClose>
-        </DialogHeader>
+              {{ req.message }}
+            </DialogDescription>
+            <DialogDescription v-else class="sr-only">{{ req.title }}</DialogDescription>
+          </DialogHeader>
 
-        <DialogDescription
-          v-if="req.message"
-          class="whitespace-pre-wrap text-[13px] leading-[1.65] text-foreground"
-        >
-          {{ req.message }}
-        </DialogDescription>
-        <DialogDescription v-else class="sr-only">{{ req.title }}</DialogDescription>
+          <div v-if="prompt" class="grid gap-2 pt-0.5">
+            <label class="grid gap-1.5">
+              <span class="text-[12.5px] font-medium text-[color:var(--text-soft)]">{{ prompt.label }}</span>
+              <Input
+                ref="inputEl"
+                v-model="input"
+                :placeholder="prompt.placeholder"
+                :aria-invalid="Boolean(error)"
+                autocomplete="off"
+                spellcheck="false"
+                @input="onInput"
+              />
+            </label>
+            <p
+              v-if="error"
+              role="alert"
+              class="flex items-center gap-1.5 text-[12px] leading-[1.4] text-destructive"
+            >
+              <CircleAlert :size="13" class="flex-none" />
+              <span>{{ error }}</span>
+            </p>
+          </div>
+        </div>
 
-        <label v-if="prompt" class="grid gap-1.5 text-xs text-muted-foreground">
-          <span>{{ prompt.label }}</span>
-          <Input
-            ref="inputEl"
-            v-model="input"
-            :placeholder="prompt.placeholder"
-            autocomplete="off"
-            spellcheck="false"
-          />
-        </label>
-
-        <p v-if="error" role="alert" class="rounded-lg border border-destructive/30 bg-destructive/10 px-2.5 py-2 text-xs text-destructive">
-          {{ error }}
-        </p>
-
-        <DialogFooter class="flex-row flex-wrap justify-end gap-2 pt-0.5">
-          <Button ref="cancelEl" type="button" @click="cancel">
+        <DialogFooter class="flex-row flex-wrap items-center justify-end gap-2.5 border-t border-border bg-[color:var(--modal-foot-bg)] px-6 py-3.5">
+          <Button ref="cancelEl" type="button" variant="outline" class="min-w-[76px]" @click="cancel">
             {{ req.cancelText }}
           </Button>
-          <Button ref="confirmEl" type="submit" :class="danger ? 'danger' : 'primary'">
+          <Button ref="confirmEl" type="submit" :variant="danger ? 'destructive' : 'default'" class="min-w-[84px]">
             {{ req.confirmText }}
           </Button>
         </DialogFooter>

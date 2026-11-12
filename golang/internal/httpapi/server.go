@@ -29,27 +29,43 @@ import (
 const sessionCookie = "upseek_session"
 
 type Server struct {
-	db         *db.DB
-	cfg        *db.SysConfig
-	sess       *auth.Sessions
-	core       *redis.Client
-	blob       *blob.Client
-	search     *search.Service
-	visual     *search.VisualService
-	hub        *progress.Hub
-	extractors *extractor.Registry
-	orch       *orchestrator.Service
-	live       *tasklive.Store
-	pub        queue.Publisher
-	limiter    *ratelimit.Limiter
-	ttl        time.Duration
+	db             *db.DB
+	cfg            *db.SysConfig
+	sess           *auth.Sessions
+	core           *redis.Client
+	blob           *blob.Client
+	search         *search.Service
+	visual         *search.VisualService
+	hub            *progress.Hub
+	extractors     *extractor.Registry
+	orch           *orchestrator.Service
+	live           *tasklive.Store
+	pub            queue.Publisher
+	limiter        *ratelimit.Limiter
+	ttl            time.Duration
+	cookieSecure   bool
+	trustedProxies []string
 }
 
-func New(database *db.DB, cfg *db.SysConfig, sess *auth.Sessions, core *redis.Client, bl *blob.Client, svc *search.Service, visual *search.VisualService, hub *progress.Hub, extractors *extractor.Registry, orch *orchestrator.Service, pub queue.Publisher, limiter *ratelimit.Limiter, ttl time.Duration) *Server {
+type HTTPOptions struct {
+	CookieSecure   bool
+	TrustedProxies []string
+}
+
+func New(database *db.DB, cfg *db.SysConfig, sess *auth.Sessions, core *redis.Client, bl *blob.Client, svc *search.Service, visual *search.VisualService, hub *progress.Hub, extractors *extractor.Registry, orch *orchestrator.Service, pub queue.Publisher, limiter *ratelimit.Limiter, ttl time.Duration, opts ...HTTPOptions) *Server {
 	if pub == nil {
 		pub = queue.NoopPublisher{}
 	}
-	return &Server{db: database, cfg: cfg, sess: sess, core: core, blob: bl, search: svc, visual: visual, hub: hub, extractors: extractors, orch: orch, live: tasklive.New(core), pub: pub, limiter: limiter, ttl: ttl}
+	var o HTTPOptions
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	return &Server{
+		db: database, cfg: cfg, sess: sess, core: core, blob: bl,
+		search: svc, visual: visual, hub: hub, extractors: extractors,
+		orch: orch, live: tasklive.New(core), pub: pub, limiter: limiter,
+		ttl: ttl, cookieSecure: o.CookieSecure, trustedProxies: o.TrustedProxies,
+	}
 }
 
 // requestLogger never prints raw Cookie/Authorization values; only their
@@ -116,9 +132,12 @@ func (s *Server) Router() *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(middlewares()...)
-	// ClientIP must reflect the TCP peer, not a spoofable X-Forwarded-For
-	// (the login limiter keys on it).
-	_ = r.SetTrustedProxies(nil)
+	// ClientIP must reflect the TCP peer unless explicit reverse-proxy CIDRs/IPs
+	// were configured (the login limiter keys on ClientIP).
+	if err := r.SetTrustedProxies(s.trustedProxies); err != nil {
+		slog.Warn("invalid http.trusted_proxies, falling back to untrusted", "err", err)
+		_ = r.SetTrustedProxies(nil)
+	}
 
 	r.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok"}) })
 	r.GET("/readyz", s.readyz)

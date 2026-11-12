@@ -145,8 +145,10 @@ func (s *Server) getSummary(c *gin.Context) {
 	sort.SliceStable(doc.Chapters, func(i, j int) bool {
 		return doc.Chapters[i].StartSec < doc.Chapters[j].StartSec
 	})
+	r := s.extractors.RendererFor(platform)
+	ids := extractor.IDs{Platform: platform, ExternalID: externalID, PageNo: pageNo, RawURL: sourceURL}
 	for i := range doc.Chapters {
-		doc.Chapters[i].JumpURL = extractor.RenderURL(platform, externalID, pageNo, sourceURL, int(doc.Chapters[i].StartSec))
+		doc.Chapters[i].JumpURL = r.Render(ids, int(doc.Chapters[i].StartSec))
 	}
 	stale := doc.SrcASRVer != asrVer.Int64 || doc.SrcCCVer != ccVer.Int64
 	c.JSON(http.StatusOK, gin.H{

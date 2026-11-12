@@ -59,7 +59,7 @@ func (s *Server) createFromURL(c *gin.Context, req createVideoRequest) {
 
 	// One short-lived lock per (creator, video, part) keeps concurrent archives
 	// of the same item from racing (§6.3 lock key).
-	lockKey := fmt.Sprintf("upseek:lock:ingest:%d:%s:%s", creatorID, ids.BVID, meta.PartID)
+	lockKey := fmt.Sprintf("upseek:lock:ingest:%d:%s:%s", creatorID, ids.ExternalID, meta.PartID)
 	locked, lerr := s.core.SetNX(ctx, lockKey, "1", 30*time.Second).Result()
 	if lerr != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
@@ -77,7 +77,7 @@ func (s *Server) createFromURL(c *gin.Context, req createVideoRequest) {
 	}
 	partID := meta.PartID
 	if partID == "" {
-		partID = ids.BVID
+		partID = ids.ExternalID
 	}
 
 	normalized := db.NormalizeTags(meta.Tags)
@@ -104,7 +104,7 @@ func (s *Server) createFromURL(c *gin.Context, req createVideoRequest) {
 		(creator_id, external_id, part_id, page_no, ingest_mode, created_by, title, part_title,
 		 description, tags_json, duration_sec, pub_time, source_url, cc_ver)
 		VALUES (?, ?, ?, ?, 'URL_FETCH', ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-		creatorID, ids.BVID, partID, ids.PageNo, sess.UserID, title, meta.PartTitle,
+		creatorID, ids.ExternalID, partID, ids.PageNo, sess.UserID, title, meta.PartTitle,
 		desc, tags, meta.DurationSec, pub, sourceURL)
 	if err != nil {
 		var me *mysql.MySQLError
@@ -133,7 +133,7 @@ func (s *Server) createFromURL(c *gin.Context, req createVideoRequest) {
 	groupID, taskIDs, err := tasks.CreateGroup(ctx, tx, uint64(videoID), s.dagNodes(ctx, map[string]any{
 		"driver":   "fetch",
 		"platform": ext.Platform(),
-		"bvid":     ids.BVID,
+		"bvid":     ids.ExternalID,
 		"cid":      meta.PartID,
 		"page_no":  ids.PageNo,
 	}))

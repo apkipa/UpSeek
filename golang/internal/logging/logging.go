@@ -15,8 +15,8 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
-// Config is read from the environment so verbosity can change without a config
-// file; empty values keep the defaults (info, json).
+// Config selects the minimum level and output encoding; empty values keep the
+// defaults (info, json).
 type Config struct {
 	Level  string // debug|info|warn|error
 	Format string // json|text
