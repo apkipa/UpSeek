@@ -2,9 +2,11 @@ import type { Component } from 'vue'
 import { AudioLines, Ban, Captions, Link2, LoaderCircle, ScanSearch, Sparkles, TextSearch, TriangleAlert, Upload } from '@lucide/vue'
 import type { SubtitleHit, Video } from './api'
 
+export type BadgeTone = 'default' | 'ok' | 'run' | 'warn' | 'err' | 'brand' | 'na'
+
 export interface BadgeView {
   text: string
-  cls: string
+  cls: BadgeTone
   icon: Component
 }
 

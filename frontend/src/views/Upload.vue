@@ -3,7 +3,14 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, fmtSeconds, type PreviewItem } from '../api'
 import { sha256File } from '../fileHash'
 import { friendlyError } from '../errors'
+import AlertBanner from '../components/AlertBanner.vue'
 import CreatorPicker from '../components/CreatorPicker.vue'
+import PageHeader from '../components/PageHeader.vue'
+import SegmentedBar from '../components/SegmentedBar.vue'
+import { Button } from '../components/ui/button'
+import { Card } from '../components/ui/card'
+import { Checkbox } from '../components/ui/checkbox'
+import { Input } from '../components/ui/input'
 import { toast } from '../toast'
 import { beginUpload, endUpload, updateUpload } from '../uploadState'
 import { confirmDialog } from '../dialog'
@@ -19,6 +26,9 @@ type UploadDone = { id: number; count: number; background?: boolean }
 const emit = defineEmits<{ close: []; done: [result: UploadDone] }>()
 
 const PREVIEW_LIMIT = 20
+// Kept out of template prop literals: @vue/language-core 3.3.14 rewrites "//"
+// inside component attributes into block comments (vuejs/language-tools#6240).
+const urlPlaceholder = 'https://www.bilibili.com/video/BV... 或 https://space.bilibili.com/...'
 
 type ResumeRecord = { videoId: number; title: string; creatorId: number; size: number; name: string; lastModified: number }
 const RESUME_KEY = 'upseek.upload.resume'
@@ -539,46 +549,66 @@ async function submitPicked() {
 </script>
 
 <template>
-  <div v-if="props.active" class="ingest-page">
-    <header class="page-head">
-      <div class="title">
-        <span class="icon-tile"><UploadCloud :size="19" /></span>
-        <div>
-          <h2 id="upload-title">新建归档</h2>
-          <p>本地文件或链接抓取；上传中断后重新选择同一文件即可续传</p>
-        </div>
-      </div>
-      <div class="head-actions">
-        <button type="button" class="link back" @click="requestClose"><ArrowLeft :size="15" />返回</button>
-      </div>
-    </header>
+  <div v-if="props.active" class="grid gap-4">
+    <PageHeader
+      title="新建归档"
+      subtitle="本地文件或链接抓取；上传中断后重新选择同一文件即可续传"
+      title-id="upload-title"
+    >
+      <template #icon><UploadCloud :size="19" /></template>
+      <template #actions>
+        <Button type="button" variant="link" size="inline" @click="requestClose">
+          <ArrowLeft :size="15" />返回
+        </Button>
+      </template>
+    </PageHeader>
 
-    <div class="bar">
-      <div class="seg">
-        <button type="button" :disabled="busy" :class="{ active: mode === 'file' }" @click="mode = 'file'"><UploadCloud :size="15" />本地文件</button>
-        <button type="button" :disabled="busy" :class="{ active: mode === 'url' }" @click="mode = 'url'"><Link2 :size="15" />链接抓取</button>
-      </div>
-      <span class="muted small bar-hint">上传期间可切换页面，传输不中断</span>
+    <div class="flex flex-wrap items-center gap-2 rounded-[13px] border border-border bg-[color:var(--panel-glass-soft)] p-[11px]">
+      <SegmentedBar>
+        <button
+          type="button"
+          :disabled="busy"
+          class="inline-flex h-8 items-center justify-center gap-1.5 rounded-[7px] border px-3 text-[13px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft disabled:opacity-45"
+          :class="mode === 'file'
+            ? 'border-brand/35 bg-brand-soft text-foreground'
+            : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
+          @click="mode = 'file'"
+        >
+          <UploadCloud :size="15" />本地文件
+        </button>
+        <button
+          type="button"
+          :disabled="busy"
+          class="inline-flex h-8 items-center justify-center gap-1.5 rounded-[7px] border px-3 text-[13px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft disabled:opacity-45"
+          :class="mode === 'url'
+            ? 'border-brand/35 bg-brand-soft text-foreground'
+            : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
+          @click="mode = 'url'"
+        >
+          <Link2 :size="15" />链接抓取
+        </button>
+      </SegmentedBar>
+      <span class="ml-auto text-xs text-muted-foreground">上传期间可切换页面，传输不中断</span>
     </div>
 
     <form
       ref="pageEl"
-      class="ingest-grid"
+      class="grid grid-cols-[repeat(auto-fit,minmax(min(100%,420px),1fr))] items-start gap-4 outline-none"
       aria-labelledby="upload-title"
       tabindex="-1"
       @submit.prevent="mode === 'file' ? submitUpload() : submitURL()"
     >
-      <section class="card">
-        <header class="section-head">
-          <div class="sec-title">
-            <component :is="mode === 'file' ? Video : Link2" :size="16" />
-            <h3>{{ mode === 'file' ? '视频信息' : '视频链接' }}</h3>
+      <Card class="grid content-start gap-3">
+        <header class="flex items-center justify-between gap-2.5">
+          <div class="flex items-center gap-1.5">
+            <component :is="mode === 'file' ? Video : Link2" :size="16" class="text-brand" />
+            <h3 class="m-0 text-[15px] font-semibold">{{ mode === "file" ? "视频信息" : "视频链接" }}</h3>
           </div>
-          <span class="muted small">{{ mode === 'file' ? '创作者、标题与原片链接' : '粘贴后先预览，再勾选' }}</span>
+          <span class="text-xs text-muted-foreground">{{ mode === "file" ? "创作者、标题与原片链接" : "粘贴后先预览，再勾选" }}</span>
         </header>
 
         <template v-if="mode === 'file'">
-          <div class="field">
+          <div class="grid gap-1.5 text-xs text-muted-foreground">
             <span>创作者</span>
             <CreatorPicker
               ref="creatorPicker"
@@ -589,40 +619,68 @@ async function submitPicked() {
               placeholder="搜索创作者"
             />
           </div>
-          <div v-if="!creatorId" class="grid2">
-            <label>创作者名称<input v-model="newName" :disabled="busy" placeholder="例如 某UP主" /></label>
-            <label>平台账号<input v-model="newUID" :disabled="busy" placeholder="可留空" /></label>
+          <div v-if="!creatorId" class="grid grid-cols-2 gap-2.5 max-[560px]:grid-cols-1">
+            <label class="grid gap-1.5 text-xs text-muted-foreground">
+              <span>创作者名称</span>
+              <Input v-model="newName" :disabled="busy" placeholder="例如 某UP主" />
+            </label>
+            <label class="grid gap-1.5 text-xs text-muted-foreground">
+              <span>平台账号</span>
+              <Input v-model="newUID" :disabled="busy" placeholder="可留空" />
+            </label>
           </div>
-          <label>标题<input v-model="title" :disabled="busy" placeholder="视频标题" @input="titleEdited = true" /></label>
-          <label>外部链接<input v-model="fileSourceUrl" :disabled="busy" placeholder="可选，用于原片跳转" @blur="fileSourceUrl = fileSourceUrl.trim()" /></label>
+          <label class="grid gap-1.5 text-xs text-muted-foreground">
+            <span>标题</span>
+            <Input v-model="title" :disabled="busy" placeholder="视频标题" @input="titleEdited = true" />
+          </label>
+          <label class="grid gap-1.5 text-xs text-muted-foreground">
+            <span>外部链接</span>
+            <Input
+              v-model="fileSourceUrl"
+              :disabled="busy"
+              placeholder="可选，用于原片跳转"
+              @blur="fileSourceUrl = fileSourceUrl.trim()"
+            />
+          </label>
         </template>
 
         <template v-else>
-          <label>视频 / 创作者主页链接
-            <input v-model="urlSource" :disabled="busy" placeholder="https://www.bilibili.com/video/BV... 或 https://space.bilibili.com/..." />
+          <label class="grid gap-1.5 text-xs text-muted-foreground">
+            <span>视频 / 创作者主页链接</span>
+            <Input
+              v-model="urlSource"
+              :disabled="busy"
+              :placeholder="urlPlaceholder"
+            />
           </label>
-          <div class="row">
-            <button type="button" :disabled="busy || previewing" @click="preview">{{ previewing ? '解析中…' : '预览' }}</button>
+          <div class="flex flex-wrap items-center gap-2.5">
+            <Button type="button" variant="outline" :disabled="busy || previewing" @click="preview">
+              {{ previewing ? "解析中…" : "预览" }}
+            </Button>
           </div>
         </template>
-      </section>
+      </Card>
 
-      <section class="card">
-        <header class="section-head">
-          <div class="sec-title">
-            <component :is="mode === 'file' ? UploadCloud : ListChecks" :size="16" />
-            <h3>{{ mode === 'file' ? '本地文件' : '选择条目' }}</h3>
+      <Card class="grid content-start gap-3">
+        <header class="flex items-center justify-between gap-2.5">
+          <div class="flex items-center gap-1.5">
+            <component :is="mode === 'file' ? UploadCloud : ListChecks" :size="16" class="text-brand" />
+            <h3 class="m-0 text-[15px] font-semibold">{{ mode === "file" ? "本地文件" : "选择条目" }}</h3>
           </div>
-          <span class="muted small">{{ mode === 'file' ? '8 MB 分片 · 断点续传' : (previewItems.length ? previewItems.length + ' 条可选' : '预览后勾选') }}</span>
+          <span class="text-xs text-muted-foreground">
+            {{ mode === "file" ? "8 MB 分片 · 断点续传" : (previewItems.length ? previewItems.length + " 条可选" : "预览后勾选") }}
+          </span>
         </header>
 
         <template v-if="mode === 'file'">
-          <input ref="fileInput" type="file" class="hidden-file" @change="pickFile" />
+          <input ref="fileInput" type="file" class="hidden" @change="pickFile">
           <div
-            class="picker"
-            :class="{ active: dragActive }"
             role="button"
             tabindex="0"
+            class="flex cursor-pointer items-center gap-3 rounded-[12px] border px-4 py-3.5 transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-brand-soft"
+            :class="dragActive
+              ? 'border-dashed border-brand bg-brand-soft'
+              : 'border-border bg-card hover:border-border-strong hover:bg-secondary'"
             @click="fileInput?.click()"
             @keydown.enter.prevent="fileInput?.click()"
             @keydown.space.prevent="fileInput?.click()"
@@ -631,128 +689,90 @@ async function submitPicked() {
             @drop.prevent="onDrop"
           >
             <template v-if="file">
-              <img v-if="coverPreview" class="picker-cover" :src="coverPreview" alt="" />
-              <span v-else class="picker-icon"><Video :size="20" /></span>
-              <div class="picker-copy">
-                <strong>{{ file.name }}</strong>
-                <span class="muted">{{ selectedSize }} · 点击可更换</span>
-                <span v-if="resumeHint" class="resume">{{ resumeHint }}</span>
+              <img v-if="coverPreview" :src="coverPreview" alt="" class="h-10 w-16 flex-none rounded-[8px] border border-border object-cover max-[560px]:h-9 max-[560px]:w-14">
+              <span v-else class="grid size-10 flex-none place-items-center rounded-[10px] border border-brand/20 bg-brand-soft text-brand">
+                <Video :size="20" />
+              </span>
+              <div class="grid min-w-0 flex-1 gap-0.5">
+                <strong class="truncate text-[13.5px] font-semibold">{{ file.name }}</strong>
+                <span class="text-xs text-muted-foreground">{{ selectedSize }} · 点击可更换</span>
+                <span v-if="resumeHint" class="text-xs text-warn">{{ resumeHint }}</span>
               </div>
-              <button type="button" class="plain" :disabled="busy" @click.stop="clearFile"
-                      @keydown.enter.prevent.stop="clearFile" @keydown.space.prevent.stop="clearFile">移除</button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                :disabled="busy"
+                @click.stop="clearFile"
+                @keydown.enter.prevent.stop="clearFile"
+                @keydown.space.prevent.stop="clearFile"
+              >
+                移除
+              </Button>
             </template>
             <template v-else>
-              <span class="picker-icon"><UploadCloud :size="20" /></span>
-              <div class="picker-copy">
-                <strong>选择或拖放视频文件</strong>
-                <span class="muted">点击选择，或拖到这里</span>
+              <span class="grid size-10 flex-none place-items-center rounded-[10px] border border-brand/20 bg-brand-soft text-brand">
+                <UploadCloud :size="20" />
+              </span>
+              <div class="grid min-w-0 flex-1 gap-0.5">
+                <strong class="truncate text-[13.5px] font-semibold">选择或拖放视频文件</strong>
+                <span class="text-xs text-muted-foreground">点击选择，或拖到这里</span>
               </div>
-              <span class="picker-action">选择文件</span>
+              <span class="inline-flex h-7 flex-none items-center rounded-[8px] border border-border-strong bg-secondary px-2.5 text-xs text-foreground">
+                选择文件
+              </span>
             </template>
           </div>
         </template>
 
         <template v-else>
-          <ul v-if="previewItems.length" class="preview">
-            <li v-for="(item, i) in previewItems" :key="item.part_id + '-' + item.page_no" :class="{ picked: picked.includes(i) }">
-              <label class="pick">
-                <input class="check-input" type="checkbox" :checked="picked.includes(i)" :disabled="busy" @change="togglePick(i)" />
-                <img v-if="item.cover_url" class="preview-cover" :src="item.cover_url" alt="" loading="lazy" referrerpolicy="no-referrer" />
-                <span class="ptitle">{{ item.title }}<span v-if="item.part_title"> · {{ item.part_title }}</span></span>
-                <span class="muted">{{ fmtSeconds(item.duration_sec) }}</span>
+          <ul v-if="previewItems.length" class="m-0 grid max-h-[260px] list-none gap-1.5 overflow-auto p-0">
+            <li
+              v-for="(item, i) in previewItems"
+              :key="item.part_id + '-' + item.page_no"
+              class="rounded-[9px] border px-2.5 py-2 transition-colors"
+              :class="picked.includes(i) ? 'border-brand/50 bg-brand/8' : 'border-border bg-surface-empty'"
+            >
+              <label class="flex cursor-pointer items-center gap-2 text-[13px] text-foreground">
+                <Checkbox :model-value="picked.includes(i)" :disabled="busy" @update:model-value="togglePick(i)" />
+                <img v-if="item.cover_url" :src="item.cover_url" alt="" loading="lazy" referrerpolicy="no-referrer" class="h-8 w-14 flex-none rounded-[5px] object-cover">
+                <span class="flex-1 truncate">{{ item.title }}<span v-if="item.part_title"> · {{ item.part_title }}</span></span>
+                <span class="text-xs text-muted-foreground tabular-nums">{{ fmtSeconds(item.duration_sec) }}</span>
               </label>
             </li>
           </ul>
-          <p v-else class="muted small">粘贴链接并预览后，在这里勾选要归档的条目（单次最多 {{ PREVIEW_LIMIT }} 条）。</p>
-          <button v-if="previewItems.length" type="button" class="plain" :disabled="busy" @click="toggleAll">
-            {{ picked.length === previewItems.length ? '取消全选' : '全选' }}
-          </button>
-          <p class="muted small">创作者主页需要先配置 extractor.bilibili.sessdata；单视频会展开全部分 P。</p>
+          <p v-else class="m-0 text-xs text-muted-foreground">
+            粘贴链接并预览后，在这里勾选要归档的条目（单次最多 {{ PREVIEW_LIMIT }} 条）。
+          </p>
+          <Button v-if="previewItems.length" type="button" variant="ghost" size="sm" class="justify-self-start" :disabled="busy" @click="toggleAll">
+            {{ picked.length === previewItems.length ? "取消全选" : "全选" }}
+          </Button>
+          <p class="m-0 text-xs text-muted-foreground">创作者主页需要先配置 extractor.bilibili.sessdata；单视频会展开全部分 P。</p>
         </template>
 
-        <div v-if="phase" class="phase" aria-live="polite">
-          <span><LoaderCircle v-if="busy" class="spin" :size="14" />{{ phase }}</span>
-          <span v-if="busy" class="muted">{{ progress }}%</span>
+        <div v-if="phase" class="flex items-center justify-between gap-2.5 text-[12.5px] text-muted-foreground" aria-live="polite">
+          <span class="inline-flex items-center gap-1.5 text-foreground">
+            <LoaderCircle v-if="busy" class="animate-spin" :size="14" />{{ phase }}
+          </span>
+          <span v-if="busy" class="tabular-nums">{{ progress }}%</span>
         </div>
-        <progress v-if="busy" :value="progress" max="100"></progress>
-        <p v-if="error" class="error" role="alert">{{ error }}</p>
 
-        <div class="actions">
-          <button v-if="busy" type="button" class="danger" @click="cancelUpload">取消上传</button>
-          <button
-            class="primary"
+        <div v-if="busy" class="h-1.5 w-full overflow-hidden rounded-full bg-[color:var(--bar-bg)]" role="progressbar" :aria-valuenow="progress" aria-valuemin="0" aria-valuemax="100">
+          <span class="block h-full rounded-full bg-brand transition-[width] duration-200" :style="{ width: progress + '%' }" />
+        </div>
+
+        <AlertBanner v-if="error" tone="err" class="text-[12.5px]">{{ error }}</AlertBanner>
+
+        <div class="flex flex-wrap items-center gap-2.5 max-[560px]:[&>*]:flex-1">
+          <Button v-if="busy" type="button" variant="danger-outline" @click="cancelUpload">取消上传</Button>
+          <Button
+            type="submit"
             :disabled="busy || previewing || (mode === 'url' && previewItems.length > 0 && !picked.length)"
           >
-            {{ busy ? '处理中…' : mode === 'file' ? '开始上传' : previewItems.length ? '归档选中（' + picked.length + '）' : '预览并勾选' }}
-          </button>
+            {{ busy ? "处理中…" : mode === "file" ? "开始上传" : previewItems.length ? "归档选中（" + picked.length + "）" : "预览并勾选" }}
+          </Button>
         </div>
-      </section>
+      </Card>
     </form>
   </div>
 </template>
-
-<style scoped>
-.ingest-page { display: grid; gap: 16px; }
-.page-head .back { width: fit-content; }
-.bar {
-  display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
-  padding: 11px; border: 1px solid var(--line); border-radius: 13px;
-  background: var(--panel-glass-soft);
-}
-.bar-hint { margin-left: auto; }
-.ingest-grid {
-  display: grid; gap: 16px; align-items: start;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
-}
-.ingest-grid .card { display: grid; gap: 12px; align-content: start; }
-.ingest-grid .section-head { margin-bottom: 0; }
-.sec-title { display: flex; align-items: center; gap: 7px; }
-.sec-title svg { color: var(--accent); }
-label, .field { display: grid; gap: 6px; font-size: 12px; color: var(--muted); }
-.hidden-file { display: none; }
-.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-progress { width: 100%; height: 7px; }
-.error { color: var(--err); margin: 0; font-size: 12.5px; background: rgba(255, 122, 138, .07); border: 1px solid rgba(255, 122, 138, .18); border-radius: 9px; padding: 9px 11px; }
-.plain { border: none; background: transparent; color: var(--muted); cursor: pointer; }
-.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-.phase { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); }
-.phase > span:first-child { display: inline-flex; align-items: center; gap: 7px; color: var(--text); }
-.picker {
-  display: flex; align-items: center; gap: 12px;
-  padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px;
-  background: var(--panel); cursor: pointer;
-  transition: border-color .16s, background .16s;
-}
-.picker:hover { border-color: var(--line-strong); background: var(--panel-2); }
-.picker.active { border-color: var(--accent); background: var(--accent-soft); border-style: dashed; }
-.picker-icon {
-  display: grid; place-items: center; width: 40px; height: 40px; flex: none;
-  border-radius: 10px; color: var(--accent); background: var(--accent-soft);
-  border: 1px solid rgba(124, 150, 255, .16);
-}
-.picker-cover { width: 64px; height: 40px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); flex: none; }
-.picker-copy { display: grid; gap: 3px; min-width: 0; flex: 1; }
-.picker-copy strong { font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.picker-copy .muted { font-size: 12px; }
-.picker-action {
-  flex: none; display: inline-flex; align-items: center; height: var(--ctl-h-sm); padding: 0 11px;
-  border: 1px solid var(--line-strong); border-radius: 8px; background: var(--panel-2);
-  font-size: 12px; color: var(--text);
-}
-.resume { color: var(--warn); font-size: 12px; }
-.preview { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 260px; overflow: auto; }
-.preview li { border: 1px solid var(--line); border-radius: 9px; padding: 7px 10px; background: rgba(255, 255, 255, .014); transition: border-color .16s, background .16s; }
-.preview li.picked { border-color: rgba(124, 150, 255, .48); background: rgba(124, 150, 255, .07); }
-.pick { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13px; }
-.pick .check-input { width: 18px; height: 18px; flex: none; }
-.preview-cover { width: 56px; height: 32px; object-fit: cover; border-radius: 5px; flex: none; }
-.ptitle { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.actions .danger { color: var(--err); border-color: rgba(255, 122, 138, .34); background: rgba(255, 122, 138, .06); }
-.small { font-size: 12px; }
-@media (max-width: 560px) {
-  .grid2 { grid-template-columns: 1fr; }
-  .picker-cover { width: 56px; height: 36px; }
-  .actions button { flex: 1; }
-}
-</style>

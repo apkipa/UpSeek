@@ -5,7 +5,31 @@ import { api, type TaskGroup, type TaskLog, type TaskRow } from '../api'
 import { toast } from '../toast'
 import { friendlyError } from '../errors'
 import { confirmDialog } from '../dialog'
+import AlertBanner from '../components/AlertBanner.vue'
+import EmptyState from '../components/EmptyState.vue'
+import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
+import { Badge, type BadgeVariants } from '../components/ui/badge'
+import { Button } from '../components/ui/button'
+import { Card } from '../components/ui/card'
+import { Skeleton } from '../components/ui/skeleton'
+
+function statusVariant(status: string): BadgeVariants['variant'] {
+  switch (status.toLowerCase()) {
+    case 'processing':
+    case 'running':
+      return 'brand'
+    case 'done':
+      return 'ok'
+    case 'failed':
+    case 'cancelled':
+      return 'err'
+    case 'failed_retryable':
+      return 'warn'
+    default:
+      return 'default'
+  }
+}
 
 const props = defineProps<{ videoId?: number | null }>()
 const emit = defineEmits<{ open: [id: number] }>()
@@ -301,97 +325,155 @@ watch(
 </script>
 
 <template>
-  <section class="tasks">
-    <header class="page-head">
-      <div class="title">
-        <span class="icon-tile"><ListTodo :size="19" /></span>
-        <div>
-          <h2>{{ title }}</h2>
-          <p>{{ subtitle }}</p>
-        </div>
-      </div>
-      <div class="head-actions">
-        <span v-if="lastLoaded" class="count-pill"><Clock3 :size="13" />{{ lastLoaded }}</span>
-        <button :disabled="loading" @click="load()">
-          <RefreshCw :size="15" :class="{ spin: loading }" />{{ loading ? '刷新中…' : '刷新' }}
-        </button>
-      </div>
-    </header>
+  <section class="grid gap-4">
+    <PageHeader :title="title" :subtitle="subtitle">
+      <template #icon><ListTodo :size="19" /></template>
+      <template #actions>
+        <span
+          v-if="lastLoaded"
+          class="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-card px-2.5 text-xs text-muted-foreground tabular-nums"
+        >
+          <Clock3 :size="13" />{{ lastLoaded }}
+        </span>
+        <Button type="button" variant="outline" :disabled="loading" @click="load()">
+          <RefreshCw :size="15" :class="{ 'animate-spin': loading }" />{{ loading ? "刷新中…" : "刷新" }}
+        </Button>
+      </template>
+    </PageHeader>
 
-    <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <div v-if="loading && !groups.length" class="skeleton-list" aria-busy="true">
-      <div v-for="i in 4" :key="i" class="skeleton card"></div>
-    </div>
-    <div v-else-if="!groups.length" class="empty-state">
-      <ListChecks :size="28" />
-      <strong>还没有任务组</strong>
-      <p>新建归档或重做某个视频后，任务会出现在这里。</p>
+    <AlertBanner v-if="error" tone="err">{{ error }}</AlertBanner>
+
+    <div v-if="loading && !groups.length" class="grid gap-3" aria-busy="true">
+      <Skeleton v-for="i in 4" :key="i" class="h-28 rounded-[14px]" />
     </div>
 
-    <ul v-else class="group-list">
-      <li v-for="g in groups" :key="g.group_id" class="card group">
-        <div class="group-head">
-          <div class="group-title">
-            <a v-if="g.video_item_id" href="#" @click.prevent="open(g)">{{ g.title || '视频 #' + g.video_item_id }}</a>
-            <span v-else class="muted">未关联视频</span>
-            <span class="muted"> · {{ g.creator_name || '未知创作者' }}</span>
-            <span class="badge" :class="'status-' + g.status">
-              <component :is="statusIcon(g.status)" :class="{ spin: g.status === 'processing' }" :size="13" />{{ statusText(g.status) }}
-            </span>
+    <EmptyState
+      v-else-if="!groups.length"
+      title="还没有任务组"
+      description="新建归档或重做某个视频后，任务会出现在这里。"
+    >
+      <template #icon><ListChecks :size="28" /></template>
+    </EmptyState>
+
+    <ul v-else class="m-0 grid list-none gap-3 p-0 [overflow-anchor:none]">
+      <Card v-for="g in groups" :key="g.group_id" as="li" class="grid gap-3 px-[18px] py-4 max-[760px]:p-3.5">
+        <div class="flex flex-wrap justify-between gap-3">
+          <div class="flex flex-wrap items-center gap-2">
+            <a
+              v-if="g.video_item_id"
+              href="#"
+              class="text-[14px] font-semibold text-foreground hover:text-brand hover:underline"
+              @click.prevent="open(g)"
+            >
+              {{ g.title || "视频 #" + g.video_item_id }}
+            </a>
+            <span v-else class="text-[14px] text-muted-foreground">未关联视频</span>
+            <span class="text-[13px] text-muted-foreground"> · {{ g.creator_name || "未知创作者" }}</span>
+            <Badge :variant="statusVariant(g.status)">
+              <component :is="statusIcon(g.status)" :class="{ 'animate-spin': g.status === 'processing' }" :size="12" />
+              {{ statusText(g.status) }}
+            </Badge>
           </div>
-          <div class="group-meta muted small">
+          <div class="flex flex-wrap gap-2.5 text-xs text-muted-foreground tabular-nums">
             <span>组 #{{ g.group_id }}</span>
             <span v-if="g.entry_type">{{ entryText(g.entry_type) }}</span>
             <span v-if="g.updated_at">{{ ts(g.updated_at) }}</span>
           </div>
         </div>
 
-        <div v-if="active(g)" class="progress-block">
-          <div class="progress-head">
-            <span>{{ groupProgress(g).text || '等待阶段上报进度' }}</span>
-            <strong>{{ groupProgress(g).pct }}%</strong>
+        <div v-if="active(g)" class="grid gap-1.5">
+          <div class="flex justify-between gap-2.5 text-xs text-muted-foreground">
+            <span>{{ groupProgress(g).text || "等待阶段上报进度" }}</span>
+            <strong class="text-brand tabular-nums">{{ groupProgress(g).pct }}%</strong>
           </div>
-          <div class="progress-track" role="progressbar" :aria-valuenow="groupProgress(g).pct" aria-valuemin="0" aria-valuemax="100">
-            <span :style="{ width: Math.max(2, groupProgress(g).pct) + '%' }" />
+          <div class="h-1.5 overflow-hidden rounded-full bg-border" role="progressbar" :aria-valuenow="groupProgress(g).pct" aria-valuemin="0" aria-valuemax="100">
+            <span
+              class="block h-full rounded-full bg-[image:linear-gradient(90deg,var(--accent),var(--ok))] transition-[width] duration-300"
+              :style="{ width: Math.max(2, groupProgress(g).pct) + '%' }"
+            />
           </div>
         </div>
 
-        <div class="members">
-          <span v-for="m in g.members" :key="m.id" class="member" :class="'status-' + m.status.toLowerCase()" :title="m.progress_text ? m.progress_text + ' · ' + (m.progress ?? 0) + '%' : m.error_msg ? errorText(m.error_msg) : ''">
-            <component :is="statusIcon(m.status.toLowerCase())" :class="{ spin: m.status === 'RUNNING' }" :size="12" />{{ rowStatus(m) }}<em v-if="m.retry_count"> ×{{ m.retry_count }}</em><span v-if="m.status === 'RUNNING' && m.progress" class="member-pct">{{ m.progress }}%</span>
-          </span>
+        <div class="flex flex-wrap gap-1.5">
+          <Badge
+            v-for="m in g.members"
+            :key="m.id"
+            :variant="statusVariant(m.status)"
+            class="px-2.5 py-1 text-[11.5px]"
+            :title="m.progress_text ? m.progress_text + ' · ' + (m.progress ?? 0) + '%' : m.error_msg ? errorText(m.error_msg) : ''"
+          >
+            <component :is="statusIcon(m.status.toLowerCase())" :class="{ 'animate-spin': m.status === 'RUNNING' }" :size="12" />
+            {{ rowStatus(m) }}
+            <em v-if="m.retry_count" class="not-italic text-warn">×{{ m.retry_count }}</em>
+            <span v-if="m.status === 'RUNNING' && m.progress" class="text-brand tabular-nums">{{ m.progress }}%</span>
+          </Badge>
         </div>
-        <p v-for="(text, i) in memberErrors(g)" :key="i" class="member-error">{{ text }}</p>
 
-        <div class="group-actions">
-          <button v-if="active(g)" :disabled="busy === g.group_id" @click="act(g, 'cancel')"><X :size="14" />取消</button>
-          <button v-if="g.status === 'failed' || g.status === 'failed_retryable'" :disabled="busy === g.group_id" @click="act(g, 'retry')"><RotateCcw :size="14" />重试失败</button>
-          <button v-if="terminal(g)" :disabled="busy === g.group_id" @click="act(g, 'delete')"><Trash2 :size="14" />删除记录</button>
-          <button class="link" :aria-expanded="logsOpen === g.group_id" @click="toggleLogs(g)">
-            <ScrollText :size="13" />{{ logsOpen === g.group_id ? '收起日志' : '运行日志' }}
+        <AlertBanner v-for="(text, i) in memberErrors(g)" :key="i" tone="err" class="text-xs break-words">
+          {{ text }}
+        </AlertBanner>
+
+        <div class="flex flex-wrap items-center gap-2 border-t border-border pt-3">
+          <Button v-if="active(g)" type="button" variant="outline" size="sm" :disabled="busy === g.group_id" @click="act(g, 'cancel')">
+            <X :size="14" />取消
+          </Button>
+          <Button
+            v-if="g.status === 'failed' || g.status === 'failed_retryable'"
+            type="button"
+            variant="outline"
+            size="sm"
+            :disabled="busy === g.group_id"
+            @click="act(g, 'retry')"
+          >
+            <RotateCcw :size="14" />重试失败
+          </Button>
+          <Button v-if="terminal(g)" type="button" variant="outline" size="sm" :disabled="busy === g.group_id" @click="act(g, 'delete')">
+            <Trash2 :size="14" />删除记录
+          </Button>
+          <Button type="button" variant="link" size="inline" class="text-xs" :aria-expanded="logsOpen === g.group_id" @click="toggleLogs(g)">
+            <ScrollText :size="13" />{{ logsOpen === g.group_id ? "收起日志" : "运行日志" }}
             <ChevronUp v-if="logsOpen === g.group_id" :size="13" /><ChevronDown v-else :size="13" />
-          </button>
-          <button v-if="g.video_item_id" class="link" @click="open(g)"><ExternalLink :size="13" />查看视频</button>
+          </Button>
+          <Button v-if="g.video_item_id" type="button" variant="link" size="inline" class="text-xs" @click="open(g)">
+            <ExternalLink :size="13" />查看视频
+          </Button>
         </div>
 
-        <div v-if="logsOpen === g.group_id" class="logs">
-          <div class="logs-head">
-            <span><ScrollText :size="13" />任务日志</span>
-            <button class="link" :disabled="logsLoading" @click="loadLogs(g)"><RefreshCw :size="12" :class="{ spin: logsLoading }" />刷新</button>
+        <div v-if="logsOpen === g.group_id" class="grid gap-2 border-t border-dashed border-border pt-2.5">
+          <div class="flex items-center justify-between gap-2.5 text-xs text-muted-foreground">
+            <span class="inline-flex items-center gap-1.5"><ScrollText :size="13" />任务日志</span>
+            <Button type="button" variant="link" size="inline" class="text-xs" :disabled="logsLoading" @click="loadLogs(g)">
+              <RefreshCw :size="12" :class="{ 'animate-spin': logsLoading }" />刷新
+            </Button>
           </div>
-          <p v-if="logsError" class="member-error">{{ logsError }}</p>
-          <p v-else-if="logsLoading && !(logs[g.group_id]?.length)" class="muted small">加载日志…</p>
-          <p v-else-if="!(logs[g.group_id]?.length)" class="muted small">暂无日志；阶段开始或失败时会记录。</p>
-          <ul v-else class="log-list">
-            <li v-for="entry in logs[g.group_id]" :key="entry.id" :class="'log-' + entry.level">
-              <time>{{ logTime(entry.created_at) }}</time>
-              <span class="log-type">{{ typeText(entry.type) }}</span>
-              <span class="log-msg">{{ entry.message }}</span>
+          <AlertBanner v-if="logsError" tone="err" class="text-xs">{{ logsError }}</AlertBanner>
+          <p v-else-if="logsLoading && !(logs[g.group_id]?.length)" class="m-0 text-xs text-muted-foreground">加载日志…</p>
+          <p v-else-if="!(logs[g.group_id]?.length)" class="m-0 text-xs text-muted-foreground">暂无日志；阶段开始或失败时会记录。</p>
+          <ul v-else class="m-0 grid max-h-[260px] list-none gap-1 overflow-auto p-0 text-xs">
+            <li
+              v-for="entry in logs[g.group_id]"
+              :key="entry.id"
+              class="grid grid-cols-[62px_84px_1fr] items-baseline gap-2 rounded-[7px] px-2 py-1 max-[760px]:grid-cols-[52px_66px_1fr] max-[760px]:gap-1.5"
+              :class="entry.level === 'warn'
+                ? 'bg-warn/8'
+                : entry.level === 'error'
+                  ? 'bg-err/8'
+                  : 'bg-surface-subtle'"
+            >
+              <time class="text-muted-foreground tabular-nums">{{ logTime(entry.created_at) }}</time>
+              <span class="whitespace-nowrap text-brand">{{ typeText(entry.type) }}</span>
+              <span
+                class="break-words"
+                :class="entry.level === 'warn' ? 'text-warn' : entry.level === 'error' ? 'text-err' : 'text-foreground'"
+              >
+                {{ entry.message }}
+              </span>
             </li>
           </ul>
         </div>
-      </li>
+      </Card>
     </ul>
+
     <Pager
       v-if="total > 0"
       :page="page"
@@ -402,67 +484,3 @@ watch(
     />
   </section>
 </template>
-
-<style scoped>
-.tasks { display: grid; gap: 16px; }
-.head-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-/* A page flip rebuilds every row, so the element the browser had chosen as its
-   scroll anchor is destroyed and anchoring is skipped for that frame. Excluding
-   the rows leaves the pager as the only eligible anchor, which keeps it in place
-   when the next page is a different height. */
-.group-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; overflow-anchor: none; }
-.group { display: grid; gap: 12px; padding: 16px 18px; }
-.group-head { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.group-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.group-title a { color: inherit; text-decoration: none; font-weight: 600; font-size: 14px; }
-.group-title a:hover { color: var(--accent); }
-.group-meta { display: flex; gap: 10px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
-.members { display: flex; flex-wrap: wrap; gap: 6px; }
-.member {
-  display: inline-flex; align-items: center; gap: 4px;
-  border: 1px solid var(--line); border-radius: 999px; padding: 3px 9px;
-  font-size: 11.5px; color: var(--muted); background: rgba(255, 255, 255, .015);
-}
-.member svg { flex: 0 0 auto; }
-.member em { font-style: normal; color: var(--warn); }
-.member-pct { color: var(--accent); font-variant-numeric: tabular-nums; }
-.progress-block { display: grid; gap: 5px; }
-.progress-head { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--muted); }
-.progress-head strong { color: var(--accent); font-variant-numeric: tabular-nums; }
-.progress-track { height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; }
-.progress-track span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--accent), var(--ok)); transition: width .35s ease; }
-.logs { display: grid; gap: 8px; border-top: 1px dashed var(--line); padding-top: 10px; }
-.logs-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); }
-.logs-head > span { display: inline-flex; align-items: center; gap: 5px; }
-.log-list { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow: auto; display: grid; gap: 4px; font-size: 12px; }
-.log-list li { display: grid; grid-template-columns: 62px 84px 1fr; gap: 8px; align-items: baseline; padding: 4px 7px; border-radius: 7px; background: rgba(255,255,255,.02); }
-.log-list time { color: var(--muted); font-variant-numeric: tabular-nums; }
-.log-type { color: var(--accent); white-space: nowrap; }
-.log-msg { color: var(--text); word-break: break-word; }
-.log-list li.log-warn { background: rgba(242,193,92,.07); }
-.log-warn .log-msg { color: var(--warn); }
-.log-list li.log-error { background: rgba(255,122,138,.07); }
-.log-error .log-msg { color: var(--err); }
-.status-processing { border-color: rgba(124, 150, 255, .34); color: var(--accent); background: var(--accent-soft); }
-.status-done { border-color: rgba(76, 214, 160, .28); color: var(--ok); background: rgba(76, 214, 160, .06); }
-.status-failed, .status-cancelled { border-color: rgba(255, 122, 138, .3); color: var(--err); background: rgba(255, 122, 138, .06); }
-.status-failed_retryable { border-color: rgba(242, 193, 92, .3); color: var(--warn); background: rgba(242, 193, 92, .06); }
-.member-error {
-  margin: 0; color: var(--err); font-size: 12px; word-break: break-word;
-  background: rgba(255, 122, 138, .06); border: 1px solid rgba(255, 122, 138, .14);
-  border-radius: 8px; padding: 8px 10px;
-}
-.group-actions {
-  display: flex; gap: 8px; flex-wrap: wrap;
-  border-top: 1px solid var(--line); padding-top: 11px;
-}
-.group-actions .link { display: inline-flex; align-items: center; gap: 4px; background: none; border: none; color: var(--accent); padding: 0; font-size: 12px; }
-.skeleton-list { display: grid; gap: 12px; }
-.skeleton { height: 112px; border-radius: 14px; }
-.error { color: var(--err); font-size: 13px; }
-@media (max-width: 760px) {
-  .group { padding: 14px; }
-  .head-actions { width: 100%; justify-content: space-between; }
-  .log-list li { grid-template-columns: 52px 66px 1fr; gap: 6px; }
-}
-</style>

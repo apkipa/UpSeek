@@ -1,41 +1,44 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import type { Tab } from './routes'
-import Login from './views/Login.vue'
-import Library from './views/Library.vue'
-import CreatorDetail from './views/CreatorDetail.vue'
-import Search from './views/Search.vue'
-import Tasks from './views/Tasks.vue'
-import VideoDetail from './views/VideoDetail.vue'
-import Admin from './views/Admin.vue'
-import Account from './views/Account.vue'
-import Upload from './views/Upload.vue'
-import ToastHost from './components/ToastHost.vue'
-import DialogHost from './components/DialogHost.vue'
-import { api, type Me } from './api'
-import { toast } from './toast'
-import { uploadState } from './uploadState'
-import { themeMode, cycleTheme, themeLabel } from './theme'
-import { Archive, LibraryBig, Search as SearchIcon, ListTodo, Settings2, Plus, LogOut, CloudUpload, WifiOff, LoaderCircle, Monitor, Sun, Moon, PanelLeftClose, PanelLeftOpen } from '@lucide/vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue"
+import { useRoute, useRouter } from "vue-router"
+import type { Tab } from "./routes"
+import Login from "./views/Login.vue"
+import Library from "./views/Library.vue"
+import CreatorDetail from "./views/CreatorDetail.vue"
+import Search from "./views/Search.vue"
+import Tasks from "./views/Tasks.vue"
+import VideoDetail from "./views/VideoDetail.vue"
+import Admin from "./views/Admin.vue"
+import Account from "./views/Account.vue"
+import Upload from "./views/Upload.vue"
+import ToastHost from "./components/ToastHost.vue"
+import DialogHost from "./components/DialogHost.vue"
+import { Button } from "./components/ui/button"
+import { api, type Me } from "./api"
+import { toast } from "./toast"
+import { uploadState } from "./uploadState"
+import { themeMode, cycleTheme, themeLabel } from "./theme"
+import {
+  Archive, LibraryBig, Search as SearchIcon, ListTodo, Settings2, Plus, LogOut,
+  CloudUpload, WifiOff, LoaderCircle, Monitor, Sun, Moon, PanelLeftClose, PanelLeftOpen,
+} from "@lucide/vue"
 
 const me = ref<Me | null>(null)
 const loading = ref(true)
 const route = useRoute()
 const router = useRouter()
 // URL state lives in the router; the shell reads it instead of keeping copies.
-const tab = computed<Tab>(() => (route.params.tab as Tab | undefined) ?? 'library')
-const videoId = computed<number | null>(() => (route.name === 'video' ? Number(route.params.id) : null))
-const creatorId = computed<number | null>(() => (route.name === 'creator' ? Number(route.params.id) : null))
-const isAdmin = computed(() => me.value?.role === 'ADMIN')
-const canWrite = computed(() => Boolean(me.value && me.value.role !== 'VIEWER'))
-const SIDEBAR_KEY = 'upseek.sidebar.collapsed'
+const tab = computed<Tab>(() => (route.params.tab as Tab | undefined) ?? "library")
+const videoId = computed<number | null>(() => (route.name === "video" ? Number(route.params.id) : null))
+const creatorId = computed<number | null>(() => (route.name === "creator" ? Number(route.params.id) : null))
+const isAdmin = computed(() => me.value?.role === "ADMIN")
+const canWrite = computed(() => Boolean(me.value && me.value.role !== "VIEWER"))
+const SIDEBAR_KEY = "upseek.sidebar.collapsed"
 
 function readSidebarCollapsed(): boolean {
   try {
-    return localStorage.getItem(SIDEBAR_KEY) === '1'
+    return localStorage.getItem(SIDEBAR_KEY) === "1"
   } catch {
-    // Private-mode storage can throw; the in-memory toggle still works.
     return false
   }
 }
@@ -44,23 +47,18 @@ const sidebarCollapsed = ref(readSidebarCollapsed())
 function toggleSidebar() {
   sidebarCollapsed.value = !sidebarCollapsed.value
   try {
-    localStorage.setItem(SIDEBAR_KEY, sidebarCollapsed.value ? '1' : '0')
+    localStorage.setItem(SIDEBAR_KEY, sidebarCollapsed.value ? "1" : "0")
   } catch {
     // Persistence is best-effort; keep the current session usable.
   }
 }
 
-// The ingest form is a route, not a modal: the component stays mounted with
-// v-show so an in-flight upload survives navigation, and the route decides
-// visibility.
-const creating = computed(() => route.name === 'new')
-const online = ref(typeof navigator === 'undefined' ? true : navigator.onLine)
-const sessionNotice = ref('')
+const creating = computed(() => route.name === "new")
+const isDetail = computed(() => videoId.value !== null || creatorId.value !== null)
+const online = ref(typeof navigator === "undefined" ? true : navigator.onLine)
+const sessionNotice = ref("")
 const uploadBanner = computed(() => uploadState.busy && !creating.value)
-const listScroll = ref(0)
 const libraryRef = ref<{ reload: () => Promise<void> } | null>(null)
-// Library stays mounted behind v-show, so mutations elsewhere need to mark it
-// stale and reload lazily instead of hitting the list on every tab switch.
 let libraryDirty = false
 
 async function reloadLibrary() {
@@ -68,129 +66,70 @@ async function reloadLibrary() {
   await libraryRef.value?.reload()
 }
 
-const activeTab = computed<Tab>(() => (tab.value === 'admin' && !isAdmin.value ? 'library' : tab.value))
+const activeTab = computed<Tab>(() => (tab.value === "admin" && !isAdmin.value ? "library" : tab.value))
 
-// The library stays mounted behind v-show, so the scroll handoff after leaving
-// a detail view belongs to the route change: one scrollTo would clamp to the
-// short list DOM that is still being swapped back in.
-let wasDetail = false
-// A tab click starts at the top; only returning from a detail view keeps the
-// saved offset, and the two are indistinguishable once the route has changed.
-let suppressListRestore = false
-// The ingest page is a peer of the detail views for scroll purposes: leaving it
-// returns to the list offset captured when it was opened.
-let wasCreate = false
-
-function applyRoute() {
-  const cameFromCreate = wasCreate
-  wasCreate = false
-  if (creating.value) {
-    wasDetail = false
-    wasCreate = true
-    nextTick(() => window.scrollTo({ top: 0 }))
-    return
-  }
-  const detail = videoId.value !== null || creatorId.value !== null
-  // Opening a video from the form must not overwrite the offset saved when the
-  // form was opened; the list never scrolled in between.
-  if (detail && !wasDetail && !cameFromCreate) listScroll.value = window.scrollY
-  const cameFromDetail = wasDetail
-  wasDetail = detail
-  if (detail) {
-    suppressListRestore = false
-    nextTick(() => window.scrollTo({ top: 0 }))
-    return
-  }
-  if ((cameFromDetail || cameFromCreate) && !suppressListRestore) nextTick(restoreListScroll)
-  suppressListRestore = false
-  if (tab.value === 'library' && libraryDirty) nextTick(() => void reloadLibrary())
-}
-
-watch(() => route.fullPath, applyRoute, { immediate: true })
-
-// The list is briefly short while v-show flips back from the detail view, so a
-// single scrollTo would clamp to the current document height and be lost.
-function restoreListScroll() {
-  let tries = 0
-  const apply = () => {
-    window.scrollTo({ top: listScroll.value })
-    if (Math.abs(window.scrollY - listScroll.value) > 2 && tries++ < 12) requestAnimationFrame(apply)
-  }
-  requestAnimationFrame(apply)
-}
+watch(
+  () => [activeTab.value, isDetail.value, creating.value] as const,
+  ([curTab, detail, create]) => {
+    if (curTab === "library" && !detail && !create && libraryDirty) {
+      nextTick(() => void reloadLibrary())
+    }
+  },
+)
 
 async function navigate(next: Tab) {
-  sessionNotice.value = ''
-  suppressListRestore = true
-  const failure = await router.push({ name: 'tab', params: { tab: next } })
-  if (failure) {
-    suppressListRestore = false
-    return
-  }
-  if (next === 'library' && libraryDirty) void reloadLibrary()
-  nextTick(() => window.scrollTo({ top: 0, behavior: 'smooth' }))
+  sessionNotice.value = ""
+  const failure = await router.push({ name: "tab", params: { tab: next } })
+  if (failure) return
+  if (next === "library" && libraryDirty) void reloadLibrary()
 }
 
-function openLibrary() {
-  navigate('library')
-}
-function openSearch() {
-  navigate('search')
-}
-function openTasks() {
-  navigate('tasks')
-}
-function openAdmin() {
-  navigate('admin')
-}
-function openAccount() {
-  navigate('account')
-}
+function openLibrary() { void navigate("library") }
+function openSearch() { void navigate("search") }
+function openTasks() { void navigate("tasks") }
+function openAdmin() { void navigate("admin") }
+function openAccount() { void navigate("account") }
 
 function openCreate() {
   if (creating.value) return
-  // Keep the list offset like a detail view does, so leaving the form returns
-  // to the same place in the library instead of its top.
-  if (videoId.value === null && creatorId.value === null) listScroll.value = window.scrollY
-  void router.push({ name: 'new' })
+  void router.push({ name: "new" })
 }
 
-// Return to wherever the form was opened from; a cold load on /new has no
-// previous entry, so fall back to the library.
-function closeCreate() {
+function popOrTab(fallback: Tab) {
   if (window.history.state?.back) router.back()
-  else void router.push({ name: 'tab', params: { tab: 'library' } })
+  else void router.replace({ name: "tab", params: { tab: fallback } })
+}
+
+function closeCreate() {
+  popOrTab("library")
 }
 
 function openVideo(id: number) {
-  if (videoId.value === null && creatorId.value === null) listScroll.value = window.scrollY
-  void router.push({ name: 'video', params: { tab: activeTab.value, id } })
+  void router.push({ name: "video", params: { tab: activeTab.value, id } })
 }
 
 function openCreator(id: number) {
-  if (videoId.value === null && creatorId.value === null) listScroll.value = window.scrollY
-  void router.push({ name: 'creator', params: { tab: 'library', id } })
+  void router.push({ name: "creator", params: { tab: "library", id } })
 }
 
 function backFromVideo() {
-  if (activeTab.value === 'library' && libraryDirty) void reloadLibrary()
-  void router.replace({ name: 'tab', params: { tab: activeTab.value } })
+  popOrTab(activeTab.value)
 }
 
 function backFromCreator() {
-  void router.replace({ name: 'tab', params: { tab: activeTab.value } })
+  popOrTab(activeTab.value)
 }
 
 function openFromTasks(id: number) {
-  void router.push({ name: 'video', params: { tab: 'tasks', id } })
+  void router.push({ name: "video", params: { tab: "tasks", id } })
 }
 
 async function refresh() {
   try {
     me.value = await api.me()
-    sessionNotice.value = ''
-    if (me.value.role !== 'ADMIN' && tab.value === 'admin') {
-      void router.replace({ name: 'tab', params: { tab: 'library' } })
+    sessionNotice.value = ""
+    if (me.value.role !== "ADMIN" && tab.value === "admin") {
+      void router.replace({ name: "tab", params: { tab: "library" } })
     }
   } catch {
     me.value = null
@@ -204,18 +143,18 @@ async function logout() {
     await api.logout()
   } finally {
     me.value = null
-    void router.replace({ name: 'tab', params: { tab: 'library' } })
+    void router.replace({ name: "tab", params: { tab: "library" } })
   }
 }
 
 function onUnauthorized() {
   if (!me.value) return
   me.value = null
-  if (creating.value) void router.replace({ name: 'tab', params: { tab: 'library' } })
+  if (creating.value) void router.replace({ name: "tab", params: { tab: "library" } })
   uploadState.cancel?.()
-  sessionNotice.value = '登录已过期，请重新登录。'
-  toast('登录已过期，请重新登录。', 'error')
-  void router.replace({ name: 'tab', params: { tab: 'library' } })
+  sessionNotice.value = "登录已过期，请重新登录。"
+  toast("登录已过期，请重新登录。", "error")
+  void router.replace({ name: "tab", params: { tab: "library" } })
 }
 
 function onOnline() {
@@ -223,52 +162,58 @@ function onOnline() {
 }
 function onOffline() {
   online.value = false
-  toast('网络已断开，恢复后请重试当前操作。', 'error')
+  toast("网络已断开，恢复后请重试当前操作。", "error")
 }
 
 function onUploadDone(result: { id: number; count: number; background?: boolean }) {
   if (result.background) {
-    // The page was left while the transfer continued; refresh the visible
-    // library but never yank the user into a detail page.
-    if (creating.value) void router.replace({ name: 'tab', params: { tab: 'library' } })
-    if (result.count > 1) toast('已在后台提交 ' + result.count + ' 条归档任务，可在归档库或任务中心查看。', 'ok')
-    else toast('已在后台提交归档，可在归档库或任务中心查看。', 'ok')
+    if (creating.value) void router.replace({ name: "tab", params: { tab: "library" } })
+    if (result.count > 1) toast("已在后台提交 " + result.count + " 条归档任务，可在归档库或任务中心查看。", "ok")
+    else toast("已在后台提交归档，可在归档库或任务中心查看。", "ok")
     libraryDirty = true
-    if (activeTab.value === 'library' && videoId.value === null) void reloadLibrary()
+    if (activeTab.value === "library" && videoId.value === null) void reloadLibrary()
     return
   }
-  if (result.count > 1) toast('已提交 ' + result.count + ' 条归档任务，正在等待媒体处理。', 'ok')
-  else toast('归档已创建，正在等待媒体处理。', 'ok')
+  if (result.count > 1) toast("已提交 " + result.count + " 条归档任务，正在等待媒体处理。", "ok")
+  else toast("归档已创建，正在等待媒体处理。", "ok")
   libraryDirty = true
-  if (result.id) openVideo(result.id)
-  else void router.replace({ name: 'tab', params: { tab: 'library' } })
+  if (result.id) void router.replace({ name: "video", params: { tab: activeTab.value, id: result.id } })
+  else void router.replace({ name: "tab", params: { tab: "library" } })
 }
 
 function onVideoDeleted() {
   libraryDirty = true
 }
 
+function navItemClass(active: boolean): string {
+  return [
+    "flex w-full min-w-0 items-center justify-start gap-2.5 rounded-[9px] border px-[11px] py-[9px] text-left text-[13px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft max-[760px]:min-h-[30px] max-[760px]:w-auto max-[760px]:gap-1.5 max-[760px]:px-2 max-[760px]:py-1.5 max-[760px]:text-xs",
+    sidebarCollapsed.value ? "min-[761px]:size-[38px] min-[761px]:justify-center min-[761px]:p-0" : "",
+    active
+      ? "border-brand/20 bg-brand-soft text-foreground shadow-[inset_2px_0_0_var(--accent)] [&_svg]:text-brand"
+      : "border-transparent bg-transparent text-muted-foreground hover:bg-hover hover:text-foreground",
+  ].join(" ")
+}
+
 onMounted(() => {
-  // Keep the browser's own scroll restoration out of the way: it would race the
-  // position applyRoute sets after a detail view closes.
-  if ('scrollRestoration' in history) history.scrollRestoration = 'manual'
-  window.addEventListener('upseek:unauthorized', onUnauthorized)
-  window.addEventListener('online', onOnline)
-  window.addEventListener('offline', onOffline)
+  window.addEventListener("upseek:unauthorized", onUnauthorized)
+  window.addEventListener("online", onOnline)
+  window.addEventListener("offline", onOffline)
   void refresh()
 })
 onUnmounted(() => {
-  window.removeEventListener('upseek:unauthorized', onUnauthorized)
-  window.removeEventListener('online', onOnline)
-  window.removeEventListener('offline', onOffline)
+  window.removeEventListener("upseek:unauthorized", onUnauthorized)
+  window.removeEventListener("online", onOnline)
+  window.removeEventListener("offline", onOffline)
 })
 </script>
 
 <template>
-  <button
+  <Button
     v-if="!loading && !me"
-    class="theme-fab"
     type="button"
+    variant="outline"
+    class="fixed top-[18px] right-[18px] z-[70] h-9 rounded-full bg-card bg-none px-3.5 text-xs text-muted-foreground shadow-[var(--shadow)] hover:bg-secondary hover:text-foreground"
     :aria-label="'切换主题，当前：' + themeLabel(themeMode)"
     :title="'切换主题，当前：' + themeLabel(themeMode)"
     @click="cycleTheme"
@@ -277,20 +222,44 @@ onUnmounted(() => {
     <Sun v-else-if="themeMode === 'light'" :size="16" />
     <Moon v-else :size="16" />
     <span>{{ themeLabel(themeMode) }}</span>
-  </button>
-  <div v-if="loading" class="boot muted"><LoaderCircle class="spin" :size="20" />加载中…</div>
+  </Button>
+
+  <div v-if="loading" class="flex min-h-screen items-center justify-center gap-2.5 text-[13px] text-muted-foreground">
+    <LoaderCircle class="animate-spin" :size="20" />加载中…
+  </div>
+
   <Login v-else-if="!me" :notice="sessionNotice" @done="refresh" />
-  <div v-else class="shell" :class="{ 'is-collapsed': sidebarCollapsed }">
-    <aside id="app-sidebar">
-      <div class="brand">
-        <span class="brand-mark"><Archive :size="20" :stroke-width="1.8" /></span>
-        <span class="brand-copy">
-          <strong>UpSeek</strong>
-          <small>ARCHIVE STUDIO</small>
+
+  <div
+    v-else
+    class="grid min-h-screen transition-[grid-template-columns] duration-200 max-[760px]:grid-cols-1"
+    :class="sidebarCollapsed ? 'min-[761px]:grid-cols-[72px_minmax(0,1fr)]' : 'min-[761px]:grid-cols-[244px_minmax(0,1fr)]'"
+  >
+    <aside
+      id="app-sidebar"
+      class="sticky top-0 flex h-screen flex-col gap-2.5 overflow-x-clip overflow-y-auto border-r border-border bg-[image:var(--aside-bg)] px-3.5 pt-[22px] pb-[18px] whitespace-nowrap max-[760px]:z-40 max-[760px]:h-auto max-[760px]:flex-row max-[760px]:flex-wrap max-[760px]:items-center max-[760px]:gap-1.5 max-[760px]:border-r-0 max-[760px]:border-b max-[760px]:bg-[color:var(--aside-mobile-bg)] max-[760px]:bg-none max-[760px]:px-3 max-[760px]:py-2.5 max-[760px]:backdrop-blur-[18px]"
+      :class="sidebarCollapsed ? 'min-[761px]:items-center min-[761px]:px-2 min-[761px]:pt-4 min-[761px]:pb-3.5' : ''"
+    >
+      <div
+        class="flex items-center gap-2.5 pt-0.5 pb-[18px] max-[760px]:mr-0.5 max-[760px]:p-0"
+        :class="sidebarCollapsed ? 'min-[761px]:flex-col min-[761px]:gap-2 min-[761px]:pb-3' : ''"
+      >
+        <span class="grid size-[38px] flex-none place-items-center rounded-[11px] bg-[image:linear-gradient(145deg,#8aa2ff,#5b7cfa_58%,#4a63dc)] text-white shadow-[0_8px_22px_rgba(74,102,235,.3),inset_0_1px_0_rgba(255,255,255,.24)] max-[760px]:size-[30px] max-[760px]:rounded-[9px]">
+          <Archive :size="20" :stroke-width="1.8" />
         </span>
-        <button
-          class="collapse-btn"
+        <span
+          class="grid min-w-0 gap-px"
+          :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''"
+        >
+          <strong class="text-[18px] font-bold tracking-[-0.02em] max-[760px]:text-[15px]">UpSeek</strong>
+          <small class="text-[9px] tracking-[0.18em] text-muted-foreground max-[760px]:hidden">ARCHIVE STUDIO</small>
+        </span>
+        <Button
           type="button"
+          variant="ghost"
+          size="icon-sm"
+          class="ml-auto flex-none max-[760px]:hidden"
+          :class="sidebarCollapsed ? 'min-[761px]:ml-0' : ''"
           aria-controls="app-sidebar"
           :aria-expanded="!sidebarCollapsed"
           :aria-label="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'"
@@ -299,82 +268,119 @@ onUnmounted(() => {
         >
           <PanelLeftOpen v-if="sidebarCollapsed" :size="16" />
           <PanelLeftClose v-else :size="16" />
-        </button>
+        </Button>
       </div>
-      <nav aria-label="主导航">
+
+      <nav
+        aria-label="主导航"
+        class="grid gap-[5px] max-[760px]:flex max-[760px]:flex-wrap max-[760px]:gap-0.5"
+        :class="sidebarCollapsed ? 'min-[761px]:w-full min-[761px]:max-w-[56px] min-[761px]:justify-items-center' : ''"
+      >
         <button
           type="button"
-          :class="{ active: activeTab === 'library' && !videoId && !creating }"
+          :class="navItemClass(activeTab === 'library' && !videoId && !creating)"
           :aria-current="activeTab === 'library' && !videoId && !creating ? 'page' : undefined"
           :aria-label="sidebarCollapsed ? '归档库' : undefined"
           :title="sidebarCollapsed ? '归档库' : undefined"
           @click="openLibrary"
         >
-          <LibraryBig :size="17" /><span>归档库</span>
+          <LibraryBig :size="17" class="flex-none max-[760px]:size-[15px]" />
+          <span :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''">归档库</span>
         </button>
         <button
           type="button"
-          :class="{ active: activeTab === 'search' }"
+          :class="navItemClass(activeTab === 'search')"
           :aria-current="activeTab === 'search' ? 'page' : undefined"
           :aria-label="sidebarCollapsed ? '多模态检索' : undefined"
           :title="sidebarCollapsed ? '多模态检索' : undefined"
           @click="openSearch"
         >
-          <SearchIcon :size="17" /><span>多模态检索</span>
+          <SearchIcon :size="17" class="flex-none max-[760px]:size-[15px]" />
+          <span :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''">多模态检索</span>
         </button>
         <button
           type="button"
-          :class="{ active: activeTab === 'tasks' }"
+          :class="navItemClass(activeTab === 'tasks')"
           :aria-current="activeTab === 'tasks' ? 'page' : undefined"
           :aria-label="sidebarCollapsed ? '任务' : undefined"
           :title="sidebarCollapsed ? '任务' : undefined"
           @click="openTasks"
         >
-          <ListTodo :size="17" /><span>任务</span>
+          <ListTodo :size="17" class="flex-none max-[760px]:size-[15px]" />
+          <span :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''">任务</span>
         </button>
         <button
           v-if="isAdmin"
           type="button"
-          :class="{ active: activeTab === 'admin' && !videoId }"
+          :class="navItemClass(activeTab === 'admin' && !videoId)"
           :aria-current="activeTab === 'admin' ? 'page' : undefined"
           :aria-label="sidebarCollapsed ? '管理' : undefined"
           :title="sidebarCollapsed ? '管理' : undefined"
           @click="openAdmin"
         >
-          <Settings2 :size="17" /><span>管理</span>
+          <Settings2 :size="17" class="flex-none max-[760px]:size-[15px]" />
+          <span :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''">管理</span>
         </button>
       </nav>
-      <div class="spacer"></div>
-      <button
+
+      <div class="flex-1 max-[760px]:hidden" />
+
+      <Button
         v-if="canWrite"
-        class="primary upload"
         type="button"
+        class="mt-1 w-full justify-center max-[760px]:mt-0 max-[760px]:h-8 max-[760px]:w-auto max-[760px]:px-2.5 max-[760px]:text-xs"
+        :class="sidebarCollapsed ? 'min-[761px]:size-[38px] min-[761px]:p-0' : ''"
         :aria-label="sidebarCollapsed ? '新建归档' : undefined"
         :title="sidebarCollapsed ? '新建归档' : undefined"
         :aria-current="creating ? 'page' : undefined"
         @click="openCreate"
       >
-        <Plus :size="16" /><span>新建归档</span>
-      </button>
-      <div class="account">
+        <Plus :size="16" />
+        <span :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''">新建归档</span>
+      </Button>
+
+      <div
+        class="mt-1.5 flex flex-wrap items-center gap-2 border-t border-border pt-3 max-[760px]:mt-0 max-[760px]:ml-auto max-[760px]:flex-nowrap max-[760px]:gap-1.5 max-[760px]:border-t-0 max-[760px]:p-0"
+        :class="sidebarCollapsed ? 'min-[761px]:w-full min-[761px]:flex-col min-[761px]:items-center min-[761px]:gap-2' : ''"
+      >
         <button
-          class="account-link"
-          :class="{ active: activeTab === 'account' && !videoId }"
           type="button"
+          class="group flex min-w-0 flex-[1_1_100%] items-center gap-2 rounded-[8px] text-left outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft max-[760px]:flex-none"
+          :class="sidebarCollapsed ? 'min-[761px]:w-full min-[761px]:flex-none min-[761px]:justify-center' : ''"
           aria-label="我的账号"
           :title="sidebarCollapsed ? '我的账号' : undefined"
           @click="openAccount"
         >
-          <span class="avatar">{{ me.username.slice(0, 1).toUpperCase() }}</span>
-          <span class="account-copy">
-            <strong>{{ me.username }}</strong>
-            <small>{{ me.role }}</small>
+          <span
+            class="grid size-[30px] flex-none place-items-center rounded-full border bg-[image:linear-gradient(145deg,rgba(124,150,255,.28),rgba(124,150,255,.08))] text-xs font-semibold text-[color:var(--avatar-text)] transition-shadow max-[760px]:size-[27px]"
+            :class="activeTab === 'account' && !videoId ? 'border-brand/55 ring-[3px] ring-brand-soft' : 'border-brand/25'"
+          >
+            {{ me.username.slice(0, 1).toUpperCase() }}
+          </span>
+          <span
+            class="grid min-w-0 flex-1 gap-px max-[760px]:hidden"
+            :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''"
+          >
+            <strong
+              class="truncate text-xs font-semibold transition-colors group-hover:text-brand"
+              :class="activeTab === 'account' && !videoId ? 'text-brand' : 'text-foreground'"
+            >
+              {{ me.username }}
+            </strong>
+            <small class="text-[9px] tracking-[0.12em] text-muted-foreground">{{ me.role }}</small>
           </span>
         </button>
-        <div class="account-actions">
-          <button
-            class="theme-btn"
+
+        <div
+          class="flex w-full items-center gap-1.5 max-[760px]:ml-auto max-[760px]:w-auto"
+          :class="sidebarCollapsed ? 'min-[761px]:flex-col min-[761px]:items-center min-[761px]:gap-1' : ''"
+        >
+          <Button
             type="button"
+            variant="outline"
+            size="sm"
+            class="min-w-0 flex-1 justify-start gap-1.5 bg-card bg-none px-2.5 text-[11px] text-muted-foreground hover:bg-secondary hover:text-foreground max-[760px]:flex-none"
+            :class="sidebarCollapsed ? 'min-[761px]:size-[30px] min-[761px]:flex-none min-[761px]:justify-center min-[761px]:p-0' : ''"
             :aria-label="'切换主题，当前：' + themeLabel(themeMode)"
             :title="'切换主题，当前：' + themeLabel(themeMode)"
             @click="cycleTheme"
@@ -382,194 +388,90 @@ onUnmounted(() => {
             <Monitor v-if="themeMode === 'system'" :size="15" />
             <Sun v-else-if="themeMode === 'light'" :size="15" />
             <Moon v-else :size="15" />
-            <span>{{ themeLabel(themeMode) }}</span>
-          </button>
-          <button class="icon-btn" type="button" aria-label="退出登录" title="退出登录" @click="logout">
-            <LogOut :size="16" />
-          </button>
+            <span :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''">{{ themeLabel(themeMode) }}</span>
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="icon-sm"
+            class="size-8 bg-card bg-none text-muted-foreground hover:bg-secondary hover:text-foreground"
+            aria-label="退出登录"
+            title="退出登录"
+            @click="logout"
+          >
+            <LogOut :size="15" />
+          </Button>
         </div>
       </div>
     </aside>
-    <main>
+
+    <main class="mx-auto box-border w-full max-w-[1440px] px-10 pt-[34px] pb-[100px] max-[760px]:px-3.5 max-[760px]:pt-[18px] max-[760px]:pb-20">
+      <!-- Keep Library and Search mounted outside the detail v-if branch so
+           opening a video/creator and navigating back preserves filters,
+           results, and DOM height for vue-router's scrollBehavior. -->
+      <Library
+        ref="libraryRef"
+        v-show="!isDetail && !creating && activeTab === 'library'"
+        @open="openVideo"
+        @open-creator="openCreator"
+      />
+      <Search
+        v-show="!isDetail && !creating && activeTab === 'search'"
+        @open-creator="openCreator"
+        @open="openVideo"
+      />
       <CreatorDetail v-if="creatorId" :id="creatorId" @back="backFromCreator" @open="openVideo" />
       <VideoDetail v-else-if="videoId" :id="videoId" :role="me.role" @back="backFromVideo" @deleted="onVideoDeleted" @open-creator="openCreator" />
-      <template v-else>
-        <Account v-if="activeTab === 'account' && !creating" :me="me" />
-        <Library
-          ref="libraryRef"
-          v-show="activeTab === 'library' && !creating"
-          @open="openVideo"
-          @open-creator="openCreator"
-        />
-        <Search v-show="activeTab === 'search' && !creating" @open-creator="openCreator" @open="openVideo" />
-        <Tasks v-if="activeTab === 'tasks' && !creating" @open="openFromTasks" />
-        <Admin v-if="activeTab === 'admin' && isAdmin && !creating" :me="me" />
+      <template v-else-if="!creating">
+        <Account v-if="activeTab === 'account'" :me="me" />
+        <Tasks v-else-if="activeTab === 'tasks'" @open="openFromTasks" />
+        <Admin v-else-if="activeTab === 'admin' && isAdmin" :me="me" />
       </template>
       <!-- Always mounted: an in-flight upload keeps running while the user is
            elsewhere; the component renders nothing unless the route is /new. -->
       <Upload :active="creating" @close="closeCreate" @done="onUploadDone" />
     </main>
+
     <ToastHost />
     <DialogHost />
 
-    <div v-if="!online" class="offline" role="status"><WifiOff :size="14" />网络已断开，部分操作会失败。</div>
-    <div v-if="uploadBanner" class="upload-banner" role="status">
-      <div class="upload-copy">
-        <strong><CloudUpload :size="14" />正在上传：{{ uploadState.title }}</strong>
-        <span class="muted">{{ uploadState.phase }} · {{ uploadState.progress }}%</span>
+    <div
+      v-if="!online"
+      role="status"
+      class="fixed top-0 right-0 left-0 z-[60] flex items-center justify-center gap-2 bg-warn/95 px-3 py-1.5 text-xs font-semibold text-[#221708]"
+    >
+      <WifiOff :size="14" />网络已断开，部分操作会失败。
+    </div>
+
+    <div
+      v-if="uploadBanner"
+      role="status"
+      class="fixed right-5 bottom-5 z-[55] grid w-[min(390px,calc(100vw-40px))] gap-2.5 rounded-[13px] border border-border-strong bg-[image:var(--banner-bg)] p-3.5 shadow-[var(--shadow)] backdrop-blur-[16px] max-[760px]:right-3 max-[760px]:bottom-3 max-[760px]:w-[min(360px,calc(100vw-24px))]"
+    >
+      <div class="flex items-baseline justify-between gap-2.5">
+        <strong class="inline-flex min-w-0 items-center gap-1.5 truncate text-[13px] font-semibold">
+          <CloudUpload :size="14" class="flex-none text-brand" />正在上传：{{ uploadState.title }}
+        </strong>
+        <span class="text-xs whitespace-nowrap text-muted-foreground">{{ uploadState.phase }} · {{ uploadState.progress }}%</span>
       </div>
-      <div class="bar"><span :style="{ width: uploadState.progress + '%' }"></span></div>
-      <div class="upload-actions">
-        <button @click="openCreate">查看进度</button>
-        <button v-if="uploadState.cancel" class="ghost" @click="uploadState.cancel?.()">取消上传</button>
+      <div class="h-1 overflow-hidden rounded-full bg-[color:var(--bar-bg)]">
+        <span
+          class="block h-full bg-[image:linear-gradient(90deg,var(--accent-2),#9eb0ff)] transition-[width] duration-200"
+          :style="{ width: uploadState.progress + '%' }"
+        />
+      </div>
+      <div class="flex justify-end gap-2">
+        <Button type="button" variant="outline" size="sm" @click="openCreate">查看进度</Button>
+        <Button
+          v-if="uploadState.cancel"
+          type="button"
+          variant="danger-outline"
+          size="sm"
+          @click="uploadState.cancel?.()"
+        >
+          取消上传
+        </Button>
       </div>
     </div>
   </div>
 </template>
-
-<style scoped>
-.boot { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 100vh; font-size: 13px; }
-.theme-fab {
-  position: fixed; top: 18px; right: 18px; z-index: 70;
-  height: var(--ctl-h); min-height: var(--ctl-h); padding: 0 13px; border-radius: 999px; gap: 6px;
-  background: var(--panel); color: var(--muted); box-shadow: var(--shadow); font-size: 12px;
-}
-.theme-fab:hover:not(:disabled) { color: var(--text); background: var(--panel-2); }
-.shell {
-  display: grid; grid-template-columns: 244px minmax(0, 1fr); min-height: 100vh;
-  transition: grid-template-columns .18s ease;
-}
-aside {
-  border-right: 1px solid var(--line); padding: 22px 14px 18px;
-  overflow-x: clip; overflow-y: auto; white-space: nowrap;
-  display: flex; flex-direction: column; gap: 10px;
-  background: var(--aside-bg);
-  position: sticky; top: 0; height: 100vh; box-sizing: border-box;
-}
-.brand { display: flex; align-items: center; gap: 10px; padding: 2px 0 18px; }
-.brand-mark {
-  display: grid; place-items: center; width: 38px; height: 38px; flex: 0 0 auto;
-  border-radius: 11px; color: #fff;
-  background: linear-gradient(145deg, #8aa2ff, #5b7cfa 58%, #4a63dc);
-  box-shadow: 0 8px 22px rgba(74, 102, 235, .3), inset 0 1px 0 rgba(255, 255, 255, .24);
-}
-.brand-copy { display: grid; gap: 1px; min-width: 0; }
-.brand-copy strong { font-size: 18px; font-weight: 700; letter-spacing: -.02em; }
-.brand-copy small { font-size: 9px; letter-spacing: .18em; color: var(--muted); }
-.collapse-btn {
-  flex: 0 0 auto; width: var(--ctl-h-sm); min-height: var(--ctl-h-sm); margin-left: auto; padding: 0;
-  border-color: transparent; background: transparent; color: var(--muted);
-}
-.collapse-btn:hover:not(:disabled) { color: var(--text); background: var(--hover); border-color: transparent; }
-nav { display: grid; gap: 5px; }
-aside nav button {
-  width: 100%; min-width: 0; justify-content: flex-start; gap: 10px; text-align: left;
-  border-color: transparent; background: transparent; color: var(--muted);
-  padding: 9px 11px; font-weight: 500;
-}
-aside nav button span { transition: opacity .16s ease; }
-aside nav button:hover:not(:disabled) { background: var(--hover); border-color: transparent; color: var(--text); }
-aside nav button.active {
-  background: var(--accent-soft); border-color: rgba(124, 150, 255, .18); color: var(--text);
-  box-shadow: inset 2px 0 0 var(--accent);
-}
-aside nav button.active svg { color: var(--accent); }
-aside nav button svg { flex: 0 0 auto; }
-aside .upload { justify-content: center; width: 100%; margin-top: 4px; }
-.spacer { flex: 1; }
-.account {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 0 0;
-  border-top: 1px solid var(--line); margin-top: 6px;
-}
-.account-link {
-  display: flex; align-items: center; gap: 9px; flex: 1 1 100%; min-width: 0;
-  padding: 0; border: 0; border-radius: 8px; background: transparent; text-align: left;
-}
-.account-actions { display: flex; align-items: center; gap: 6px; width: 100%; }
-.account-link:hover:not(:disabled) { background: transparent; border-color: transparent; }
-.account-link:hover:not(:disabled) .account-copy strong { color: var(--accent); }
-.account-link.active .account-copy strong { color: var(--accent); }
-.account-link.active .avatar { border-color: rgba(124, 150, 255, .52); box-shadow: 0 0 0 3px var(--accent-soft); }
-.avatar {
-  display: grid; place-items: center; width: 30px; height: 30px; flex: 0 0 auto;
-  border-radius: 50%; font-size: 12px; font-weight: 650; color: var(--avatar-text);
-  background: linear-gradient(145deg, rgba(124, 150, 255, .28), rgba(124, 150, 255, .08));
-  border: 1px solid rgba(124, 150, 255, .24);
-}
-.account-copy { display: grid; gap: 1px; min-width: 0; flex: 1; }
-.account-copy strong { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.account-copy small { font-size: 9px; letter-spacing: .12em; color: var(--muted); }
-.theme-btn {
-  flex: 1; min-width: 0; justify-content: flex-start;
-  width: auto; padding: 0 9px; gap: 5px; font-size: 11px;
-  border-color: var(--line); background: var(--panel); color: var(--muted);
-}
-.theme-btn:hover:not(:disabled) { color: var(--text); border-color: var(--line-strong); background: var(--panel-2); }
-main { padding: 34px 40px 100px; max-width: 1440px; width: 100%; margin: 0 auto; box-sizing: border-box; }
-.offline {
-  position: fixed; left: 0; right: 0; top: 0; z-index: 60;
-  display: flex; align-items: center; justify-content: center; gap: 8px;
-  background: rgba(242, 193, 92, .96); color: #221708; padding: 7px 12px; font-size: 12px; font-weight: 600;
-}
-.upload-banner {
-  position: fixed; right: 20px; bottom: 20px; z-index: 55;
-  width: min(390px, calc(100vw - 40px));
-  background: var(--banner-bg);
-  border: 1px solid var(--line-strong); border-radius: 13px; padding: 13px 14px;
-  display: grid; gap: 9px; box-shadow: var(--shadow);
-  backdrop-filter: blur(16px);
-}
-.upload-copy { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
-.upload-copy strong { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.upload-copy strong svg { color: var(--accent); flex: 0 0 auto; }
-.upload-copy span { font-size: 12px; white-space: nowrap; }
-.upload-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.upload-actions .ghost { color: var(--err); border-color: rgba(240, 110, 110, .4); }
-.bar { height: 4px; background: var(--bar-bg); border-radius: 99px; overflow: hidden; }
-.bar span { display: block; height: 100%; background: linear-gradient(90deg, var(--accent-2), #9eb0ff); transition: width .2s; }
-@media (min-width: 761px) {
-  .shell.is-collapsed { grid-template-columns: 72px minmax(0, 1fr); }
-  .shell.is-collapsed aside { padding: 16px 8px 14px; align-items: center; }
-  .shell.is-collapsed .brand { flex-direction: column; gap: 8px; padding: 2px 0 12px; }
-  .shell.is-collapsed .brand-copy,
-  .shell.is-collapsed aside .upload span,
-  .shell.is-collapsed .account-copy,
-  .shell.is-collapsed .theme-btn span { display: none; }
-  .shell.is-collapsed .collapse-btn { margin-left: 0; }
-  .shell.is-collapsed aside nav { width: 100%; max-width: 56px; align-self: flex-start; justify-items: center; }
-  .shell.is-collapsed aside nav button { width: 38px; height: 38px; padding: 0 0 0 9.5px; }
-  .shell.is-collapsed aside nav button span { opacity: 0; }
-  .shell.is-collapsed aside .upload { width: 38px; height: 38px; padding: 0; align-self: flex-start; margin-left: 8.5px; }
-  .shell.is-collapsed .account { flex-direction: column; align-items: center; gap: 7px; padding: 12px 0 0; }
-  .shell.is-collapsed .account-link { flex: 0 0 auto; width: 100%; justify-content: center; }
-  .shell.is-collapsed .account-actions { flex-direction: column; align-items: center; width: 100%; gap: 4px; }
-  .shell.is-collapsed .theme-btn { flex: 0 0 auto; width: 30px; min-height: 30px; padding: 0; justify-content: center; }
-}
-@media (max-width: 760px) {
-  .shell, .shell.is-collapsed { grid-template-columns: 1fr; }
-  .collapse-btn { display: none; }
-  aside {
-    position: sticky; top: 0; height: auto; z-index: 40;
-    flex-direction: row; align-items: center; flex-wrap: wrap; gap: 6px;
-    border-right: none; border-bottom: 1px solid var(--line); padding: 9px 12px;
-    backdrop-filter: blur(18px); background: var(--aside-mobile-bg);
-  }
-  .brand { padding: 0; margin-right: 2px; }
-  .brand-mark { width: 30px; height: 30px; border-radius: 9px; }
-  .brand-copy strong { font-size: 15px; }
-  .brand-copy small { display: none; }
-  nav { display: flex; flex-wrap: wrap; gap: 2px; }
-  aside nav button { width: auto; min-height: 30px; padding: 6px 8px; font-size: 12px; gap: 6px; }
-  aside nav button svg { width: 15px; height: 15px; }
-  aside .upload { width: auto; margin: 0; padding: 6px 10px; }
-  .spacer { display: none; }
-  .account { flex-wrap: nowrap; border-top: 0; margin: 0 0 0 auto; padding: 0; gap: 5px; }
-  .account-link { flex: 0 0 auto; }
-  .account-actions { width: auto; margin-left: auto; }
-  .theme-btn { flex: 0 0 auto; }
-  .account-copy { display: none; }
-  .avatar { width: 27px; height: 27px; }
-  main { padding: 18px 14px 80px; }
-  .upload-banner { right: 12px; bottom: 12px; width: min(360px, calc(100vw - 24px)); }
-}
-</style>

@@ -1,16 +1,21 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { api, fmtSeconds, type CreatorDetail, type Video } from '../api'
-import VideoCover from '../components/VideoCover.vue'
-import Pager from '../components/Pager.vue'
-import { fmtDay } from '../dates'
-import { friendlyError } from '../errors'
-import { ingestModeText, videoBadges, type BadgeView } from '../videoMeta'
+import { computed, ref, watch } from "vue"
+import { api, type CreatorDetail, type Video } from "../api"
+import AlertBanner from "../components/AlertBanner.vue"
+import EmptyState from "../components/EmptyState.vue"
+import Pager from "../components/Pager.vue"
+import VideoRowCard from "../components/VideoRowCard.vue"
+import { Badge } from "../components/ui/badge"
+import { Button } from "../components/ui/button"
+import { Card } from "../components/ui/card"
+import { Skeleton } from "../components/ui/skeleton"
+import { fmtDay } from "../dates"
+import { friendlyError } from "../errors"
+import type { BadgeView } from "../videoMeta"
 import {
-  ArrowLeft, CalendarDays, Captions, AudioLines, TextSearch, ScanSearch, Sparkles,
-  Film, Clock3, UserRound, ExternalLink, RefreshCw,
-  ChevronRight, Inbox,
-} from '@lucide/vue'
+  ArrowLeft, Captions, AudioLines, TextSearch, ScanSearch, Sparkles,
+  UserRound, ExternalLink, RefreshCw, Inbox,
+} from "@lucide/vue"
 
 const props = defineProps<{ id: number }>()
 const emit = defineEmits<{ back: []; open: [id: number] }>()
@@ -21,20 +26,20 @@ const videos = ref<Video[]>([])
 const total = ref(0)
 const page = ref(1)
 const loading = ref(true)
-const error = ref('')
+const error = ref("")
 const avatarFailed = ref(false)
 let seq = 0
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
-const initial = computed(() => creator.value?.name.trim().slice(0, 1).toUpperCase() || '?')
+const initial = computed(() => creator.value?.name.trim().slice(0, 1).toUpperCase() || "?")
 const durationText = computed(() => {
   const sec = creator.value?.stats.duration_sec ?? 0
-  if (!sec) return '—'
+  if (!sec) return "—"
   const hours = Math.floor(sec / 3600)
   const minutes = Math.floor((sec % 3600) / 60)
-  if (hours > 0) return hours + ' 小时 ' + minutes + ' 分'
-  if (minutes > 0) return minutes + ' 分钟'
-  return sec + ' 秒'
+  if (hours > 0) return hours + " 小时 " + minutes + " 分"
+  if (minutes > 0) return minutes + " 分钟"
+  return sec + " 秒"
 })
 const lastArchivedText = computed(() => fmtDay(creator.value?.last_archived_at))
 
@@ -43,22 +48,22 @@ const coverage = computed<CoverageView[]>(() => {
   const stats = creator.value?.stats
   if (!stats) return []
   return [
-    { text: 'CC 字幕', value: stats.cc_ready, icon: Captions },
-    { text: 'ASR 转写', value: stats.asr_ready, icon: AudioLines },
-    { text: '台词索引', value: stats.index_ready, icon: TextSearch },
-    { text: '画面索引', value: stats.visual_ready, icon: ScanSearch },
-    { text: 'AI 导读', value: stats.summary_ready, icon: Sparkles },
-  ].map((item) => ({ ...item, cls: item.value > 0 ? 'ok' : 'na' }))
+    { text: "CC 字幕", value: stats.cc_ready, icon: Captions },
+    { text: "ASR 转写", value: stats.asr_ready, icon: AudioLines },
+    { text: "台词索引", value: stats.index_ready, icon: TextSearch },
+    { text: "画面索引", value: stats.visual_ready, icon: ScanSearch },
+    { text: "AI 导读", value: stats.summary_ready, icon: Sparkles },
+  ].map((item) => ({ ...item, cls: item.value > 0 ? "ok" : "na" }))
 })
 
 async function load(target = page.value) {
   const current = ++seq
   loading.value = true
-  error.value = ''
+  error.value = ""
   try {
     const [profile, list] = await Promise.all([
       api.creator(props.id),
-      api.videos({ creatorId: props.id, page: target, size: PAGE_SIZE, sort: 'published' }),
+      api.videos({ creatorId: props.id, page: target, size: PAGE_SIZE, sort: "published" }),
     ])
     if (current !== seq) return
     creator.value = profile
@@ -94,210 +99,134 @@ watch(() => creator.value?.avatar_key, () => {
 </script>
 
 <template>
-  <div class="creator-page">
-    <button class="back-link" type="button" @click="emit('back')">
+  <div class="grid min-w-0 gap-4">
+    <Button type="button" variant="ghost" size="sm" class="justify-self-start px-2 text-xs" @click="emit('back')">
       <ArrowLeft :size="15" />返回归档库
-    </button>
+    </Button>
 
-    <p v-if="error" class="error" role="alert">
-      {{ error }} <button class="link" type="button" @click="load(page)">重试</button>
-    </p>
+    <AlertBanner v-if="error" tone="err">
+      <span>{{ error }}</span>
+      <Button type="button" variant="link" size="inline" @click="load(page)">重试</Button>
+    </AlertBanner>
 
-    <div v-else-if="loading" class="skeleton-list" aria-busy="true">
-      <div class="skeleton profile-skeleton"></div>
-      <div class="skeleton"></div>
-      <div class="skeleton"></div>
+    <div v-else-if="loading" class="grid gap-2.5" aria-busy="true">
+      <Skeleton class="h-[132px]" />
+      <Skeleton class="h-24" />
+      <Skeleton class="h-24" />
     </div>
 
     <template v-else-if="creator">
-      <header class="profile card">
-        <span class="avatar" aria-hidden="true">
-          <img v-if="creator.avatar_key && !avatarFailed" :src="api.creatorAvatar(creator.id, creator.updated_at)" alt="" @error="avatarFailed = true" />
+      <Card as="header" class="flex flex-wrap items-center gap-4 max-[560px]:items-start">
+        <span
+          class="grid size-16 flex-none place-items-center overflow-hidden rounded-[18px] border border-brand/22 bg-[image:linear-gradient(145deg,rgba(124,150,255,.3),rgba(124,150,255,.08))] text-[26px] font-semibold text-[color:var(--avatar-text)] shadow-[inset_0_1px_0_rgba(255,255,255,.12)]"
+          aria-hidden="true"
+        >
+          <img
+            v-if="creator.avatar_key && !avatarFailed"
+            :src="api.creatorAvatar(creator.id, creator.updated_at)"
+            alt=""
+            class="size-full object-cover"
+            @error="avatarFailed = true"
+          >
           <template v-else>{{ initial }}</template>
         </span>
-        <div class="identity">
-          <span class="eyebrow"><UserRound :size="13" />创作者</span>
-          <h1>{{ creator.name }}</h1>
-          <div class="meta">
-            <span class="badge">{{ creator.platform }}</span>
-            <span v-if="creator.platform_uid" class="muted small">UID {{ creator.platform_uid }}</span>
-            <a v-if="creator.space_url" :href="creator.space_url" target="_blank" rel="noreferrer" class="space-link">
+
+        <div class="grid min-w-0 flex-[1_1_260px] gap-1.5">
+          <span class="inline-flex items-center gap-1 text-[10px] font-semibold tracking-[0.14em] text-muted-foreground uppercase">
+            <UserRound :size="13" />创作者
+          </span>
+          <h1 class="m-0 text-[25px] leading-[1.2] font-semibold wrap-anywhere">{{ creator.name }}</h1>
+          <div class="flex flex-wrap items-center gap-2">
+            <Badge>{{ creator.platform }}</Badge>
+            <span v-if="creator.platform_uid" class="text-xs text-muted-foreground">UID {{ creator.platform_uid }}</span>
+            <a
+              v-if="creator.space_url"
+              :href="creator.space_url"
+              target="_blank"
+              rel="noreferrer"
+              class="inline-flex items-center gap-1 text-xs text-brand hover:underline"
+            >
               平台主页<ExternalLink :size="12" />
             </a>
           </div>
         </div>
-        <div class="head-stats">
-          <div><strong>{{ creator.video_count }}</strong><span>归档视频</span></div>
-          <div><strong>{{ durationText }}</strong><span>总时长</span></div>
-          <div><strong>{{ lastArchivedText }}</strong><span>最近归档</span></div>
+
+        <div class="ml-auto flex gap-[18px] max-[860px]:ml-0 max-[860px]:w-full max-[860px]:border-t max-[860px]:border-border max-[860px]:pt-2 max-[560px]:gap-2.5">
+          <div class="grid gap-0.5 max-[860px]:flex-1">
+            <strong class="text-base font-semibold tabular-nums max-[560px]:text-sm">{{ creator.video_count }}</strong>
+            <span class="text-[11px] text-muted-foreground">归档视频</span>
+          </div>
+          <div class="grid gap-0.5 max-[860px]:flex-1">
+            <strong class="text-base font-semibold tabular-nums max-[560px]:text-sm">{{ durationText }}</strong>
+            <span class="text-[11px] text-muted-foreground">总时长</span>
+          </div>
+          <div class="grid gap-0.5 max-[860px]:flex-1">
+            <strong class="text-base font-semibold tabular-nums max-[560px]:text-sm">{{ lastArchivedText }}</strong>
+            <span class="text-[11px] text-muted-foreground">最近归档</span>
+          </div>
         </div>
-        <button class="refresh" type="button" :disabled="loading" @click="load(page)">
+
+        <Button type="button" variant="outline" size="sm" class="max-[860px]:ml-auto" :disabled="loading" @click="load(page)">
           <RefreshCw :size="14" />刷新
-        </button>
-      </header>
+        </Button>
+      </Card>
 
-      <section class="coverage card" aria-label="轨道覆盖情况">
-        <header class="section-head">
-          <div>
-            <h2>轨道覆盖</h2>
-            <p class="muted small">已完成的产物数 / 该创作者的归档视频数</p>
-          </div>
+      <Card aria-label="轨道覆盖情况">
+        <header class="mb-3.5">
+          <h2 class="m-0 text-[15px] font-semibold">轨道覆盖</h2>
+          <p class="mt-1 mb-0 text-xs text-muted-foreground">已完成的产物数 / 该创作者的归档视频数</p>
         </header>
-        <div class="coverage-grid">
-          <div v-for="item in coverage" :key="item.text" class="coverage-item">
-            <span class="coverage-icon" :class="item.cls"><component :is="item.icon" :size="16" /></span>
-            <div class="coverage-copy">
-              <div class="coverage-line"><strong>{{ item.value }}</strong><span>/ {{ creator.video_count }}</span></div>
-              <span class="muted small">{{ item.text }}</span>
+        <div class="grid grid-cols-[repeat(auto-fit,minmax(145px,1fr))] gap-2.5 max-[560px]:grid-cols-1">
+          <div
+            v-for="item in coverage"
+            :key="item.text"
+            class="grid grid-cols-[32px_minmax(0,1fr)] items-center gap-2.5 rounded-[10px] border border-border bg-[color:var(--panel-glass-soft)] p-2.5"
+          >
+            <span
+              class="grid size-8 place-items-center rounded-[9px]"
+              :class="item.cls === 'ok' ? 'bg-ok/10 text-ok' : 'bg-surface-subtle text-muted-foreground'"
+            >
+              <component :is="item.icon" :size="16" />
+            </span>
+            <div class="grid min-w-0 gap-px">
+              <div class="flex items-baseline gap-1 tabular-nums">
+                <strong class="text-base font-semibold">{{ item.value }}</strong>
+                <span class="text-[11px] text-muted-foreground">/ {{ creator.video_count }}</span>
+              </div>
+              <span class="text-xs text-muted-foreground">{{ item.text }}</span>
             </div>
-            <div class="meter" aria-hidden="true"><span :style="{ width: coveragePct(item.value) + '%' }"></span></div>
+            <div class="col-span-full h-[3px] overflow-hidden rounded-full bg-border" aria-hidden="true">
+              <span class="block h-full rounded-full bg-brand" :style="{ width: coveragePct(item.value) + '%' }" />
+            </div>
           </div>
         </div>
-      </section>
+      </Card>
 
-      <section class="videos">
-        <header class="section-head">
+      <section class="grid gap-3">
+        <header class="flex items-center justify-between gap-2.5">
           <div>
-            <h2>归档视频</h2>
-            <p class="muted small">{{ total }} 个条目</p>
+            <h2 class="m-0 text-[15px] font-semibold">归档视频</h2>
+            <p class="mt-0.5 mb-0 text-xs text-muted-foreground">{{ total }} 个条目</p>
           </div>
         </header>
 
-        <ul v-if="videos.length" class="video-list">
-          <li
+        <ul v-if="videos.length" class="m-0 grid list-none gap-2.5 p-0 [overflow-anchor:none]">
+          <VideoRowCard
             v-for="v in videos"
             :key="v.id"
-            class="video-row"
-            role="button"
-            tabindex="0"
-            @click="emit('open', v.id)"
-            @keydown.enter.prevent="emit('open', v.id)"
-            @keydown.space.prevent="emit('open', v.id)"
-          >
-            <div class="thumb">
-              <VideoCover v-if="v.cover_key" :id="v.id" :ver="v.media_ver" :alt="v.title" />
-              <span v-else class="thumb-empty"><Film :size="20" /></span>
-            </div>
-            <div class="video-body">
-              <div class="title-line">
-                <strong>{{ v.title }}</strong>
-                <span v-if="v.part_title" class="muted">· {{ v.part_title }}</span>
-              </div>
-              <div class="meta muted small">
-                <span><Clock3 :size="12" />{{ fmtSeconds(v.duration_sec) }}</span>
-                <span v-if="v.pub_time"><CalendarDays :size="12" />{{ fmtDay(v.pub_time) }}</span>
-                <span>{{ ingestModeText(v.ingest_mode) }}</span>
-              </div>
-              <div class="badges">
-                <span v-for="b in videoBadges(v)" :key="b.text" class="badge" :class="b.cls">
-                  <component :is="b.icon" :size="12" />{{ b.text }}
-                </span>
-              </div>
-            </div>
-            <ChevronRight class="row-arrow" :size="17" />
-          </li>
+            :video="v"
+            :show-creator="false"
+            compact
+            @open="emit('open', $event)"
+          />
         </ul>
 
-        <div v-else class="empty-state">
-          <Inbox :size="28" />
-          <strong>还没有归档视频</strong>
-          <p>把该创作者的主页链接或视频链接提交归档后，会显示在这里。</p>
-        </div>
+        <EmptyState v-else title="还没有归档视频" description="把该创作者的主页链接或视频链接提交归档后，会显示在这里。">
+          <template #icon><Inbox :size="28" /></template>
+        </EmptyState>
 
         <Pager v-if="total > 0" :page="page" :page-count="pageCount" :disabled="loading" @change="gotoPage" />
       </section>
     </template>
   </div>
 </template>
-
-<style scoped>
-.creator-page { display: grid; gap: 16px; min-width: 0; }
-.back-link {
-  justify-self: start; display: inline-flex; align-items: center; gap: 5px;
-  padding: 4px 2px; border: 0; background: transparent; color: var(--muted); font-size: 12px;
-}
-.back-link:hover { color: var(--text); }
-.error { color: var(--err); font-size: 13px; }
-.error .link { color: var(--accent); }
-.profile { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
-.avatar {
-  display: grid; place-items: center; width: 64px; height: 64px; flex: 0 0 auto;
-  border-radius: 18px; font-size: 26px; font-weight: 650; color: var(--avatar-text);
-  background: linear-gradient(145deg, rgba(124, 150, 255, .3), rgba(124, 150, 255, .08));
-  border: 1px solid rgba(124, 150, 255, .22);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .12);
-}
-.avatar img { width: 100%; height: 100%; border-radius: inherit; object-fit: cover; }
-.identity { display: grid; gap: 5px; min-width: 0; flex: 1 1 260px; }
-.eyebrow { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 10px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase; }
-.identity h1 { margin: 0; font-size: 25px; font-weight: 650; line-height: 1.2; overflow-wrap: anywhere; }
-.meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.space-link { display: inline-flex; align-items: center; gap: 3px; color: var(--accent); font-size: 12px; text-decoration: none; }
-.space-link:hover { text-decoration: underline; }
-.head-stats { display: flex; gap: 18px; margin-left: auto; }
-.head-stats div { display: grid; gap: 2px; }
-.head-stats strong { font-size: 16px; font-weight: 650; font-variant-numeric: tabular-nums; }
-.head-stats span { color: var(--muted); font-size: 11px; }
-.refresh {
-  display: inline-flex; align-items: center; gap: 5px;
-  padding: 0 10px; font-size: 12px; color: var(--muted);
-}
-.coverage .section-head { margin-bottom: 14px; }
-.section-head h2 { margin: 0; font-size: 15px; font-weight: 650; }
-.section-head p { margin: 3px 0 0; }
-.coverage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; }
-.coverage-item {
-  display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 9px; align-items: center;
-  padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-glass-soft);
-}
-.coverage-icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; color: var(--muted); background: var(--badge-bg); }
-.coverage-icon.ok { color: var(--ok); background: rgba(76, 214, 160, .08); }
-.coverage-copy { display: grid; gap: 1px; min-width: 0; }
-.coverage-line { display: flex; align-items: baseline; gap: 3px; font-variant-numeric: tabular-nums; }
-.coverage-line strong { font-size: 16px; font-weight: 650; }
-.coverage-line span { color: var(--muted); font-size: 11px; }
-.meter { grid-column: 1 / -1; height: 3px; overflow: hidden; border-radius: 999px; background: var(--line); }
-.meter span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
-/* A page flip rebuilds every row, so the element the browser had chosen as its
-   scroll anchor is destroyed and anchoring is skipped for that frame. Excluding
-   the rows leaves the pager as the only eligible anchor, which keeps it in place
-   when the next page is a different height. */
-.video-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; overflow-anchor: none; }
-.video-row {
-  display: flex; align-items: center; gap: 14px; min-height: 96px; padding: 10px 12px;
-  border: 1px solid var(--line); border-radius: 12px; background: var(--row-bg); cursor: pointer;
-  transition: border-color .18s ease, transform .18s ease, box-shadow .18s ease;
-}
-.video-row:hover, .video-row:focus-visible {
-  border-color: rgba(124, 150, 255, .48); outline: none; transform: translateY(-1px);
-  box-shadow: var(--row-shadow), 0 0 0 1px rgba(124, 150, 255, .08);
-}
-.thumb { width: 142px; height: 80px; flex: 0 0 auto; overflow: hidden; border: 1px solid var(--line); border-radius: 8px; background: var(--cover-bg); }
-.thumb-empty { display: grid; place-items: center; width: 100%; height: 100%; color: var(--muted); }
-.video-body { display: grid; gap: 6px; flex: 1; min-width: 0; }
-.title-line { display: flex; gap: 4px; flex-wrap: wrap; align-items: baseline; }
-.title-line strong { font-size: 14px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
-.meta { display: flex; gap: 5px 12px; flex-wrap: wrap; }
-.meta span { display: inline-flex; align-items: center; gap: 4px; }
-.badges { display: flex; gap: 5px; flex-wrap: wrap; }
-.badges .badge { padding: 2px 7px; font-size: 10.5px; }
-.badges .badge.na { opacity: .55; }
-.row-arrow { flex: 0 0 auto; color: var(--muted); transition: color .18s ease, transform .18s ease; }
-.video-row:hover .row-arrow { color: var(--accent); transform: translateX(2px); }
-.skeleton-list { display: grid; gap: 10px; }
-.skeleton { height: 96px; }
-.profile-skeleton { height: 132px; }
-@media (max-width: 860px) {
-  .head-stats { width: 100%; margin-left: 0; padding-top: 4px; border-top: 1px solid var(--line); }
-  .head-stats div { flex: 1; }
-  .refresh { margin-left: auto; }
-}
-@media (max-width: 560px) {
-  .profile { align-items: flex-start; }
-  .head-stats { gap: 10px; }
-  .head-stats strong { font-size: 14px; }
-  .thumb { width: 96px; height: 54px; }
-  .video-row { align-items: flex-start; }
-  .coverage-grid { grid-template-columns: 1fr; }
-}
-</style>

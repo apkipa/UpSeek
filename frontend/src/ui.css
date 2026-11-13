@@ -1,26 +1,136 @@
-/* Tailwind 4 + shadcn-vue layer order. Global element rules and shared semantic
-   classes in style.css live inside @layer base and @layer components so Tailwind
-   utilities in @layer utilities override them without specificity hacks. */
-@layer theme, base, components, utilities;
-@import "tailwindcss/theme.css" layer(theme);
-@import "tailwindcss/utilities.css" layer(utilities);
+@import "tailwindcss";
 @import "tw-animate-css";
 
 @source "./";
 
 @custom-variant dark (&:where(:root:not([data-theme="light"]), :root:not([data-theme="light"]) *));
 
-/* Map shadcn-vue colour roles onto UpSeek's design tokens so dark/light themes
-   share a single palette. */
+/* Design tokens: dark default on :root, light override on html[data-theme="light"]. */
+:root {
+  color-scheme: dark;
+  --bg: #080a10;
+  --bg-soft: #0c1019;
+  --panel: #111621;
+  --panel-2: #151c2a;
+  --panel-3: #1a2232;
+  --line: #222b3b;
+  --line-strong: #34425c;
+  --text: #eef2fb;
+  --text-soft: #c4cee2;
+  --muted: #8b96ad;
+  --accent: #7c96ff;
+  --accent-2: #5b7cfa;
+  --accent-soft: rgba(124, 150, 255, .13);
+  --ok: #4cd6a0;
+  --warn: #f2c15c;
+  --err: #ff7a8a;
+
+  --radius: 12px;
+  --shadow: 0 18px 50px rgba(0, 0, 0, .28);
+  --modal-shadow: 0 28px 72px rgba(0, 0, 0, .56), 0 0 0 1px rgba(255, 255, 255, .045), inset 0 1px 0 rgba(255, 255, 255, .06);
+  --modal-foot-bg: rgba(9, 13, 21, .52);
+  --row-shadow: 0 10px 30px rgba(0, 0, 0, .2);
+
+  --input-bg: #0b0f17;
+  --card-bg: linear-gradient(180deg, rgba(21, 28, 42, .96), rgba(16, 22, 33, .98));
+  --aside-bg: linear-gradient(180deg, rgba(17, 23, 34, .98), rgba(9, 12, 18, .98));
+  --aside-mobile-bg: rgba(10, 14, 21, .94);
+  --banner-bg: linear-gradient(180deg, rgba(25, 33, 49, .98), rgba(16, 22, 33, .98));
+  --panel-glass: rgba(17, 22, 33, .6);
+  --panel-glass-soft: rgba(17, 22, 33, .58);
+  --panel-glass-faint: rgba(17, 22, 33, .48);
+  --row-bg: linear-gradient(180deg, rgba(21, 28, 42, .94), rgba(16, 22, 33, .96));
+  --cover-bg: #0c1018;
+  --cover-bg-2: #0d1015;
+  --skeleton-a: #151c29;
+  --skeleton-b: #1c2536;
+  --bar-bg: #0a0e16;
+  --overlay: rgba(3, 5, 9, .72);
+  --hover: rgba(255, 255, 255, .045);
+  --hover-soft: rgba(255, 255, 255, .04);
+  --badge-bg: rgba(255, 255, 255, .02);
+  --chip-bg: rgba(255, 255, 255, .025);
+  --empty-bg: rgba(255, 255, 255, .016);
+  --scrollbar: #273144;
+  --scrollbar-hover: #34415a;
+  --body-glow-1: rgba(91, 124, 250, .16);
+  --body-glow-2: rgba(76, 214, 160, .055);
+  --avatar-text: #d5deff;
+
+  /* Inline CSS variables read directly by vue-sonner. */
+  --popover: var(--panel);
+  --popover-foreground: var(--text);
+  --border: var(--line);
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f3f6fb;
+  --bg-soft: #eef2f9;
+  --panel: #ffffff;
+  --panel-2: #f8faff;
+  --panel-3: #eef2fa;
+  --line: #dce3ef;
+  --line-strong: #b9c4d8;
+  --text: #162033;
+  --text-soft: #31405a;
+  --muted: #5f6b81;
+  --accent: #4c66e8;
+  --accent-2: #4059d8;
+  --accent-soft: rgba(76, 102, 232, .10);
+  --ok: #0b8f60;
+  --warn: #a86a12;
+  --err: #cf3349;
+
+  --shadow: 0 16px 40px rgba(36, 52, 89, .10);
+  --modal-shadow: 0 24px 64px rgba(20, 34, 66, .18), 0 4px 16px rgba(20, 34, 66, .06), inset 0 1px 0 rgba(255, 255, 255, .9);
+  --modal-foot-bg: rgba(240, 244, 252, .68);
+  --row-shadow: 0 10px 28px rgba(36, 52, 89, .09);
+
+  --input-bg: #ffffff;
+  --card-bg: linear-gradient(180deg, #ffffff, #fbfcff);
+  --aside-bg: linear-gradient(180deg, #ffffff, #f7f9fd);
+  --aside-mobile-bg: rgba(255, 255, 255, .94);
+  --banner-bg: linear-gradient(180deg, #ffffff, #f6f9fe);
+  --panel-glass: rgba(255, 255, 255, .78);
+  --panel-glass-soft: rgba(255, 255, 255, .72);
+  --panel-glass-faint: rgba(255, 255, 255, .62);
+  --row-bg: linear-gradient(180deg, #ffffff, #fbfcff);
+  --cover-bg: #edf1f8;
+  --cover-bg-2: #e9eef7;
+  --skeleton-a: #e8eef7;
+  --skeleton-b: #f4f7fc;
+  --bar-bg: #e7edf7;
+  --overlay: rgba(26, 38, 62, .28);
+  --hover: rgba(20, 40, 80, .055);
+  --hover-soft: rgba(20, 40, 80, .042);
+  --badge-bg: rgba(20, 40, 80, .035);
+  --chip-bg: rgba(20, 40, 80, .035);
+  --empty-bg: rgba(20, 40, 80, .024);
+  --scrollbar: #c6d0e2;
+  --scrollbar-hover: #aebbd0;
+  --body-glow-1: rgba(76, 102, 232, .10);
+  --body-glow-2: rgba(11, 143, 96, .05);
+  --avatar-text: #3f55c4;
+}
+
+/* Map shadcn-vue + UpSeek semantic roles into Tailwind 4 utilities so opacity
+   modifiers like bg-ok/10 or border-err/25 resolve cleanly in both themes. */
 @theme inline {
+  --font-sans: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
   --color-background: var(--bg);
   --color-foreground: var(--text);
+  --color-foreground-soft: var(--text-soft);
   --color-card: var(--panel);
   --color-card-foreground: var(--text);
   --color-popover: var(--panel);
   --color-popover-foreground: var(--text);
   --color-primary: var(--accent-2);
   --color-primary-foreground: #ffffff;
+  --color-brand: var(--accent);
+  --color-brand-soft: var(--accent-soft);
   --color-secondary: var(--panel-2);
   --color-secondary-foreground: var(--text);
   --color-muted: var(--panel-2);
@@ -28,14 +138,105 @@
   --color-accent: var(--panel-3);
   --color-accent-foreground: var(--text);
   --color-destructive: var(--err);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-err: var(--err);
   --color-border: var(--line);
+  --color-border-strong: var(--line-strong);
   --color-input: var(--line-strong);
+  --color-input-surface: var(--input-bg);
+  --color-hover: var(--hover);
+  --color-hover-soft: var(--hover-soft);
+  --color-surface-subtle: var(--badge-bg);
+  --color-surface-empty: var(--empty-bg);
   --color-ring: var(--accent);
+
+  --radius-sm: 7px;
+  --radius-md: 9px;
+  --radius-lg: 12px;
+  --radius-xl: 14px;
 }
 
-/* Roles read via inline CSS variables (e.g. vue-sonner). */
-:root {
-  --popover: var(--panel);
-  --popover-foreground: var(--text);
-  --border: var(--line);
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--bg);
+    background-image:
+      radial-gradient(1100px 560px at 18% -8%, var(--body-glow-1), transparent 62%),
+      radial-gradient(900px 520px at 92% 6%, var(--body-glow-2), transparent 58%);
+    background-attachment: fixed;
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: color-mix(in oklab, var(--accent) 32%, transparent);
+  }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  select,
+  input[type="date"],
+  input[type="datetime-local"] {
+    color-scheme: inherit;
+  }
+
+  option {
+    background: var(--panel-2);
+    color: var(--text);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar) transparent;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar);
+    border: 3px solid transparent;
+    background-clip: content-box;
+    border-radius: 99px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--scrollbar-hover);
+    border: 3px solid transparent;
+    background-clip: content-box;
+  }
+}
+
+@keyframes skeleton-shimmer {
+  to {
+    background-position: -200% 0;
+  }
+}
+
+/* vue-sonner/style.css is imported unlayered inside Sonner.vue, so overrides
+   stay unlayered to beat its [data-styled="true"] selectors in dark mode. */
+[data-sonner-toast][data-styled="true"] [data-close-button] {
+  border-color: var(--line);
+  color: var(--muted);
+  background: var(--panel);
+}
+[data-sonner-toast][data-styled="true"]:hover [data-close-button]:hover {
+  background: var(--panel-2);
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+[data-sonner-toast][data-type="success"] [data-icon] {
+  color: var(--ok);
+}
+[data-sonner-toast][data-type="error"] [data-icon] {
+  color: var(--err);
 }

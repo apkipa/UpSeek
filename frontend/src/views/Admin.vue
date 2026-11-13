@@ -4,6 +4,9 @@ import { useRoute, useRouter } from 'vue-router'
 import { ADMIN_SECTIONS, type AdminSection } from '../routes'
 import type { Me } from '../api'
 import { confirmDialog } from '../dialog'
+import PageHeader from '../components/PageHeader.vue'
+import SegmentedBar from '../components/SegmentedBar.vue'
+import { Button } from '../components/ui/button'
 import { Settings2, Users, Cpu, SlidersHorizontal, RefreshCw, LoaderCircle } from '@lucide/vue'
 
 defineProps<{ me: Me }>()
@@ -119,47 +122,58 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="admin">
-    <header class="page-head">
-      <div class="title">
-        <span class="icon-tile"><Settings2 :size="19" /></span>
-        <div>
-          <h2>管理</h2>
-          <p>账号、模型与运行配置</p>
-        </div>
-      </div>
-      <div class="head-actions">
-        <div class="seg">
-          <button type="button" :class="{ active: tab === 'users' }" @click="switchTab('users')"><Users :size="15" />用户</button>
-          <button type="button" :class="{ active: tab === 'ai' }" @click="switchTab('ai')"><Cpu :size="15" />AI 模型</button>
-          <button type="button" :class="{ active: tab === 'sys' }" @click="switchTab('sys')"><SlidersHorizontal :size="15" />运行配置</button>
-        </div>
-        <button type="button" :disabled="refreshBusy" @click="refresh">
-          <LoaderCircle v-if="refreshBusy" class="spin" :size="15" />
+  <div class="grid gap-4">
+    <PageHeader title="管理" subtitle="账号、模型与运行配置">
+      <template #icon><Settings2 :size="19" /></template>
+      <template #actions>
+        <SegmentedBar>
+          <button
+            type="button"
+            class="inline-flex h-8 items-center justify-center gap-1.5 rounded-[7px] border px-3 text-[13px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft"
+            :class="tab === 'users'
+              ? 'border-brand/35 bg-brand-soft text-foreground'
+              : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
+            @click="switchTab('users')"
+          >
+            <Users :size="15" />用户
+          </button>
+          <button
+            type="button"
+            class="inline-flex h-8 items-center justify-center gap-1.5 rounded-[7px] border px-3 text-[13px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft"
+            :class="tab === 'ai'
+              ? 'border-brand/35 bg-brand-soft text-foreground'
+              : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
+            @click="switchTab('ai')"
+          >
+            <Cpu :size="15" />AI 模型
+          </button>
+          <button
+            type="button"
+            class="inline-flex h-8 items-center justify-center gap-1.5 rounded-[7px] border px-3 text-[13px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft"
+            :class="tab === 'sys'
+              ? 'border-brand/35 bg-brand-soft text-foreground'
+              : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
+            @click="switchTab('sys')"
+          >
+            <SlidersHorizontal :size="15" />运行配置
+          </button>
+        </SegmentedBar>
+        <Button type="button" variant="outline" :disabled="refreshBusy" @click="refresh">
+          <LoaderCircle v-if="refreshBusy" class="animate-spin" :size="15" />
           <RefreshCw v-else :size="15" />
-          {{ refreshBusy ? '刷新中…' : '刷新' }}
-        </button>
-      </div>
-    </header>
+          {{ refreshBusy ? "刷新中…" : "刷新" }}
+        </Button>
+      </template>
+    </PageHeader>
 
-    <div v-if="visited.users" v-show="tab === 'users'" class="admin-panel">
+    <div v-if="visited.users" v-show="tab === 'users'" class="grid min-w-0 gap-4">
       <AdminUsers ref="usersRef" :me="me" />
     </div>
-    <div v-if="visited.ai" v-show="tab === 'ai'" class="admin-panel">
+    <div v-if="visited.ai" v-show="tab === 'ai'" class="grid min-w-0 gap-4">
       <AdminAI ref="aiRef" />
     </div>
-    <div v-if="visited.sys" v-show="tab === 'sys'" class="admin-panel">
+    <div v-if="visited.sys" v-show="tab === 'sys'" class="grid min-w-0 gap-4">
       <AdminSys ref="sysRef" />
     </div>
   </div>
 </template>
-
-<style scoped>
-.admin { display: grid; gap: 16px; }
-.admin-panel { display: grid; gap: 16px; min-width: 0; }
-.head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
-
-@media (max-width: 760px) {
-  .head-actions { width: 100%; justify-content: space-between; }
-}
-</style>

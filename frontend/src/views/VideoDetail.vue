@@ -2,7 +2,14 @@
 import { computed, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
 import { ArrowLeft, RefreshCw, Copy, Sparkles, Search as SearchIcon, Ban, RotateCcw, Wand2, Trash2, X, LoaderCircle, Captions, AudioLines, ScanSearch, Gauge, ExternalLink, Clock3, CalendarDays, Film, Images, TextSearch, Play, UserRound } from '@lucide/vue'
 import { api, fmtSeconds, type Snapshot, type SubtitleHit, type Video, type VisualHit } from '../api'
+import AlertBanner from '../components/AlertBanner.vue'
+import EmptyState from '../components/EmptyState.vue'
 import VideoCover from '../components/VideoCover.vue'
+import { Badge } from '../components/ui/badge'
+import { Button } from '../components/ui/button'
+import { Card } from '../components/ui/card'
+import { Input } from '../components/ui/input'
+import { NativeSelect } from '../components/ui/native-select'
 import { fmtDay } from '../dates'
 import { friendlyError } from '../errors'
 import { toast } from '../toast'
@@ -552,230 +559,265 @@ function jump(url: string | undefined) {
 </script>
 
 <template>
-  <div class="detail">
-    <div class="topline">
-      <button class="back" @click="emit('back')"><ArrowLeft :size="15" />返回</button>
-      <span class="sse" :class="'sse-' + sseState" role="status"><i class="sse-dot"></i>{{ sseLabel }}</span>
-      <button v-if="sseState === 'retrying' || sseState === 'closed'" class="link" @click="reconnect"><RefreshCw :size="13" />立即重连</button>
-      <div class="spacer"></div>
-      <button class="link" @click="copyLink"><Copy :size="13" />复制链接</button>
+  <div class="grid gap-4">
+    <div class="flex flex-wrap items-center gap-2.5">
+      <Button type="button" variant="outline" size="sm" @click="emit('back')">
+        <ArrowLeft :size="15" />返回
+      </Button>
+      <span
+        role="status"
+        class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px]"
+        :class="sseState === 'live'
+          ? 'border-ok/25 bg-ok/6 text-ok'
+          : sseState === 'retrying' || sseState === 'closed'
+            ? 'border-warn/25 bg-warn/6 text-warn'
+            : 'border-border bg-surface-subtle text-muted-foreground'"
+      >
+        <i
+          class="size-1.5 rounded-full"
+          :class="sseState === 'live'
+            ? 'bg-ok shadow-[0_0_0_3px_color-mix(in_oklab,var(--ok)_16%,transparent)]'
+            : sseState === 'retrying' || sseState === 'closed'
+              ? 'bg-warn'
+              : 'bg-muted-foreground'"
+        />
+        {{ sseLabel }}
+      </span>
+      <Button v-if="sseState === 'retrying' || sseState === 'closed'" type="button" variant="link" size="inline" class="text-xs" @click="reconnect">
+        <RefreshCw :size="13" />立即重连
+      </Button>
+      <div class="flex-1" />
+      <Button type="button" variant="link" size="inline" class="text-xs" @click="copyLink">
+        <Copy :size="13" />复制链接
+      </Button>
     </div>
-    <p v-if="error" class="error" role="alert">{{ error }} <button class="link" @click="error = ''"><X :size="13" />关闭</button></p>
 
-    <section v-if="video" class="card head">
-      <div v-if="video.cover_key" class="cover-wrap">
-        <VideoCover :id="video.id" :ver="video.media_ver" :alt="video.title" />
-      </div>
-      <div class="title-row">
-        <span class="icon-tile"><Film :size="18" /></span>
-        <h2>{{ video.title }}</h2>
-      </div>
-      <p class="meta muted">
-        <span class="meta-item">
-          <UserRound :size="13" />
-          <button type="button" class="creator" @click="emit('openCreator', video.creator_id)">{{ video.creator_name }}</button>
-          <a v-if="video.creator_space_url" :href="video.creator_space_url" target="_blank" rel="noreferrer" class="creator-external" aria-label="打开创作者平台主页" title="打开创作者平台主页"><ExternalLink :size="12" /></a>
-        </span>
-        <span class="meta-item"><Clock3 :size="13" />{{ fmtSeconds(video.duration_sec) }}</span>
-        <span class="meta-item">{{ ingestModeText(video.ingest_mode) }}</span>
-        <span v-if="video.pub_time" class="meta-item"><CalendarDays :size="13" />{{ fmtDay(video.pub_time) }}</span>
-        <a v-if="video.source_url" :href="video.source_url" target="_blank" rel="noreferrer" class="src"><ExternalLink :size="13" />原片</a>
-      </p>
-      <p v-if="video.visual_state === 'OUTDATED'" class="warn">
-        画面索引属于旧模型空间（{{ video.visual_model || '未知' }}），与当前激活空间不同：可重做画面索引，或切回原模型。
-      </p>
-      <div v-if="canWrite || isAdmin" class="ops">
-        <button v-if="canWrite && activeTasks" class="danger" :disabled="busy" @click="cancelRunning"><Ban :size="14" />取消当前任务</button>
-        <button v-if="canWrite && failedTasks.length" class="retry" :disabled="busy" @click="retryFailed">
-          <RotateCcw :size="14" />重试失败任务（{{ failedTasks.length }}）
-        </button>
-        <template v-if="canWrite">
-          <select v-model="redoTarget" aria-label="重做范围">
-            <option v-for="t in redoTargets" :key="t" :value="t">{{ redoLabel(t) }}</option>
-          </select>
-          <button :disabled="busy" @click="redo"><Wand2 :size="14" />重做</button>
-        </template>
-        <button v-if="isAdmin" class="danger" :disabled="busy" @click="removeVideo"><Trash2 :size="14" />删除归档</button>
-      </div>
-      <div class="tasks" aria-label="任务状态">
-        <span v-for="(status, type) in taskState" :key="type" class="badge"
-              :class="status === 'DONE' ? 'ok' : status === 'FAILED' ? 'err' : 'run'"
-              :title="taskProgress[type]?.text || ''">
-          <component :is="taskIcon(type)" :size="13" />{{ taskLabel(type) }} {{ statusLabel(status) }}<em v-if="taskProgress[type]?.pct" class="task-progress">{{ taskProgress[type].pct }}%</em>
-        </span>
-      </div>
-      <div v-if="video.description || tagList.length" class="meta-block">
-        <p v-if="video.description" class="description">{{ video.description }}</p>
-        <div v-if="tagList.length" class="tags">
-          <span v-for="tag in tagList" :key="tag" class="tag">{{ tag }}</span>
+    <AlertBanner v-if="error" tone="err">
+      <span>{{ error }}</span>
+      <Button type="button" variant="link" size="inline" @click="error = ''"><X :size="13" />关闭</Button>
+    </AlertBanner>
+
+    <Card
+      v-if="video"
+      class="relative overflow-hidden p-5 after:pointer-events-none after:absolute after:-top-[120px] after:-right-20 after:size-80 after:bg-[radial-gradient(circle,rgba(124,150,255,.12),transparent_68%)] after:content-[''] max-[640px]:p-4"
+    >
+      <div class="relative z-10 flex items-start justify-between gap-5 max-[640px]:flex-col-reverse max-[640px]:gap-3.5">
+        <div class="grid min-w-0 flex-1 gap-2">
+          <div class="flex items-start gap-2.5">
+            <span class="mt-0.5 grid size-[34px] flex-none place-items-center rounded-[9px] border border-brand/25 bg-brand-soft text-brand">
+              <Film :size="18" />
+            </span>
+            <h2 class="m-0 text-[22px] leading-[1.25] font-semibold max-[640px]:text-[19px]">{{ video.title }}</h2>
+          </div>
+
+          <p class="m-0 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
+            <span class="inline-flex items-center gap-1">
+              <UserRound :size="13" />
+              <button
+                type="button"
+                class="text-brand hover:underline"
+                @click="emit('openCreator', video.creator_id)"
+              >
+                {{ video.creator_name }}
+              </button>
+              <a
+                v-if="video.creator_space_url"
+                :href="video.creator_space_url"
+                target="_blank"
+                rel="noreferrer"
+                class="inline-flex items-center text-muted-foreground hover:text-brand"
+                aria-label="打开创作者平台主页"
+                title="打开创作者平台主页"
+              >
+                <ExternalLink :size="12" />
+              </a>
+            </span>
+            <span class="inline-flex items-center gap-1"><Clock3 :size="13" />{{ fmtSeconds(video.duration_sec) }}</span>
+            <span>{{ ingestModeText(video.ingest_mode) }}</span>
+            <span v-if="video.pub_time" class="inline-flex items-center gap-1"><CalendarDays :size="13" />{{ fmtDay(video.pub_time) }}</span>
+            <a
+              v-if="video.source_url"
+              :href="video.source_url"
+              target="_blank"
+              rel="noreferrer"
+              class="inline-flex items-center gap-1 text-brand hover:underline"
+            >
+              <ExternalLink :size="13" />原片
+            </a>
+          </p>
+        </div>
+
+        <div
+          v-if="video.cover_key"
+          class="h-[133px] w-[236px] flex-none overflow-hidden rounded-[10px] border border-border shadow-[var(--shadow)] max-[640px]:h-[180px] max-[640px]:w-full"
+        >
+          <VideoCover :id="video.id" :ver="video.media_ver" :alt="video.title" />
         </div>
       </div>
-    </section>
 
-    <section class="card">
-      <header class="sec-head">
-        <h3><span class="sec-icon"><Sparkles :size="15" /></span>AI 导读</h3>
-        <button v-if="canWrite && snapshot && (!snapshot.summary_ver || stale)" class="primary" :disabled="busy || summaryInFlight" @click="regenerate">
-          <LoaderCircle v-if="summaryInFlight" class="spin" :size="15" />
-          {{ summaryInFlight ? '生成中…' : snapshot.summary_ver ? '重新生成' : '生成 AI 章节导读' }}
-        </button>
+      <AlertBanner v-if="video.visual_state === 'OUTDATED'" tone="warn" class="relative z-10 mt-3 text-[12.5px]">
+        画面索引属于旧模型空间（{{ video.visual_model || "未知" }}），与当前激活空间不同：可重做画面索引，或切回原模型。
+      </AlertBanner>
+
+      <div
+        v-if="canWrite || isAdmin"
+        class="relative z-10 mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-3"
+      >
+        <Button v-if="canWrite && activeTasks" type="button" variant="danger-outline" :disabled="busy" @click="cancelRunning">
+          <Ban :size="14" />取消当前任务
+        </Button>
+        <Button v-if="canWrite && failedTasks.length" type="button" variant="danger-outline" :disabled="busy" @click="retryFailed">
+          <RotateCcw :size="14" />重试失败任务（{{ failedTasks.length }}）
+        </Button>
+        <template v-if="canWrite">
+          <NativeSelect v-model="redoTarget" aria-label="重做范围" class="w-auto min-w-[136px]">
+            <option v-for="t in redoTargets" :key="t" :value="t">{{ redoLabel(t) }}</option>
+          </NativeSelect>
+          <Button type="button" variant="outline" :disabled="busy" @click="redo">
+            <Wand2 :size="14" />重做
+          </Button>
+        </template>
+        <Button v-if="isAdmin" type="button" variant="danger-outline" :disabled="busy" @click="removeVideo">
+          <Trash2 :size="14" />删除归档
+        </Button>
+      </div>
+
+      <div class="relative z-10 mt-3 flex flex-wrap gap-1.5" aria-label="任务状态">
+        <Badge
+          v-for="(status, type) in taskState"
+          :key="type"
+          :variant="status === 'DONE' ? 'ok' : status === 'FAILED' ? 'err' : 'run'"
+          :title="taskProgress[type]?.text || ''"
+        >
+          <component :is="taskIcon(type)" :size="12" />{{ taskLabel(type) }} {{ statusLabel(status) }}
+          <em v-if="taskProgress[type]?.pct" class="ml-0.5 not-italic opacity-80 tabular-nums">{{ taskProgress[type].pct }}%</em>
+        </Badge>
+      </div>
+
+      <div v-if="video.description || tagList.length" class="relative z-10 mt-3 grid gap-2">
+        <p v-if="video.description" class="m-0 max-h-[8.5em] overflow-auto text-[13px] leading-[1.6] whitespace-pre-wrap text-muted-foreground">
+          {{ video.description }}
+        </p>
+        <div v-if="tagList.length" class="flex flex-wrap gap-1.5">
+          <Badge v-for="tag in tagList" :key="tag">{{ tag }}</Badge>
+        </div>
+      </div>
+    </Card>
+
+    <Card class="grid gap-3">
+      <header class="flex flex-wrap items-center justify-between gap-3">
+        <h3 class="m-0 flex items-center gap-2 text-[15px] font-semibold">
+          <span class="inline-grid size-[26px] place-items-center rounded-[8px] border border-brand/20 bg-brand-soft text-brand">
+            <Sparkles :size="15" />
+          </span>
+          AI 导读
+        </h3>
+        <Button v-if="canWrite && snapshot && (!snapshot.summary_ver || stale)" type="button" :disabled="busy || summaryInFlight" @click="regenerate">
+          <LoaderCircle v-if="summaryInFlight" class="animate-spin" :size="15" />
+          {{ summaryInFlight ? "生成中…" : snapshot.summary_ver ? "重新生成" : "生成 AI 章节导读" }}
+        </Button>
       </header>
-      <p v-if="stale" class="warn">字幕已更新，可重新生成导读。</p>
+
+      <AlertBanner v-if="stale" tone="warn" class="text-[12.5px]">字幕已更新，可重新生成导读。</AlertBanner>
+
       <template v-if="summary">
-        <p>{{ summary.overall_summary }}</p>
-        <ol class="chapters">
-          <li v-for="(c, i) in summary.chapters" :key="i">
-            <a v-if="c.jump_url" href="#" @click.prevent="jump(c.jump_url)">{{ fmtSeconds(c.start_sec) }}</a>
-            <span v-else>{{ fmtSeconds(c.start_sec) }}</span>
-            <strong>{{ c.title }}</strong>
-            <p class="muted">{{ c.summary }}</p>
+        <p class="m-0 text-[13.5px] leading-[1.65] text-foreground">{{ summary.overall_summary }}</p>
+        <ol class="m-0 grid list-none gap-2.5 p-0">
+          <li v-for="(c, i) in summary.chapters" :key="i" class="border-l-2 border-brand/25 py-0.5 pl-3.5">
+            <a v-if="c.jump_url" href="#" class="text-xs text-brand tabular-nums hover:underline" @click.prevent="jump(c.jump_url)">
+              {{ fmtSeconds(c.start_sec) }}
+            </a>
+            <span v-else class="text-xs text-muted-foreground tabular-nums">{{ fmtSeconds(c.start_sec) }}</span>
+            <strong class="ml-2 text-[13.5px] font-semibold">{{ c.title }}</strong>
+            <p class="mt-1 mb-0 text-[13px] leading-[1.6] text-muted-foreground">{{ c.summary }}</p>
           </li>
         </ol>
       </template>
-      <p v-else class="muted">尚未生成导读。</p>
-    </section>
+      <p v-else class="m-0 text-[13px] text-muted-foreground">尚未生成导读。</p>
+    </Card>
 
-    <section class="card">
-      <h3><span class="sec-icon"><SearchIcon :size="15" /></span>单视频检索</h3>
-      <div class="row">
-        <div class="input-wrap">
+    <Card class="grid gap-3">
+      <h3 class="m-0 flex items-center gap-2 text-[15px] font-semibold">
+        <span class="inline-grid size-[26px] place-items-center rounded-[8px] border border-brand/20 bg-brand-soft text-brand">
           <SearchIcon :size="15" />
-          <input v-model="query" aria-label="单视频检索台词或画面" placeholder="输入台词、梗或报错码；有画面索引时可搜画面" :disabled="busy" @keyup.enter="inVideoMode === 'visual' && visualReady ? searchInsideVisual() : (subtitleReady ? searchInside() : (visualReady && searchInsideVisual()))" />
+        </span>
+        单视频检索
+      </h3>
+
+      <div class="flex flex-wrap items-stretch gap-2">
+        <div class="relative min-w-[180px] flex-[1_1_260px] max-[640px]:basis-full">
+          <SearchIcon :size="15" class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            v-model="query"
+            aria-label="单视频检索台词或画面"
+            placeholder="输入台词、梗或报错码；有画面索引时可搜画面"
+            :disabled="busy"
+            class="pl-9"
+            @keyup.enter="inVideoMode === 'visual' && visualReady ? searchInsideVisual() : (subtitleReady ? searchInside() : (visualReady && searchInsideVisual()))"
+          />
         </div>
-        <select v-if="subtitleReady && visualReady" v-model="inVideoMode" aria-label="检索类型">
+        <NativeSelect v-if="subtitleReady && visualReady" v-model="inVideoMode" aria-label="检索类型" class="w-auto min-w-[104px]">
           <option value="subtitle">搜台词</option>
           <option value="visual">搜画面</option>
-        </select>
-        <select v-if="subtitleReady" v-model="inVideoTrack">
+        </NativeSelect>
+        <NativeSelect v-if="subtitleReady" v-model="inVideoTrack" class="w-auto min-w-[100px]">
           <option value="">全部</option>
           <option value="cc">仅 CC</option>
           <option value="asr">仅 ASR</option>
-        </select>
-        <button v-if="subtitleReady" :disabled="busy" @click="searchInside"><Captions :size="14" />搜台词</button>
-        <button v-if="visualReady" :disabled="busy" @click="searchInsideVisual"><ScanSearch :size="14" />搜画面</button>
+        </NativeSelect>
+        <Button v-if="subtitleReady" type="button" variant="outline" class="max-[640px]:flex-1" :disabled="busy" @click="searchInside">
+          <Captions :size="14" />搜台词
+        </Button>
+        <Button v-if="visualReady" type="button" variant="outline" class="max-[640px]:flex-1" :disabled="busy" @click="searchInsideVisual">
+          <ScanSearch :size="14" />搜画面
+        </Button>
       </div>
-      <p v-if="!subtitleReady && !visualReady" class="muted">台词索引与画面索引尚未就绪。</p>
-      <ul class="hits">
-        <li v-for="(h, i) in hits" :key="i">
-          <a v-if="h.jump_url" href="#" @click.prevent="jump(h.jump_url)">{{ fmtSeconds(h.start_sec) }} - {{ fmtSeconds(h.end_sec) }}</a>
-          <span v-else>{{ fmtSeconds(h.start_sec) }} - {{ fmtSeconds(h.end_sec) }}</span>
-          <span class="badge"><component :is="h.track === 'asr' ? AudioLines : Captions" :size="13" />{{ h.track === 'asr' ? 'ASR' : 'CC' }}{{ h.spk ? ' · ' + h.spk : '' }}</span>
-          <span class="score"><Gauge :size="13" />{{ h.score.toFixed(3) }}</span>
-          <p>{{ h.hl.before }}<mark>{{ h.hl.mark }}</mark>{{ h.hl.after }}</p>
+
+      <p v-if="!subtitleReady && !visualReady" class="m-0 text-[13px] text-muted-foreground">台词索引与画面索引尚未就绪。</p>
+
+      <ul v-if="hits.length" class="m-0 grid list-none gap-2.5 p-0">
+        <li
+          v-for="(h, i) in hits"
+          :key="i"
+          class="flex flex-wrap items-center gap-2.5 rounded-[10px] border border-border bg-surface-empty px-3 py-2.5"
+        >
+          <a v-if="h.jump_url" href="#" class="inline-flex items-center gap-1 text-xs text-brand tabular-nums hover:underline" @click.prevent="jump(h.jump_url)">
+            {{ fmtSeconds(h.start_sec) }} - {{ fmtSeconds(h.end_sec) }}
+          </a>
+          <span v-else class="text-xs text-muted-foreground tabular-nums">{{ fmtSeconds(h.start_sec) }} - {{ fmtSeconds(h.end_sec) }}</span>
+          <Badge>
+            <component :is="h.track === 'asr' ? AudioLines : Captions" :size="12" />
+            {{ h.track === "asr" ? "ASR" : "CC" }}{{ h.spk ? " · " + h.spk : "" }}
+          </Badge>
+          <Badge variant="brand" class="tabular-nums"><Gauge :size="12" />{{ h.score.toFixed(3) }}</Badge>
+          <p class="m-0 basis-full text-[13px] leading-[1.65] text-foreground-soft">
+            {{ h.hl.before }}<mark class="rounded-[2px] bg-brand/30 px-0.5 text-inherit">{{ h.hl.mark }}</mark>{{ h.hl.after }}
+          </p>
         </li>
       </ul>
-      <ul class="hits">
-        <li v-for="(h, i) in visualHits" :key="'v' + i">
-          <a v-if="h.jump_url" href="#" @click.prevent="jump(h.jump_url)">代表帧 {{ fmtSeconds(h.rep_sec) }}</a>
-          <span v-else>代表帧 {{ fmtSeconds(h.rep_sec) }}</span>
-          <span class="score"><Gauge :size="13" />{{ h.score.toFixed(3) }}</span>
-          <span class="muted">另有 {{ Math.max(0, h.intervals.length - 1) }} 处</span>
+
+      <ul v-if="visualHits.length" class="m-0 grid list-none gap-2.5 p-0">
+        <li
+          v-for="(h, i) in visualHits"
+          :key="'v' + i"
+          class="flex flex-wrap items-center gap-2.5 rounded-[10px] border border-border bg-surface-empty px-3 py-2.5"
+        >
+          <a v-if="h.jump_url" href="#" class="inline-flex items-center gap-1 text-xs text-brand tabular-nums hover:underline" @click.prevent="jump(h.jump_url)">
+            代表帧 {{ fmtSeconds(h.rep_sec) }}
+          </a>
+          <span v-else class="text-xs text-muted-foreground tabular-nums">代表帧 {{ fmtSeconds(h.rep_sec) }}</span>
+          <Badge variant="brand" class="tabular-nums"><Gauge :size="12" />{{ h.score.toFixed(3) }}</Badge>
+          <span class="text-xs text-muted-foreground">另有 {{ Math.max(0, h.intervals.length - 1) }} 处</span>
         </li>
       </ul>
-      <div v-if="(searched && !hits.length) || (searchedVisual && !visualHits.length)" class="empty-state">
-        <SearchIcon :size="26" />
-        <strong>没有命中</strong>
-        <p>换个关键词，或等索引就绪后再试。</p>
-      </div>
-    </section>
+
+      <EmptyState
+        v-if="(searched && !hits.length) || (searchedVisual && !visualHits.length)"
+        title="没有命中"
+        description="换个关键词，或等索引就绪后再试。"
+      >
+        <template #icon><SearchIcon :size="26" /></template>
+      </EmptyState>
+    </Card>
   </div>
 </template>
-
-<style scoped>
-.detail { display: grid; gap: 16px; }
-.topline { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.topline .spacer { flex: 1; }
-.topline .back { width: fit-content; }
-.sse {
-  display: inline-flex; align-items: center; gap: 6px;
-  font-size: 11.5px; color: var(--muted); padding: 3px 8px;
-  border: 1px solid var(--line); border-radius: 999px; background: rgba(255, 255, 255, .015);
-}
-.sse-dot { width: 6px; height: 6px; border-radius: 50%; background: #68748c; }
-.sse-live { color: var(--ok); border-color: rgba(76, 214, 160, .22); }
-.sse-live .sse-dot { background: var(--ok); box-shadow: 0 0 0 3px rgba(76, 214, 160, .12); }
-.sse-retrying, .sse-closed { color: var(--warn); border-color: rgba(242, 193, 92, .22); }
-.sse-retrying .sse-dot, .sse-closed .sse-dot { background: var(--warn); }
-.head { position: relative; overflow: hidden; padding: 20px; }
-.head::after {
-  content: ""; position: absolute; right: -80px; top: -120px; width: 320px; height: 320px;
-  background: radial-gradient(circle, rgba(124, 150, 255, .12), transparent 68%); pointer-events: none;
-}
-.title-row { display: flex; align-items: flex-start; gap: 10px; position: relative; z-index: 1; }
-.title-row .icon-tile { width: 34px; height: 34px; border-radius: 9px; margin-top: 1px; }
-.head h2 { margin: 0 0 7px; font-size: 22px; line-height: 1.25; position: relative; z-index: 1; }
-.cover-wrap {
-  float: right; width: 236px; height: 133px; margin: 0 0 12px 18px;
-  border-radius: 10px; overflow: hidden; border: 1px solid var(--line);
-  box-shadow: var(--shadow); position: relative; z-index: 1;
-}
-.meta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 12px; position: relative; z-index: 1; }
-.meta-item { display: inline-flex; align-items: center; gap: 4px; }
-.meta-item svg { color: var(--muted); }
-.src { display: inline-flex; align-items: center; gap: 4px; color: var(--accent); text-decoration: none; }
-.creator { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; text-decoration: none; cursor: pointer; }
-.creator:hover { text-decoration: underline; }
-.creator-external { display: inline-flex; align-items: center; color: var(--muted); }
-.creator-external:hover { color: var(--accent); }
-.meta-block { clear: both; margin-top: 12px; display: grid; gap: 8px; }
-.description { margin: 0; color: var(--muted); white-space: pre-wrap; line-height: 1.6; max-height: 8.5em; overflow: auto; font-size: 13px; }
-.tags { display: flex; gap: 6px; flex-wrap: wrap; }
-.tag { font-size: 11.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; background: rgba(255, 255, 255, .015); }
-.sec-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-.sec-head h3, section > h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; font-size: 15px; }
-.sec-icon {
-  display: inline-grid; place-items: center; width: 26px; height: 26px;
-  border-radius: 8px; color: var(--accent); background: var(--accent-soft); border: 1px solid rgba(124, 150, 255, .16);
-}
-.tasks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; position: relative; z-index: 1; }
-.task-progress { font-style: normal; margin-left: 2px; opacity: .78; font-variant-numeric: tabular-nums; }
-.ops {
-  display: flex; gap: 8px; align-items: center; margin-top: 12px; flex-wrap: wrap;
-  padding-top: 12px; border-top: 1px solid var(--line); position: relative; z-index: 1;
-}
-.retry { border-color: rgba(255, 122, 138, .34); color: var(--err); background: rgba(255, 122, 138, .06); }
-.danger { border-color: rgba(255, 122, 138, .34); color: var(--err); background: rgba(255, 122, 138, .06); }
-.chapters { list-style: none; padding: 0; display: grid; gap: 10px; margin: 0; }
-.chapters li { padding: 2px 0 2px 14px; border-left: 2px solid rgba(124, 150, 255, .24); }
-.chapters a { color: var(--accent); font-variant-numeric: tabular-nums; font-size: 12px; text-decoration: none; }
-.chapters strong { margin-left: 8px; font-size: 13.5px; }
-.chapters p { margin: 4px 0 0; font-size: 13px; line-height: 1.6; }
-.row { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; }
-.row .input-wrap { flex: 1 1 260px; min-width: 180px; }
-.row select { flex: 0 0 auto; }
-.row button { white-space: nowrap; }
-.hits { list-style: none; padding: 0; display: grid; gap: 9px; margin: 12px 0 0; }
-.hits li {
-  display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
-  padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px;
-  background: rgba(255, 255, 255, .014);
-}
-.hits li > p { flex-basis: 100%; margin: 2px 0 0; color: var(--text-soft); font-size: 13px; line-height: 1.65; }
-.hits a { display: inline-flex; align-items: center; gap: 4px; color: var(--accent); text-decoration: none; font-variant-numeric: tabular-nums; font-size: 12px; }
-.score {
-  display: inline-flex; align-items: center; gap: 4px;
-  color: var(--accent); font-size: 11px; font-variant-numeric: tabular-nums;
-  background: var(--accent-soft); border: 1px solid rgba(124, 150, 255, .16);
-  padding: 2px 7px; border-radius: 999px;
-}
-.warn {
-  color: var(--warn); font-size: 12.5px; line-height: 1.6;
-  background: rgba(242, 193, 92, .07); border: 1px solid rgba(242, 193, 92, .18);
-  border-radius: 9px; padding: 9px 11px;
-}
-mark { background: rgba(124, 150, 255, .3); color: inherit; border-radius: 2px; padding: 0 1px; }
-.error {
-  color: var(--err); font-size: 13px;
-  background: rgba(255, 122, 138, .07); border: 1px solid rgba(255, 122, 138, .18);
-  border-radius: 10px; padding: 10px 12px;
-}
-.error .link, .topline .link { display: inline-flex; align-items: center; gap: 4px; background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; }
-@media (max-width: 640px) {
-  .cover-wrap { float: none; width: 100%; height: 180px; margin: 0 0 14px; }
-  .head { padding: 16px; }
-  .head h2 { font-size: 19px; }
-  .sec-head { align-items: flex-start; gap: 10px; flex-wrap: wrap; }
-  .row .input-wrap { flex-basis: 100%; }
-  .row button { flex: 1 1 auto; }
-}
-</style>

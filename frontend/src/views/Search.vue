@@ -4,7 +4,16 @@ import { api, fmtSeconds, type SubtitleHit, type SubtitleVideo, type VisualVideo
 import { friendlyError } from '../errors'
 import SearchFilterDrawer, { type SearchFilterState } from '../components/SearchFilterDrawer.vue'
 import Pager from '../components/Pager.vue'
+import AlertBanner from '../components/AlertBanner.vue'
+import EmptyState from '../components/EmptyState.vue'
+import PageHeader from '../components/PageHeader.vue'
+import SegmentedBar from '../components/SegmentedBar.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
+import { Badge } from '../components/ui/badge'
+import { Button } from '../components/ui/button'
+import { Card } from '../components/ui/card'
+import { Input } from '../components/ui/input'
+import { Skeleton } from '../components/ui/skeleton'
 import { dayEndUnix, dayStartUnix } from '../dates'
 import { highlightParts, type HighlightParts } from '../videoMeta'
 import { Search as SearchIcon, Captions, AudioLines, ScanSearch, ImagePlus, History, X, LoaderCircle, Gauge, Inbox, SlidersHorizontal } from '@lucide/vue'
@@ -410,89 +419,162 @@ function trackIcon(track: string) {
 </script>
 
 <template>
-  <div class="search" @paste="onPaste">
-    <header class="page-head">
-      <div class="title">
-        <span class="icon-tile"><SearchIcon :size="19" /></span>
-        <div>
-          <h2>多模态检索</h2>
-          <p>用一句台词、一段描述或一张图片，找到视频里的那一刻。</p>
-        </div>
-      </div>
-      <span v-if="searched && !busy" class="count-pill"><Gauge :size="13" />{{ total }} 个视频</span>
-    </header>
+  <div class="grid gap-4" @paste="onPaste">
+    <PageHeader title="多模态检索" subtitle="用一句台词、一段描述或一张图片，找到视频里的那一刻。">
+      <template #icon><SearchIcon :size="19" /></template>
+      <template #actions>
+        <span
+          v-if="searched && !busy"
+          class="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-card px-2.5 text-xs text-muted-foreground tabular-nums"
+        >
+          <Gauge :size="13" />{{ total }} 个视频
+        </span>
+      </template>
+    </PageHeader>
 
-    <div class="bar">
-      <div class="seg">
-        <button :class="{ active: mode === 'subtitle' }" @click="switchMode('subtitle')">
+    <div class="flex flex-wrap items-center gap-2 rounded-[13px] border border-border bg-[color:var(--panel-glass-soft)] p-[11px]">
+      <SegmentedBar>
+        <button
+          type="button"
+          class="inline-flex h-8 items-center justify-center gap-1.5 rounded-[7px] border px-3 text-[13px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft"
+          :class="mode === 'subtitle'
+            ? 'border-brand/35 bg-brand-soft text-foreground'
+            : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
+          @click="switchMode('subtitle')"
+        >
           <Captions :size="15" />搜台词
         </button>
-        <button :class="{ active: mode === 'visual' }" @click="switchMode('visual')">
+        <button
+          type="button"
+          class="inline-flex h-8 items-center justify-center gap-1.5 rounded-[7px] border px-3 text-[13px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft"
+          :class="mode === 'visual'
+            ? 'border-brand/35 bg-brand-soft text-foreground'
+            : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
+          @click="switchMode('visual')"
+        >
           <ScanSearch :size="15" />搜画面
         </button>
-      </div>
-      <div class="input-wrap query-input">
-        <SearchIcon :size="16" />
-        <input v-model="query" aria-label="检索台词或画面" maxlength="64" @keyup.enter="run(1)"
-               :placeholder="mode === 'subtitle'
-                 ? '台词、梗、报错码，空格分词'
-                 : imageData ? '可再补充画面描述（可选）' : '画面描述文本，或粘贴/选择一张图片'" />
-        <button
-          class="primary query-submit"
+      </SegmentedBar>
+
+      <div class="relative min-w-[200px] flex-[1_1_200px] max-[760px]:basis-full">
+        <SearchIcon :size="16" class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground" />
+        <Input
+          v-model="query"
+          aria-label="检索台词或画面"
+          maxlength="64"
+          class="pr-11 pl-9"
+          :placeholder="mode === 'subtitle'
+            ? '台词、梗、报错码，空格分词'
+            : imageData ? '可再补充画面描述（可选）' : '画面描述文本，或粘贴/选择一张图片'"
+          @keyup.enter="run(1)"
+        />
+        <Button
+          type="button"
+          size="icon-sm"
+          class="absolute top-1 right-1 bottom-1 size-auto w-[34px] rounded-[7px] shadow-none"
           :disabled="busy"
           :aria-label="busy ? '检索中' : '检索'"
           :aria-busy="busy"
           @click="run(1)"
         >
-          <LoaderCircle v-if="busy" class="spin" :size="16" />
-          <SearchIcon v-else :size="16" />
-        </button>
+          <LoaderCircle v-if="busy" class="animate-spin" :size="15" />
+          <SearchIcon v-else :size="15" />
+        </Button>
       </div>
+
       <template v-if="mode === 'visual'">
-        <input ref="fileInput" type="file" accept="image/*" class="hidden-file" @change="onFile" />
-        <button :disabled="busy" @click="pickImage"><ImagePlus :size="15" />选择图片</button>
+        <input ref="fileInput" type="file" accept="image/*" class="hidden" @change="onFile">
+        <Button type="button" variant="outline" class="max-[760px]:flex-1" :disabled="busy" @click="pickImage">
+          <ImagePlus :size="15" />选择图片
+        </Button>
       </template>
-      <button type="button" class="filter-btn" :class="{ active: filterCount > 0 }" @click="filterOpen = true">
-        <SlidersHorizontal :size="14" />筛选<span v-if="filterCount" class="filter-count">{{ filterCount }}</span>
+
+      <Button
+        type="button"
+        variant="outline"
+        class="max-[760px]:flex-1"
+        :class="filterCount > 0 ? 'border-brand/35 bg-brand-soft bg-none text-brand hover:border-brand/45 hover:bg-brand-soft hover:text-brand' : ''"
+        @click="filterOpen = true"
+      >
+        <SlidersHorizontal :size="14" />筛选
+        <span
+          v-if="filterCount"
+          class="inline-grid h-4 min-w-4 place-items-center rounded-full bg-brand px-1 text-[10px] text-background tabular-nums"
+        >
+          {{ filterCount }}
+        </span>
+      </Button>
+
+      <Button v-if="hasFilters" type="button" variant="outline" class="text-muted-foreground max-[760px]:flex-1" @click="clearFilters">
+        <X :size="14" />清空筛选
+      </Button>
+    </div>
+
+    <div v-if="recent.length" class="flex flex-wrap items-center gap-2" aria-label="最近检索">
+      <span class="inline-flex items-center gap-1 text-[11px] text-muted-foreground"><History :size="14" />最近</span>
+      <button
+        v-for="r in recent"
+        :key="r"
+        type="button"
+        class="inline-flex h-7 items-center rounded-full border border-border bg-[color:var(--chip-bg)] px-2.5 text-xs text-muted-foreground transition-colors outline-none hover:not-disabled:border-brand/35 hover:not-disabled:bg-brand-soft hover:not-disabled:text-foreground focus-visible:ring-[2px] focus-visible:ring-brand-soft disabled:opacity-45"
+        :disabled="busy"
+        @click="useRecent(r)"
+      >
+        {{ r }}
       </button>
-      <button v-if="hasFilters" type="button" class="clear-btn" @click="clearFilters"><X :size="14" />清空筛选</button>
+      <Button type="button" variant="link" size="inline" class="text-xs" @click="clearRecent">清除</Button>
     </div>
 
-    <div v-if="recent.length" class="recent" aria-label="最近检索">
-      <span class="recent-label"><History :size="14" />最近</span>
-      <button v-for="r in recent" :key="r" class="chip" :disabled="busy" @click="useRecent(r)">{{ r }}</button>
-      <button class="link small" @click="clearRecent">清除</button>
-    </div>
-
-    <div v-if="mode === 'visual' && imageData" class="crop">
-      <div class="crop-frame">
-        <img ref="preview" :src="imageData" alt="查询图片" draggable="false"
-             @pointerdown.prevent="pointerDown" @pointermove.prevent="pointerMove"
-             @pointerup="pointerUp" @pointercancel="pointerUp" />
-        <div v-if="box" class="crop-box" :style="{ left: box.x + 'px', top: box.y + 'px', width: box.w + 'px', height: box.h + 'px' }"></div>
+    <div
+      v-if="mode === 'visual' && imageData"
+      class="flex items-start gap-4 rounded-[13px] border border-border bg-[color:var(--panel-glass-faint)] p-3 max-[760px]:flex-col"
+    >
+      <div class="relative max-w-[440px] max-[760px]:max-w-full">
+        <img
+          ref="preview"
+          :src="imageData"
+          alt="查询图片"
+          draggable="false"
+          class="block max-w-full rounded-[9px] border border-border select-none"
+          @pointerdown.prevent="pointerDown"
+          @pointermove.prevent="pointerMove"
+          @pointerup="pointerUp"
+          @pointercancel="pointerUp"
+        >
+        <div
+          v-if="box"
+          class="pointer-events-none absolute rounded-[2px] border-2 border-brand bg-brand/20"
+          :style="{ left: box.x + 'px', top: box.y + 'px', width: box.w + 'px', height: box.h + 'px' }"
+        />
       </div>
-      <div class="crop-side">
-        <span class="crop-name"><ImagePlus :size="14" />{{ imageName }}</span>
-        <p class="muted">{{ box ? '将检索框选区域' : '在图片上拖拽可框选子图' }}</p>
-        <div class="crop-actions">
-          <button class="link" @click="clearCrop"><X :size="13" />取消框选</button>
-          <button class="link danger-link" @click="clearImage"><X :size="13" />移除图片</button>
+      <div class="grid gap-2">
+        <span class="inline-flex items-center gap-1.5 text-[13px] text-foreground">
+          <ImagePlus :size="14" class="text-brand" />{{ imageName }}
+        </span>
+        <p class="m-0 text-[13px] text-muted-foreground">{{ box ? "将检索框选区域" : "在图片上拖拽可框选子图" }}</p>
+        <div class="flex flex-wrap gap-3">
+          <Button type="button" variant="link" size="inline" class="text-xs" @click="clearCrop"><X :size="13" />取消框选</Button>
+          <Button type="button" variant="link" size="inline" class="text-xs text-err hover:text-err" @click="clearImage"><X :size="13" />移除图片</Button>
         </div>
       </div>
     </div>
 
-    <div v-if="mode === 'visual'" class="advanced">
+    <div v-if="mode === 'visual'" class="flex flex-col gap-2.5">
       <ToggleSwitch
         v-model="advancedOpen"
-        class="advanced-toggle"
+        class="self-start py-0.5 text-[13px] font-medium text-foreground"
         aria-controls="visual-advanced"
       >
         高级搜索
       </ToggleSwitch>
-      <div v-if="advancedOpen" id="visual-advanced" class="advanced-panel">
-        <div class="advanced-head">
+      <div
+        v-if="advancedOpen"
+        id="visual-advanced"
+        class="grid gap-2 rounded-[12px] border border-border bg-[color:var(--panel-glass-soft)] px-4 py-3.5"
+      >
+        <div class="flex items-baseline justify-between gap-3 text-[12.5px] text-muted-foreground">
           <span>相似度阈值</span>
-          <span class="advanced-value">{{ visualMinScore.toFixed(2) }}</span>
+          <span class="text-base font-semibold text-brand tabular-nums">{{ visualMinScore.toFixed(2) }}</span>
         </div>
         <input
           v-model.number="visualMinScore"
@@ -501,78 +583,151 @@ function trackIcon(track: string) {
           max="1"
           step="0.01"
           aria-label="画面相似度阈值"
-        />
-        <div class="advanced-scale">
+          class="h-5 w-full cursor-pointer accent-brand"
+        >
+        <div class="flex justify-between gap-2 text-[10.5px] text-muted-foreground">
           <span>0 不过滤</span>
           <span>0.55 推荐</span>
           <span>1 最严格</span>
         </div>
-        <p class="muted">只保留帧级相似度不低于该值的结果，仅对本次检索生效。</p>
+        <p class="m-0 text-[11.5px] leading-normal text-muted-foreground">只保留帧级相似度不低于该值的结果，仅对本次检索生效。</p>
       </div>
     </div>
 
-    <p v-if="error" class="error" role="alert">{{ error }} <button class="link" @click="run(page)">重试</button></p>
+    <AlertBanner v-if="error" tone="err">
+      <span>{{ error }}</span>
+      <Button type="button" variant="link" size="inline" @click="run(page)">重试</Button>
+    </AlertBanner>
 
-    <div v-if="!busy && !searched && !error" class="empty-state search-intro">
-      <ScanSearch :size="34" />
-      <strong>从一句话开始</strong>
-      <p>输入台词、梗或报错码；也可以切到「搜画面」，粘贴截图或上传图片后框选区域。</p>
-      <div class="intro-chips">
-        <button type="button" class="chip" @click="query = 'Never gonna give you up'; run(1)">试试台词检索</button>
-        <button type="button" class="chip" @click="switchMode('visual')">去搜画面 →</button>
+    <EmptyState
+      v-if="!busy && !searched && !error"
+      title="从一句话开始"
+      description="输入台词、梗或报错码；也可以切到「搜画面」，粘贴截图或上传图片后框选区域。"
+      class="mt-1.5"
+    >
+      <template #icon><ScanSearch :size="34" /></template>
+      <div class="mt-1 flex flex-wrap justify-center gap-2">
+        <button
+          type="button"
+          class="inline-flex h-8 items-center rounded-full border border-border bg-[color:var(--chip-bg)] px-3 text-xs text-muted-foreground transition-colors hover:border-brand/35 hover:bg-brand-soft hover:text-foreground"
+          @click="query = 'Never gonna give you up'; run(1)"
+        >
+          试试台词检索
+        </button>
+        <button
+          type="button"
+          class="inline-flex h-8 items-center rounded-full border border-border bg-[color:var(--chip-bg)] px-3 text-xs text-muted-foreground transition-colors hover:border-brand/35 hover:bg-brand-soft hover:text-foreground"
+          @click="switchMode('visual')"
+        >
+          去搜画面 →
+        </button>
       </div>
-    </div>
+    </EmptyState>
 
-    <div v-if="busy" class="skeleton-list" aria-busy="true">
-      <div v-for="i in 4" :key="i" class="skeleton"></div>
+    <div v-if="busy" class="grid gap-2.5" aria-busy="true">
+      <Skeleton v-for="i in 4" :key="i" class="h-24" />
     </div>
 
     <template v-else-if="mode === 'subtitle'">
-      <ul class="results">
-        <li v-for="v in subtitleHits" :key="v.video_item_id" class="card" :class="{ 'has-cover': hasCover(v.video_item_id, v.cover_key) }">
-          <img v-if="hasCover(v.video_item_id, v.cover_key)" class="thumb" :src="api.cover(v.video_item_id, v.media_ver ?? 0)" alt="" loading="lazy" @error="coverFailed(v.video_item_id)" />
-          <header>
-            <a href="#" @click.prevent="openVideo(v.video_item_id)"><strong>{{ v.title }}</strong></a>
-            <span class="muted"> · {{ v.creator_name }}</span>
-            <span class="score"><Gauge :size="13" />{{ v.score.toFixed(3) }}</span>
+      <ul class="m-0 grid list-none gap-2.5 p-0">
+        <Card
+          v-for="v in subtitleHits"
+          :key="v.video_item_id"
+          as="li"
+          class="px-[18px] py-4"
+          :class="hasCover(v.video_item_id, v.cover_key)
+            ? 'relative min-h-20 pl-[126px] max-[760px]:pt-[88px] max-[760px]:pl-4'
+            : ''"
+        >
+          <img
+            v-if="hasCover(v.video_item_id, v.cover_key)"
+            :src="api.cover(v.video_item_id, v.media_ver ?? 0)"
+            alt=""
+            loading="lazy"
+            class="absolute top-3.5 left-3.5 h-[54px] w-24 rounded-[7px] border border-border object-cover max-[760px]:h-[66px] max-[760px]:w-[calc(100%-32px)]"
+            @error="coverFailed(v.video_item_id)"
+          >
+          <header class="flex flex-wrap items-baseline gap-1">
+            <a href="#" class="text-[14px] text-foreground hover:text-brand hover:underline" @click.prevent="openVideo(v.video_item_id)">
+              <strong>{{ v.title }}</strong>
+            </a>
+            <span class="text-[13px] text-muted-foreground"> · {{ v.creator_name }}</span>
+            <Badge variant="brand" class="ml-auto tabular-nums">
+              <Gauge :size="12" />{{ v.score.toFixed(3) }}
+            </Badge>
           </header>
-          <div v-for="(h, i) in v.hits" :key="i" class="hit">
-            <a href="#" @click.prevent="jump(h.jump_url, v.video_item_id)">{{ fmtSeconds(h.start_sec) }} - {{ fmtSeconds(h.end_sec) }}</a>
-            <span class="badge"><component :is="trackIcon(h.track)" :size="13" />{{ trackLabel(h.track, h.spk) }}</span>
-            <span class="snip">{{ h.hl.before }}<mark>{{ h.hl.mark }}</mark>{{ h.hl.after }}</span>
+          <div v-for="(h, i) in v.hits" :key="i" class="mt-2.5 flex flex-wrap items-center gap-2.5">
+            <a
+              href="#"
+              class="inline-flex items-center gap-1 text-xs text-brand tabular-nums hover:underline"
+              @click.prevent="jump(h.jump_url, v.video_item_id)"
+            >
+              {{ fmtSeconds(h.start_sec) }} - {{ fmtSeconds(h.end_sec) }}
+            </a>
+            <Badge class="text-[10.5px]">
+              <component :is="trackIcon(h.track)" :size="12" />{{ trackLabel(h.track, h.spk) }}
+            </Badge>
+            <span class="basis-full text-[13px] leading-[1.65] text-foreground-soft">
+              {{ h.hl.before }}<mark class="rounded-[2px] bg-brand/30 px-0.5 text-inherit">{{ h.hl.mark }}</mark>{{ h.hl.after }}
+            </span>
           </div>
-        </li>
+        </Card>
       </ul>
     </template>
 
     <template v-else-if="mode === 'visual'">
-      <ul class="results">
-        <li v-for="v in visualHits" :key="v.video_item_id" class="card" :class="{ 'has-cover': hasCover(v.video_item_id, v.cover_key) }">
-          <img v-if="hasCover(v.video_item_id, v.cover_key)" class="thumb" :src="api.cover(v.video_item_id, v.media_ver ?? 0)" alt="" loading="lazy" @error="coverFailed(v.video_item_id)" />
-          <header>
-            <a href="#" @click.prevent="openVideo(v.video_item_id)"><strong>{{ v.title }}</strong></a>
-            <span class="muted"> · {{ v.creator_name }}</span>
-            <span class="score"><Gauge :size="13" />{{ v.score.toFixed(3) }}</span>
+      <ul class="m-0 grid list-none gap-2.5 p-0">
+        <Card
+          v-for="v in visualHits"
+          :key="v.video_item_id"
+          as="li"
+          class="px-[18px] py-4"
+          :class="hasCover(v.video_item_id, v.cover_key)
+            ? 'relative min-h-20 pl-[126px] max-[760px]:pt-[88px] max-[760px]:pl-4'
+            : ''"
+        >
+          <img
+            v-if="hasCover(v.video_item_id, v.cover_key)"
+            :src="api.cover(v.video_item_id, v.media_ver ?? 0)"
+            alt=""
+            loading="lazy"
+            class="absolute top-3.5 left-3.5 h-[54px] w-24 rounded-[7px] border border-border object-cover max-[760px]:h-[66px] max-[760px]:w-[calc(100%-32px)]"
+            @error="coverFailed(v.video_item_id)"
+          >
+          <header class="flex flex-wrap items-baseline gap-1">
+            <a href="#" class="text-[14px] text-foreground hover:text-brand hover:underline" @click.prevent="openVideo(v.video_item_id)">
+              <strong>{{ v.title }}</strong>
+            </a>
+            <span class="text-[13px] text-muted-foreground"> · {{ v.creator_name }}</span>
+            <Badge variant="brand" class="ml-auto tabular-nums">
+              <Gauge :size="12" />{{ v.score.toFixed(3) }}
+            </Badge>
           </header>
-          <div v-for="(h, i) in v.hits" :key="i" class="hit">
-            <a href="#" @click.prevent="jump(h.jump_url, v.video_item_id)"><ScanSearch :size="13" />代表帧 {{ fmtSeconds(h.rep_sec) }}</a>
-            <span class="hit-score" :title="'该帧与查询向量的相似度：' + h.score.toFixed(4)">
+          <div v-for="(h, i) in v.hits" :key="i" class="mt-2.5 flex flex-wrap items-center gap-2.5">
+            <a
+              href="#"
+              class="inline-flex items-center gap-1 text-xs text-brand tabular-nums hover:underline"
+              @click.prevent="jump(h.jump_url, v.video_item_id)"
+            >
+              <ScanSearch :size="13" />代表帧 {{ fmtSeconds(h.rep_sec) }}
+            </a>
+            <Badge :title="'该帧与查询向量的相似度：' + h.score.toFixed(4)" class="tabular-nums">
               <Gauge :size="12" />帧 {{ h.score.toFixed(3) }}
-            </span>
-            <details v-if="h.intervals.length > 1" class="intervals">
-              <summary>另有 {{ h.intervals.length - 1 }} 处</summary>
-              <span v-for="(iv, j) in h.intervals" :key="j" class="muted">
+            </Badge>
+            <details v-if="h.intervals.length > 1" class="inline-flex flex-wrap gap-2 text-xs">
+              <summary class="cursor-pointer text-muted-foreground">另有 {{ h.intervals.length - 1 }} 处</summary>
+              <span v-for="(iv, j) in h.intervals" :key="j" class="text-muted-foreground tabular-nums">
                 {{ fmtSeconds(iv.start_sec) }}-{{ fmtSeconds(iv.end_sec) }}
               </span>
             </details>
           </div>
-        </li>
+        </Card>
       </ul>
     </template>
 
-    <p v-if="!busy && searched && filtersDirty" class="muted dirty-hint">
+    <p v-if="!busy && searched && filtersDirty" class="m-0 text-[13px] text-muted-foreground">
       关键词或筛选已修改，请先重新检索。
-      <button class="link" @click="run(1)">检索当前条件</button>
+      <Button type="button" variant="link" size="inline" class="ml-1" @click="run(1)">检索当前条件</Button>
     </p>
 
     <Pager
@@ -583,11 +738,13 @@ function trackIcon(track: string) {
       @change="run"
     />
 
-    <div v-if="!busy && searched && !subtitleHits.length && !visualHits.length" class="empty-state">
-      <Inbox :size="28" />
-      <strong>没有命中</strong>
-      <p>可以换个说法，或清空筛选后重试。</p>
-    </div>
+    <EmptyState
+      v-if="!busy && searched && !subtitleHits.length && !visualHits.length"
+      title="没有命中"
+      description="可以换个说法，或清空筛选后重试。"
+    >
+      <template #icon><Inbox :size="28" /></template>
+    </EmptyState>
 
     <SearchFilterDrawer
       :open="filterOpen"
@@ -600,106 +757,3 @@ function trackIcon(track: string) {
     />
   </div>
 </template>
-
-<style scoped>
-.search { display: grid; gap: 16px; }
-.bar {
-  display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
-  padding: 11px; border: 1px solid var(--line); border-radius: 13px;
-  background: var(--panel-glass-soft);
-}
-.query-input { flex: 1 1 200px; min-width: 200px; }
-.query-input > input { padding-right: 46px; }
-.query-input button.query-submit {
-  position: absolute; right: 4px; top: 4px; bottom: 4px;
-  width: 34px; min-height: 0; height: auto; padding: 0;
-  display: grid; place-items: center; border-radius: 7px; box-shadow: none;
-}
-.bar button { flex: none; white-space: nowrap; }
-.hidden-file { display: none; }
-.crop {
-  display: flex; gap: 16px; align-items: flex-start; padding: 12px;
-  border: 1px solid var(--line); border-radius: 13px; background: var(--panel-glass-faint);
-}
-.crop-frame { position: relative; max-width: 440px; }
-.crop-frame img { display: block; max-width: 100%; border-radius: 9px; border: 1px solid var(--line); user-select: none; }
-.crop-box { position: absolute; border: 2px solid var(--accent); background: rgba(124, 150, 255, .18); pointer-events: none; border-radius: 2px; }
-.crop-side { display: grid; gap: 8px; }
-.crop-name { display: inline-flex; align-items: center; gap: 6px; color: var(--text); font-size: 13px; }
-.crop-name svg { color: var(--accent); }
-.crop-actions { display: flex; gap: 12px; flex-wrap: wrap; }
-.crop-actions .link { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
-.crop-actions .danger-link { color: var(--err); }
-.filter-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; }
-.filter-btn.active { color: var(--accent); border-color: rgba(124, 150, 255, .3); background: var(--accent-soft); }
-.filter-count {
-  display: inline-grid; place-items: center; min-width: 16px; height: 16px; padding: 0 4px;
-  border-radius: 999px; font-size: 10px; font-variant-numeric: tabular-nums;
-  color: var(--bg); background: var(--accent);
-}
-.clear-btn { color: var(--muted); }
-.advanced { display: flex; flex-direction: column; gap: 9px; }
-.advanced-toggle {
-  align-self: flex-start; padding: 2px 0;
-  color: var(--text); font-size: 13px; font-weight: 500;
-}
-.advanced-panel {
-  display: grid; gap: 8px; padding: 13px 15px;
-  border: 1px solid var(--line); border-radius: 12px;
-  background: var(--panel-glass-soft);
-}
-.advanced-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 12.5px; color: var(--muted); }
-.advanced-value { color: var(--accent); font-size: 16px; font-weight: 650; font-variant-numeric: tabular-nums; }
-.advanced-panel input[type="range"] {
-  width: 100%; height: 20px; padding: 0; border: 0; background: transparent;
-  accent-color: var(--accent); cursor: pointer;
-}
-.advanced-panel input[type="range"]:focus { box-shadow: none; }
-.advanced-scale { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 10.5px; }
-.advanced-panel p { margin: 0; font-size: 11.5px; line-height: 1.5; }
-.recent { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
-.recent-label { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); }
-.link { display: inline-flex; align-items: center; gap: 4px; background: none; border: none; color: var(--accent); cursor: pointer; padding: 0; text-align: left; }
-.small { font-size: 12px; }
-.dirty-hint { flex-basis: 100%; margin: 0; font-size: 13px; }
-.skeleton-list { display: grid; gap: 10px; }
-.skeleton { height: 96px; }
-.results { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-.results .card { padding: 16px 18px; }
-.results .card.has-cover { position: relative; min-height: 80px; padding-left: 126px; }
-.results .thumb { position: absolute; left: 14px; top: 14px; width: 96px; height: 54px; object-fit: cover; border-radius: 7px; border: 1px solid rgba(255, 255, 255, .06); }
-.results header { display: flex; align-items: baseline; gap: 4px; flex-wrap: wrap; }
-.results header a { color: inherit; text-decoration: none; font-size: 14px; }
-.results header a:hover { color: var(--accent); }
-.score {
-  margin-left: auto;
-  display: inline-flex; align-items: center; gap: 4px;
-  color: var(--accent); font-size: 11px; font-variant-numeric: tabular-nums;
-  background: var(--accent-soft); border: 1px solid rgba(124, 150, 255, .16);
-  padding: 2px 7px; border-radius: 999px;
-}
-.hit { margin-top: 9px; display: flex; gap: 9px; align-items: center; flex-wrap: wrap; }
-.hit a { display: inline-flex; align-items: center; gap: 4px; color: var(--accent); font-size: 12px; font-variant-numeric: tabular-nums; text-decoration: none; }
-.hit .badge { font-size: 10.5px; }
-.hit-score {
-  display: inline-flex; align-items: center; gap: 3px;
-  color: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums;
-  border: 1px solid var(--line); border-radius: 999px; padding: 1px 7px;
-}
-.snip { flex-basis: 100%; color: var(--text-soft); font-size: 13px; line-height: 1.65; }
-.intervals { display: inline-flex; gap: 8px; flex-wrap: wrap; }
-.intervals summary { cursor: pointer; color: var(--muted); }
-.snip mark { background: rgba(124, 150, 255, .3); color: inherit; border-radius: 2px; padding: 0 1px; }
-.error { color: var(--err); font-size: 13px; }
-.search-intro { margin-top: 6px; }
-.intro-chips { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin-top: 4px; }
-.intro-chips .chip { padding: 6px 11px; }
-@media (max-width: 760px) {
-  .query-input { flex-basis: 100%; }
-  .bar button { flex: 1 1 auto; }
-  .crop { flex-direction: column; }
-  .crop-frame { max-width: 100%; }
-  .results .card.has-cover { padding-left: 16px; padding-top: 84px; }
-  .results .thumb { width: calc(100% - 32px); height: 66px; }
-}
-</style>

@@ -25,7 +25,13 @@ import { friendlyError } from '../../errors'
 import { toast } from '../../toast'
 import { confirmDialog } from '../../dialog'
 import { fmtDay } from '../../dates'
+import AlertBanner from '../AlertBanner.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
+import { Badge } from '../ui/badge'
+import { Button } from '../ui/button'
+import { Card } from '../ui/card'
+import { Input } from '../ui/input'
+import { Skeleton } from '../ui/skeleton'
 import { LoaderCircle, Save } from '@lucide/vue'
 
 interface SysState {
@@ -73,7 +79,19 @@ function textValue(key: string, field: string): string {
   return typeof value === 'string' ? value : ''
 }
 
-const credInputEl = ref<HTMLInputElement | HTMLInputElement[] | null>(null)
+const credInputEl = ref<InstanceType<typeof Input> | InstanceType<typeof Input>[] | null>(null)
+
+function boxClass(opts: { dirty: boolean; invalid: boolean; disabled: boolean }): string {
+  return [
+    'inline-flex h-9 items-center rounded-[9px] border px-2.5 transition-[border-color,box-shadow,background-color] duration-150',
+    opts.disabled ? 'pointer-events-none opacity-45' : 'hover:border-border-strong',
+    opts.invalid
+      ? 'border-err bg-input-surface focus-within:border-err focus-within:ring-[3px] focus-within:ring-err/15'
+      : opts.dirty
+        ? 'border-warn/55 bg-warn/5 focus-within:border-brand/75 focus-within:bg-secondary focus-within:ring-[3px] focus-within:ring-brand-soft'
+        : 'border-border bg-input-surface focus-within:border-brand/75 focus-within:bg-secondary focus-within:ring-[3px] focus-within:ring-brand-soft',
+  ].join(' ')
+}
 
 function clearErrors(key: string) {
   for (const name of Object.keys(sys.errors)) {
@@ -327,72 +345,77 @@ onMounted(() => {
 </script>
 
 <template>
-  <p v-if="sys.error" class="error sys-banner" role="alert">
+  <AlertBanner v-if="sys.error" tone="err">
     <span>{{ sys.error }}</span>
-    <button type="button" class="link" @click="loadSys">重新加载</button>
-  </p>
-  <div v-if="sys.loading && !sys.items.length" class="skeleton-list" aria-busy="true">
-    <div v-for="i in 4" :key="i" class="skeleton cfg-skeleton" />
+    <Button type="button" variant="link" size="inline" @click="loadSys">重新加载</Button>
+  </AlertBanner>
+
+  <div v-if="sys.loading && !sys.items.length" class="grid gap-2.5" aria-busy="true">
+    <Skeleton v-for="i in 4" :key="i" class="h-[148px] rounded-[14px]" />
   </div>
 
-  <div v-if="sys.items.length" class="cfg" :class="{ 'has-save-bar': sysDirtyCount > 0 }">
-    <section v-for="group in SYS_GROUPS" :key="group.id" class="card cfg-group">
-      <header class="cfg-head">
-        <h3>{{ group.title }}</h3>
-        <p>{{ group.desc }}</p>
+  <div v-if="sys.items.length" class="grid grid-cols-1 gap-3.5" :class="{ 'pb-16': sysDirtyCount > 0 }">
+    <Card v-for="group in SYS_GROUPS" :key="group.id" class="min-w-0 px-5 py-[18px] max-[760px]:p-4">
+      <header class="grid gap-1 pb-3.5">
+        <h3 class="m-0 text-[15px] leading-[1.3] font-semibold">{{ group.title }}</h3>
+        <p class="m-0 text-[12.5px] leading-normal text-muted-foreground">{{ group.desc }}</p>
       </header>
 
-      <div v-if="group.variant === 'ratelimit'" class="cfg-rl">
-        <div class="cfg-rl-head" aria-hidden="true">
+      <div v-if="group.variant === 'ratelimit'">
+        <div
+          aria-hidden="true"
+          class="grid grid-cols-[minmax(0,1fr)_56px_138px_138px] items-center gap-x-3 pb-2 text-[11px] font-medium tracking-[0.04em] text-muted-foreground max-[960px]:hidden"
+        >
           <span>作用域</span>
-          <span class="col-center">启用</span>
-          <span class="col-right">次数上限</span>
-          <span class="col-right">时间窗口</span>
+          <span class="text-center">启用</span>
+          <span class="text-right">次数上限</span>
+          <span class="text-right">时间窗口</span>
         </div>
+
         <div
           v-for="row in group.rows"
           :key="row.key"
-          class="cfg-rl-item"
-          :class="{
-            'is-off': ratelimitOff(sys.draft[row.key]),
-            'is-dirty': rowDirty(row.key),
-          }"
+          class="border-t border-border py-3.5 last:pb-0.5"
         >
-          <div class="cfg-rl-row">
-            <div class="cfg-info">
-              <div class="cfg-title-line">
-                <strong>{{ row.title }}</strong>
-                <code>{{ row.key }}</code>
-                <span v-if="rowOverridden(row.key)" class="cfg-tag">已自定义</span>
-                <span v-else-if="sys.resets.includes(row.key)" class="cfg-tag is-reset">待恢复默认</span>
+          <div class="grid grid-cols-[minmax(0,1fr)_56px_138px_138px] items-center gap-x-3 gap-y-2.5 max-[960px]:grid-cols-[auto_142px_142px] max-[960px]:justify-between max-[760px]:grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)] max-[760px]:gap-2.5">
+            <div class="grid min-w-0 gap-1 max-[960px]:col-span-full">
+              <div class="flex flex-wrap items-center gap-2">
+                <strong class="text-[13.5px] font-semibold text-foreground">{{ row.title }}</strong>
+                <code class="rounded-[5px] border border-border bg-secondary px-1.5 py-px font-mono text-[11px] text-muted-foreground">{{ row.key }}</code>
+                <Badge v-if="rowOverridden(row.key)" variant="brand">已自定义</Badge>
+                <Badge v-else-if="sys.resets.includes(row.key)" variant="warn">待恢复默认</Badge>
               </div>
-              <p class="cfg-desc-line">
+              <p class="m-0 flex flex-wrap items-baseline gap-x-2.5 gap-y-1 text-xs leading-relaxed text-muted-foreground">
                 <span>{{ row.desc }}</span>
-                <span class="cfg-meta">
+                <span class="inline-flex items-baseline gap-1.5 text-[11.5px] opacity-90">
                   默认 {{ defaultSummary(row.key) }}
-                  <button
+                  <Button
                     v-if="rowOverridden(row.key)"
                     type="button"
-                    class="link cfg-reset-btn"
+                    variant="link"
+                    size="inline"
+                    class="text-[11.5px]"
                     :disabled="busy"
                     @click="resetSysKey(row.key)"
                   >
                     恢复默认
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     v-else-if="sys.resets.includes(row.key)"
                     type="button"
-                    class="link cfg-reset-btn"
+                    variant="link"
+                    size="inline"
+                    class="text-[11.5px]"
                     :disabled="busy"
                     @click="undoReset(row.key)"
                   >
                     撤销
-                  </button>
+                  </Button>
                 </span>
               </p>
             </div>
 
-            <div class="cfg-rl-toggle">
+            <div class="flex justify-center max-[960px]:mr-auto max-[960px]:justify-start">
               <ToggleSwitch
                 :model-value="!ratelimitOff(sys.draft[row.key])"
                 :aria-label="row.title + '限流'"
@@ -402,100 +425,106 @@ onMounted(() => {
             </div>
 
             <label
-              class="cfg-box cfg-rl-limit"
-              :class="{
-                dirty: !ratelimitOff(sys.draft[row.key]) && fieldDirty(row.key, 'limit'),
-                invalid: Boolean(fieldError(row.key, 'limit')),
-                disabled: busy || ratelimitOff(sys.draft[row.key]),
-              }"
+              :class="[
+                boxClass({
+                  dirty: !ratelimitOff(sys.draft[row.key]) && fieldDirty(row.key, 'limit'),
+                  invalid: Boolean(fieldError(row.key, 'limit')),
+                  disabled: busy || ratelimitOff(sys.draft[row.key]),
+                }),
+                'w-full max-[960px]:w-[142px] max-[760px]:w-full',
+              ]"
             >
-              <span class="cfg-box-prefix rl-mobile-prefix">上限</span>
+              <span class="mr-1.5 hidden text-[11px] whitespace-nowrap text-muted-foreground select-none max-[960px]:inline">上限</span>
               <input
                 type="number"
                 min="0"
                 step="1"
                 inputmode="numeric"
+                class="w-full min-w-0 flex-1 bg-transparent text-right text-[13px] text-foreground tabular-nums outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                 :value="textValue(row.key, 'limit')"
                 :aria-label="row.title + '次数上限'"
                 :aria-invalid="Boolean(fieldError(row.key, 'limit'))"
                 :disabled="busy || ratelimitOff(sys.draft[row.key])"
                 @input="onSysInput(row.key, 'limit', $event)"
                 @keydown.enter.prevent="saveSys"
-              />
-              <span class="cfg-box-unit">{{ fieldUnit(row.key, 'limit') }}</span>
+              >
+              <span class="ml-1.5 text-[11.5px] whitespace-nowrap text-muted-foreground select-none">{{ fieldUnit(row.key, "limit") }}</span>
             </label>
 
             <label
-              class="cfg-box cfg-rl-window"
-              :class="{
-                dirty: !ratelimitOff(sys.draft[row.key]) && fieldDirty(row.key, 'window_sec'),
-                invalid: Boolean(fieldError(row.key, 'window_sec')),
-                disabled: busy || ratelimitOff(sys.draft[row.key]),
-              }"
+              :class="[
+                boxClass({
+                  dirty: !ratelimitOff(sys.draft[row.key]) && fieldDirty(row.key, 'window_sec'),
+                  invalid: Boolean(fieldError(row.key, 'window_sec')),
+                  disabled: busy || ratelimitOff(sys.draft[row.key]),
+                }),
+                'w-full max-[960px]:w-[142px] max-[760px]:w-full',
+              ]"
             >
-              <span class="cfg-box-prefix rl-mobile-prefix">窗口</span>
+              <span class="mr-1.5 hidden text-[11px] whitespace-nowrap text-muted-foreground select-none max-[960px]:inline">窗口</span>
               <input
                 type="number"
                 min="1"
                 step="1"
                 inputmode="numeric"
+                class="w-full min-w-0 flex-1 bg-transparent text-right text-[13px] text-foreground tabular-nums outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                 :value="textValue(row.key, 'window_sec')"
                 :aria-label="row.title + '时间窗口'"
                 :aria-invalid="Boolean(fieldError(row.key, 'window_sec'))"
                 :disabled="busy || ratelimitOff(sys.draft[row.key])"
                 @input="onSysInput(row.key, 'window_sec', $event)"
                 @keydown.enter.prevent="saveSys"
-              />
-              <span class="cfg-box-unit">{{ fieldUnit(row.key, 'window_sec') }}</span>
+              >
+              <span class="ml-1.5 text-[11.5px] whitespace-nowrap text-muted-foreground select-none">{{ fieldUnit(row.key, "window_sec") }}</span>
             </label>
           </div>
 
-          <div v-if="rowErrors(row.key).length" class="cfg-row-errors" role="alert">
-            <p v-for="msg in rowErrors(row.key)" :key="msg" class="cfg-err">{{ msg }}</p>
+          <div v-if="rowErrors(row.key).length" class="mt-2 grid justify-items-end gap-1 max-[760px]:justify-items-start" role="alert">
+            <p v-for="msg in rowErrors(row.key)" :key="msg" class="m-0 text-xs text-err">{{ msg }}</p>
           </div>
         </div>
       </div>
 
-      <div v-else-if="group.variant === 'credential'" class="cfg-cred">
-        <div class="cfg-row">
-          <div class="cfg-info">
-            <div class="cfg-title-line">
-              <strong>{{ group.rows[0].title }}</strong>
-              <code>{{ group.rows[0].key }}</code>
+      <div v-else-if="group.variant === 'credential'" class="border-t border-border py-3.5 last:pb-0.5">
+        <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-8 gap-y-3 max-[760px]:grid-cols-1">
+          <div class="grid min-w-0 gap-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <strong class="text-[13.5px] font-semibold">{{ group.rows[0].title }}</strong>
+              <code class="rounded-[5px] border border-border bg-secondary px-1.5 py-px font-mono text-[11px] text-muted-foreground">{{ group.rows[0].key }}</code>
             </div>
-            <p class="cfg-desc-line">
+            <p class="m-0 flex flex-wrap items-baseline gap-x-2.5 gap-y-1 text-xs leading-relaxed text-muted-foreground">
               <span>{{ group.rows[0].desc }}</span>
-              <span v-if="itemOf('extractor.bilibili')?.updatedAt" class="cfg-meta">
-                更新于 {{ fmtDay(itemOf('extractor.bilibili')?.updatedAt) }}
+              <span v-if="itemOf('extractor.bilibili')?.updatedAt" class="text-[11.5px] opacity-90">
+                更新于 {{ fmtDay(itemOf("extractor.bilibili")?.updatedAt) }}
               </span>
             </p>
           </div>
-          <div class="cfg-ctl">
-            <div class="cfg-ctl-line">
-              <span class="badge" :class="{ ok: credentialConfigured(itemOf('extractor.bilibili')) }">
-                {{ credentialConfigured(itemOf('extractor.bilibili')) ? '已配置' : '未配置' }}
-              </span>
-              <button v-if="!sys.credEditing" type="button" :disabled="busy" @click="startCredential">
-                {{ credentialConfigured(itemOf('extractor.bilibili')) ? '更新凭据' : '设置凭据' }}
-              </button>
-              <button
-                v-if="!sys.credEditing && credentialConfigured(itemOf('extractor.bilibili'))"
-                type="button"
-                class="danger"
-                :disabled="busy"
-                @click="clearCredential"
-              >
-                清除
-              </button>
-            </div>
+
+          <div class="flex flex-wrap items-center justify-end gap-2 max-[760px]:justify-start">
+            <Badge :variant="credentialConfigured(itemOf('extractor.bilibili')) ? 'ok' : 'default'">
+              {{ credentialConfigured(itemOf("extractor.bilibili")) ? "已配置" : "未配置" }}
+            </Badge>
+            <Button v-if="!sys.credEditing" type="button" variant="outline" size="sm" :disabled="busy" @click="startCredential">
+              {{ credentialConfigured(itemOf("extractor.bilibili")) ? "更新凭据" : "设置凭据" }}
+            </Button>
+            <Button
+              v-if="!sys.credEditing && credentialConfigured(itemOf('extractor.bilibili'))"
+              type="button"
+              variant="danger-outline"
+              size="sm"
+              :disabled="busy"
+              @click="clearCredential"
+            >
+              清除
+            </Button>
           </div>
         </div>
 
-        <form v-if="sys.credEditing" class="cfg-cred-drawer" @submit.prevent="saveCredential">
-          <input
+        <form v-if="sys.credEditing" class="mt-3 flex items-center gap-2.5 max-[760px]:flex-wrap" @submit.prevent="saveCredential">
+          <Input
             ref="credInputEl"
             v-model="sys.credValue"
-            class="cfg-secret-input"
+            class="min-w-0 flex-1 font-mono text-xs max-[760px]:basis-full"
             type="password"
             autocomplete="new-password"
             placeholder="粘贴新的 Bilibili SESSDATA 值（回车保存，Esc 取消）"
@@ -503,374 +532,142 @@ onMounted(() => {
             :disabled="sys.saving"
             @keydown.esc.prevent="cancelCredential"
           />
-          <div class="cfg-cred-actions">
-            <button type="button" :disabled="sys.saving" @click="cancelCredential">取消</button>
-            <button type="submit" class="primary" :disabled="sys.saving || !sys.credValue.trim()">
-              {{ sys.saving ? '保存中…' : '保存凭据' }}
-            </button>
+          <div class="flex items-center gap-2 max-[760px]:w-full max-[760px]:justify-end">
+            <Button type="button" variant="outline" size="sm" :disabled="sys.saving" @click="cancelCredential">取消</Button>
+            <Button type="submit" size="sm" :disabled="sys.saving || !sys.credValue.trim()">
+              {{ sys.saving ? "保存中…" : "保存凭据" }}
+            </Button>
           </div>
         </form>
-        <div v-if="rowError('extractor.bilibili')" class="cfg-row-errors" role="alert">
-          <p class="cfg-err">{{ rowError('extractor.bilibili') }}</p>
+
+        <div v-if="rowError('extractor.bilibili')" class="mt-2 grid justify-items-end gap-1 max-[760px]:justify-items-start" role="alert">
+          <p class="m-0 text-xs text-err">{{ rowError("extractor.bilibili") }}</p>
         </div>
       </div>
 
-      <div v-else class="cfg-list">
+      <div v-else>
         <div
           v-for="row in group.rows"
           :key="row.key"
-          class="cfg-item"
-          :class="{ 'is-dirty': rowDirty(row.key) }"
+          class="border-t border-border py-3.5 last:pb-0.5"
         >
-          <div class="cfg-row">
-            <div class="cfg-info">
-              <div class="cfg-title-line">
-                <strong>{{ row.title }}</strong>
-                <code>{{ row.key }}</code>
-                <span v-if="rowOverridden(row.key)" class="cfg-tag">已自定义</span>
-                <span v-else-if="sys.resets.includes(row.key)" class="cfg-tag is-reset">待恢复默认</span>
+          <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-8 gap-y-3 max-[760px]:grid-cols-1">
+            <div class="grid min-w-0 gap-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <strong class="text-[13.5px] font-semibold">{{ row.title }}</strong>
+                <code class="rounded-[5px] border border-border bg-secondary px-1.5 py-px font-mono text-[11px] text-muted-foreground">{{ row.key }}</code>
+                <Badge v-if="rowOverridden(row.key)" variant="brand">已自定义</Badge>
+                <Badge v-else-if="sys.resets.includes(row.key)" variant="warn">待恢复默认</Badge>
               </div>
-              <p class="cfg-desc-line">
+              <p class="m-0 flex flex-wrap items-baseline gap-x-2.5 gap-y-1 text-xs leading-relaxed text-muted-foreground">
                 <span>{{ row.desc }}</span>
-                <span class="cfg-meta">
+                <span class="inline-flex items-baseline gap-1.5 text-[11.5px] opacity-90">
                   默认 {{ defaultSummary(row.key) }}
-                  <button
+                  <Button
                     v-if="rowOverridden(row.key)"
                     type="button"
-                    class="link cfg-reset-btn"
+                    variant="link"
+                    size="inline"
+                    class="text-[11.5px]"
                     :disabled="busy"
                     @click="resetSysKey(row.key)"
                   >
                     恢复默认
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     v-else-if="sys.resets.includes(row.key)"
                     type="button"
-                    class="link cfg-reset-btn"
+                    variant="link"
+                    size="inline"
+                    class="text-[11.5px]"
                     :disabled="busy"
                     @click="undoReset(row.key)"
                   >
                     撤销
-                  </button>
+                  </Button>
                 </span>
               </p>
             </div>
 
-            <div class="cfg-ctl">
-              <div class="cfg-ctl-line">
-                <template v-for="f in specOfKey(row.key)" :key="f.name">
-                  <div v-if="f.type === 'bool'" class="cfg-switch-wrap">
-                    <span class="cfg-switch-state" :class="{ on: Boolean(sys.draft[row.key]?.[f.name]) }">
-                      {{ sys.draft[row.key]?.[f.name] ? '已开启' : '已关闭' }}
-                    </span>
-                    <ToggleSwitch
-                      :model-value="Boolean(sys.draft[row.key]?.[f.name])"
-                      :aria-label="row.title"
-                      :disabled="busy"
-                      @update:model-value="setSysValue(row.key, f.name, $event)"
-                    />
-                  </div>
+            <div class="flex flex-wrap items-center justify-end gap-2 max-[760px]:justify-start">
+              <template v-for="f in specOfKey(row.key)" :key="f.name">
+                <div v-if="f.type === 'bool'" class="inline-flex items-center gap-2.5">
+                  <span
+                    class="text-xs font-medium"
+                    :class="sys.draft[row.key]?.[f.name] ? 'text-brand' : 'text-muted-foreground'"
+                  >
+                    {{ sys.draft[row.key]?.[f.name] ? "已开启" : "已关闭" }}
+                  </span>
+                  <ToggleSwitch
+                    :model-value="Boolean(sys.draft[row.key]?.[f.name])"
+                    :aria-label="row.title"
+                    :disabled="busy"
+                    @update:model-value="setSysValue(row.key, f.name, $event)"
+                  />
+                </div>
 
-                  <label
-                    v-else
-                    class="cfg-box"
-                    :class="{
-                      'is-pair': specOfKey(row.key).length > 1,
+                <label
+                  v-else
+                  :class="[
+                    boxClass({
                       dirty: fieldDirty(row.key, f.name),
                       invalid: Boolean(fieldError(row.key, f.name)),
                       disabled: busy,
-                    }"
+                    }),
+                    specOfKey(row.key).length > 1 ? 'w-[146px]' : 'w-[138px]',
+                  ]"
+                >
+                  <span v-if="specOfKey(row.key).length > 1" class="mr-1.5 text-[11.5px] whitespace-nowrap text-muted-foreground select-none">
+                    {{ inlineLabel(row.key, f.name) }}
+                  </span>
+                  <input
+                    type="number"
+                    :min="f.min"
+                    :max="f.max"
+                    :step="f.step"
+                    inputmode="numeric"
+                    class="w-full min-w-0 flex-1 bg-transparent text-right text-[13px] text-foreground tabular-nums outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                    :value="textValue(row.key, f.name)"
+                    :aria-label="fieldLabel(row.key, f.name)"
+                    :aria-invalid="Boolean(fieldError(row.key, f.name))"
+                    :disabled="busy"
+                    @input="onSysInput(row.key, f.name, $event)"
+                    @keydown.enter.prevent="saveSys"
                   >
-                    <span v-if="specOfKey(row.key).length > 1" class="cfg-box-prefix">
-                      {{ inlineLabel(row.key, f.name) }}
-                    </span>
-                    <input
-                      type="number"
-                      :min="f.min"
-                      :max="f.max"
-                      :step="f.step"
-                      inputmode="numeric"
-                      :value="textValue(row.key, f.name)"
-                      :aria-label="fieldLabel(row.key, f.name)"
-                      :aria-invalid="Boolean(fieldError(row.key, f.name))"
-                      :disabled="busy"
-                      @input="onSysInput(row.key, f.name, $event)"
-                      @keydown.enter.prevent="saveSys"
-                    />
-                    <span v-if="fieldUnit(row.key, f.name)" class="cfg-box-unit">
-                      {{ fieldUnit(row.key, f.name) }}
-                    </span>
-                  </label>
-                </template>
-              </div>
+                  <span v-if="fieldUnit(row.key, f.name)" class="ml-1.5 text-[11.5px] whitespace-nowrap text-muted-foreground select-none">
+                    {{ fieldUnit(row.key, f.name) }}
+                  </span>
+                </label>
+              </template>
             </div>
           </div>
 
-          <div v-if="rowErrors(row.key).length" class="cfg-row-errors" role="alert">
-            <p v-for="msg in rowErrors(row.key)" :key="msg" class="cfg-err">{{ msg }}</p>
+          <div v-if="rowErrors(row.key).length" class="mt-2 grid justify-items-end gap-1 max-[760px]:justify-items-start" role="alert">
+            <p v-for="msg in rowErrors(row.key)" :key="msg" class="m-0 text-xs text-err">{{ msg }}</p>
           </div>
         </div>
       </div>
-    </section>
+    </Card>
 
-    <div v-if="sysDirtyCount" class="save-dock">
-      <div class="save-bar" role="region" aria-label="未保存的配置修改">
-        <span class="save-count">
-          <i class="save-dot" aria-hidden="true" />
+    <div v-if="sysDirtyCount" class="pointer-events-none sticky bottom-4 z-30 flex justify-center pt-1">
+      <div
+        role="region"
+        aria-label="未保存的配置修改"
+        class="pointer-events-auto flex flex-wrap items-center justify-between gap-4 rounded-[12px] border border-brand/40 bg-[image:var(--banner-bg)] py-2 pr-2.5 pl-4 shadow-[var(--modal-shadow)] backdrop-blur-[14px] max-[760px]:w-full max-[760px]:gap-2.5"
+      >
+        <span class="inline-flex items-center gap-2 text-[13px] text-foreground">
+          <i class="size-2 rounded-full bg-warn shadow-[0_0_0_3px_color-mix(in_oklab,var(--warn)_22%,transparent)]" aria-hidden="true" />
           <strong>{{ sysDirtyCount }}</strong> 项配置待保存
         </span>
-        <div class="save-actions">
-          <button type="button" class="ghost" :disabled="sys.saving" @click="discard">放弃修改</button>
-          <button type="button" class="primary" :disabled="sys.saving" @click="saveSys">
-            <LoaderCircle v-if="sys.saving" class="spin" :size="14" />
+        <div class="flex items-center gap-2">
+          <Button type="button" variant="ghost" size="sm" :disabled="sys.saving" @click="discard">放弃修改</Button>
+          <Button type="button" size="sm" :disabled="sys.saving" @click="saveSys">
+            <LoaderCircle v-if="sys.saving" class="animate-spin" :size="14" />
             <Save v-else :size="14" />
-            {{ sys.saving ? '保存中…' : '保存更改' }}
-          </button>
+            {{ sys.saving ? "保存中…" : "保存更改" }}
+          </Button>
         </div>
       </div>
     </div>
   </div>
 </template>
-
-<style scoped>
-.link { background: none; border: none; color: var(--accent); cursor: pointer; padding: 0 4px; }
-.skeleton-list { display: grid; gap: 8px; }
-/* Settings groups: two-column rows (copy + metadata on the left, right-anchored
-   unified control shells on the right) so controls never float in mid-card with
-   dead whitespace to their right, and every card shares one right edge. */
-.sys-banner {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  margin: 0; padding: 10px 14px; border-radius: 10px;
-  border: 1px solid rgba(255, 122, 138, .28); background: rgba(255, 122, 138, .08);
-  font-size: 13px;
-}
-.cfg-skeleton { height: 148px; border-radius: 14px; }
-.cfg { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
-.cfg.has-save-bar { padding-bottom: 64px; }
-.cfg-group { min-width: 0; padding: 18px 20px; }
-.cfg-head { display: grid; gap: 4px; padding-bottom: 14px; }
-.cfg-head h3 { margin: 0; font-size: 15px; font-weight: 650; line-height: 1.3; }
-.cfg-head p { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
-
-.cfg-item,
-.cfg-rl-item,
-.cfg-cred {
-  border-top: 1px solid var(--line);
-  padding: 14px 0;
-}
-.cfg-list > .cfg-item:last-child,
-.cfg-rl > .cfg-rl-item:last-child,
-.cfg-group > .cfg-cred:last-child {
-  padding-bottom: 2px;
-}
-
-.cfg-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 12px 32px;
-  align-items: center;
-}
-
-.cfg-info { display: grid; gap: 4px; min-width: 0; }
-.cfg-title-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
-.cfg-title-line strong { font-size: 13.5px; font-weight: 600; line-height: 1.35; color: var(--text); }
-.cfg-item.is-dirty .cfg-title-line strong::after,
-.cfg-rl-item.is-dirty .cfg-title-line strong::after {
-  content: ''; display: inline-block; width: 6px; height: 6px; margin-left: 6px;
-  border-radius: 50%; background: var(--accent); vertical-align: 2px;
-}
-.cfg-title-line code {
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-size: 11.5px; line-height: 1.3; color: var(--muted); opacity: .78;
-}
-.cfg-tag {
-  display: inline-flex; align-items: center; height: 20px; padding: 0 7px;
-  border-radius: 999px; font-size: 11px; font-weight: 500;
-  color: var(--accent); background: var(--accent-soft);
-  border: 1px solid rgba(124, 150, 255, .24);
-}
-.cfg-tag.is-reset {
-  color: var(--warn); background: rgba(242, 193, 92, .1);
-  border-color: rgba(242, 193, 92, .3);
-}
-
-.cfg-desc-line {
-  margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--muted);
-  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px;
-}
-.cfg-meta {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 1px 7px; border-radius: 6px;
-  background: var(--chip-bg); border: 1px solid var(--line);
-  font-size: 11.5px; line-height: 1.45; color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-.cfg-reset-btn { font-size: 12px; padding: 0; line-height: inherit; }
-
-.cfg-ctl { display: flex; justify-content: flex-end; min-width: 0; }
-.cfg-ctl-line { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 10px; }
-
-/* Unified 36px composite numeric input shell: prefix, tabular right-aligned
-   number without browser spin arrows, and unit suffix share one border & focus ring. */
-.cfg-box {
-  display: inline-flex; align-items: center; gap: 6px;
-  height: var(--ctl-h); width: 124px; padding: 0 11px;
-  border: 1px solid var(--line); border-radius: var(--ctl-radius);
-  background: var(--input-bg);
-  cursor: text;
-  transition: border-color .16s ease, box-shadow .16s ease, background .16s ease, opacity .16s ease;
-}
-.cfg-box.is-pair { width: 142px; }
-.cfg-box:hover:not(.disabled) { border-color: var(--line-strong); }
-.cfg-box:focus-within:not(.disabled) {
-  border-color: rgba(124, 150, 255, .72);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-  background: var(--panel-2);
-}
-.cfg-box.dirty:not(.disabled) {
-  border-color: rgba(124, 150, 255, .62);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
-/* Invalid wins over dirty and focus so rings never stack two colours. */
-.cfg-box.invalid,
-.cfg-box.invalid.dirty,
-.cfg-box.invalid:focus-within {
-  border-color: rgba(255, 122, 138, .68);
-  box-shadow: 0 0 0 3px rgba(255, 122, 138, .14);
-}
-.cfg-box.disabled { opacity: .48; cursor: not-allowed; background: var(--panel-2); }
-
-.cfg-box input {
-  flex: 1 1 auto; min-width: 0; width: 100%; height: 100%;
-  padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none;
-  text-align: right; font-size: 13.5px; font-weight: 500; color: var(--text);
-  font-variant-numeric: tabular-nums;
-  appearance: textfield; -moz-appearance: textfield;
-}
-.cfg-box input:hover,
-.cfg-box input:focus { border: 0; box-shadow: none; background: transparent; outline: none; }
-.cfg-box input:disabled { opacity: 1; cursor: not-allowed; }
-.cfg-box input::-webkit-outer-spin-button,
-.cfg-box input::-webkit-inner-spin-button {
-  -webkit-appearance: none; margin: 0;
-}
-.cfg-box-prefix,
-.cfg-box-unit {
-  flex: 0 0 auto; font-size: 12px; color: var(--muted); user-select: none; white-space: nowrap;
-}
-.rl-mobile-prefix { display: none; }
-
-.cfg-switch-wrap {
-  display: inline-flex; align-items: center; gap: 10px;
-  min-height: var(--ctl-h);
-}
-.cfg-switch-state { font-size: 12.5px; color: var(--muted); user-select: none; }
-.cfg-switch-state.on { color: var(--text); font-weight: 500; }
-
-/* Ratelimit grid shares the exact same card edges, typography, and .cfg-box
-   control shells; its right-most column sits flush with the card edge. */
-.cfg-rl-head,
-.cfg-rl-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 56px 124px 124px;
-  gap: 16px;
-  align-items: center;
-}
-.cfg-rl-head {
-  padding: 8px 0 10px;
-  border-top: 1px solid var(--line);
-  font-size: 11.5px; font-weight: 500; color: var(--muted);
-}
-.cfg-rl-head .col-center { text-align: center; }
-.cfg-rl-head .col-right { text-align: right; padding-right: 2px; }
-.cfg-rl-toggle { display: flex; justify-content: center; align-items: center; min-height: var(--ctl-h); }
-.cfg-rl-limit,
-.cfg-rl-window { justify-self: end; }
-.cfg-rl-item.is-off .cfg-info { opacity: .66; }
-
-/* Row-level validation messages sit directly beneath the offending control. */
-.cfg-row-errors {
-  display: grid; gap: 3px; justify-items: end; margin-top: 6px;
-}
-.cfg-err { margin: 0; font-size: 12px; line-height: 1.4; color: var(--err); }
-
-/* Credential drawer expands cleanly beneath the row across the full card width. */
-.cfg-cred-drawer {
-  display: flex; align-items: center; gap: 8px;
-  margin-top: 12px; padding: 10px 12px;
-  border: 1px solid var(--line); border-radius: 10px;
-  background: var(--panel-2);
-}
-.cfg-secret-input { flex: 1 1 auto; min-width: 0; }
-.cfg-cred-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
-
-/* Centered floating capsule bar: compact enough not to wall off the page, while
-   .cfg.has-save-bar reserves bottom clearance so the last card is never covered. */
-.save-dock {
-  position: sticky; bottom: 18px; z-index: 20;
-  display: flex; justify-content: center;
-  pointer-events: none;
-}
-.save-bar {
-  pointer-events: auto;
-  display: flex; align-items: center; justify-content: space-between; gap: 20px;
-  width: min(500px, 100%);
-  padding: 8px 10px 8px 16px;
-  border: 1px solid var(--line-strong); border-radius: 13px;
-  background: var(--panel-glass);
-  backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, .24);
-}
-.save-count {
-  display: inline-flex; align-items: center; gap: 8px;
-  font-size: 13px; color: var(--muted); white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-.save-count strong { color: var(--text); font-weight: 650; }
-.save-dot {
-  width: 7px; height: 7px; border-radius: 50%;
-  background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft);
-}
-.save-actions { display: flex; align-items: center; gap: 8px; }
-code { color: var(--muted); }
-.error { color: var(--err); }
-.danger { border-color: rgba(226, 86, 79, .55); color: var(--err); }
-
-@media (max-width: 960px) {
-  .cfg-rl-head { display: none; }
-  .cfg-rl-row {
-    grid-template-columns: auto 142px 142px;
-    grid-template-areas:
-      'info info info'
-      'toggle limit window';
-    justify-content: space-between;
-    row-gap: 10px;
-  }
-  .cfg-rl-row .cfg-info { grid-area: info; }
-  .cfg-rl-toggle { grid-area: toggle; justify-content: flex-start; margin-right: auto; }
-  .cfg-rl-limit { grid-area: limit; width: 142px; }
-  .cfg-rl-window { grid-area: window; width: 142px; }
-  .rl-mobile-prefix { display: inline; }
-}
-
-@media (max-width: 760px) {
-  .cfg-group { padding: 16px; }
-  .cfg-row {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 10px;
-  }
-  .cfg-ctl { justify-content: flex-start; }
-  .cfg-ctl-line { justify-content: flex-start; }
-  .cfg-row-errors { justify-items: start; }
-  .cfg-rl-row {
-    grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
-    gap: 10px;
-  }
-  .cfg-rl-limit,
-  .cfg-rl-window { width: 100%; justify-self: stretch; }
-  .cfg-cred-drawer { flex-wrap: wrap; }
-  .cfg-secret-input { flex-basis: 100%; }
-  .cfg-cred-actions { width: 100%; justify-content: flex-end; }
-  .save-bar { width: 100%; gap: 10px; padding: 8px 10px 8px 12px; }
-}
-</style>

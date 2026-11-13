@@ -226,8 +226,8 @@ npm run preview   # http://127.0.0.1:4173，同样代理 /api
 生产部署时把 `dist/` 交给任意静态服务器，并把 `/api` 反代到 Go 的 `:8090`（会话 Cookie 与 SSE 都要求同源；仓库里没有内置的 nginx 配置）。
 
 - 路由用 vue-router（history 模式，`@` 指向 `src`）。
-- 样式分两层：`src/style.css` 是应用自己的令牌与视图样式；`src/ui.css` 只给 shadcn-vue 组件引入 Tailwind 工具类，并**不引入 preflight**（否则会重置现有按钮、标题与列表），同时把 `background/foreground/primary/border` 等角色色映射到既有令牌。
-- 通用控件来自 shadcn-vue，源码在 `src/components/ui/`（dialog、button、input、sonner），需要改样式时直接改这些文件。
+- 样式统一采用 Tailwind CSS 4 + shadcn-vue：`src/ui.css` 定义亮/暗双主题设计令牌并经 `@theme inline` 映射为语义工具类（含标准 Preflight 重置），视图与业务组件全部使用 Tailwind 工具类与 `shadcn-vue` 原语，不再维护独立的 `<style scoped>` 样式表。
+- 基础 UI 原语源码位于 `src/components/ui/`（button、input、textarea、native-select、switch、checkbox、badge、card、dialog、sheet、skeleton、sonner），需要调整全局控件质感时直接修改对应组件。
 
 ADMIN 登录后侧栏出现「管理」入口（`/admin`），可维护用户、AI 模型配置与运行配置；封面通过带会话 Cookie 的 `GET /api/v1/videos/{id}/cover` 读取，`<img>` 不需要额外的 Bearer 头。
 

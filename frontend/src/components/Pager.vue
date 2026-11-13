@@ -1,53 +1,51 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { ChevronLeft, ChevronRight } from '@lucide/vue'
-import { pagerSlots } from '../pagerSlots'
+import { computed } from "vue"
+import { ChevronLeft, ChevronRight } from "@lucide/vue"
+import { pagerSlots } from "../pagerSlots"
+import { Button } from "./ui/button"
 
 const props = withDefaults(defineProps<{ page: number; pageCount: number; disabled?: boolean; summary?: string }>(), {
   disabled: false,
-  summary: '',
+  summary: "",
 })
 const emit = defineEmits<{ change: [page: number] }>()
 
-// First/last page plus the current page and its neighbours; see pagerSlots for
-// how the gaps collapse into an ellipsis.
 const slots = computed<(number | null)[]>(() => pagerSlots(props.page, props.pageCount))
 
 function go(target: number) {
   if (props.disabled || target === props.page || target < 1 || target > props.pageCount) return
-  emit('change', target)
+  emit("change", target)
 }
 </script>
 
 <template>
-  <nav class="pager" aria-label="翻页">
-    <button type="button" class="step" :disabled="disabled || page <= 1" @click="go(page - 1)">
+  <nav class="mt-2 flex flex-wrap items-center justify-center gap-1.5" aria-label="翻页">
+    <Button type="button" variant="outline" class="min-w-[92px]" :disabled="disabled || page <= 1" @click="go(page - 1)">
       <ChevronLeft :size="14" />上一页
-    </button>
+    </Button>
     <template v-for="(n, i) in slots" :key="i">
-      <span v-if="n === null" class="gap">…</span>
-      <button
+      <span v-if="n === null" class="px-0.5 text-muted-foreground">…</span>
+      <Button
         v-else
         type="button"
-        class="num"
-        :class="{ active: n === page }"
+        variant="outline"
+        class="min-w-[34px] px-2.5 tabular-nums"
+        :class="n === page ? 'border-brand/45 bg-brand-soft bg-none font-semibold text-brand hover:border-brand/55 hover:bg-brand-soft hover:text-brand' : ''"
         :aria-current="n === page ? 'page' : undefined"
+        :disabled="disabled"
         @click="go(n)"
       >
         {{ n }}
-      </button>
+      </Button>
     </template>
-    <button type="button" class="step" :disabled="disabled || page >= pageCount" @click="go(page + 1)">
+    <Button type="button" variant="outline" class="min-w-[92px]" :disabled="disabled || page >= pageCount" @click="go(page + 1)">
       下一页<ChevronRight :size="14" />
-    </button>
-    <span v-if="summary" class="count-pill">{{ summary }}</span>
+    </Button>
+    <span
+      v-if="summary"
+      class="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-card px-2.5 text-xs text-muted-foreground tabular-nums"
+    >
+      {{ summary }}
+    </span>
   </nav>
 </template>
-
-<style scoped>
-.pager { display: flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
-.step { min-width: 94px; }
-.num { min-width: 34px; padding: 0 9px; font-variant-numeric: tabular-nums; }
-.num.active { border-color: rgba(124, 150, 255, .45); background: var(--accent-soft); color: var(--accent); font-weight: 650; }
-.gap { color: var(--muted); padding: 0 2px; }
-</style>

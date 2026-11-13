@@ -1,24 +1,28 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { Archive, UserRound, Lock, Eye, EyeOff, LoaderCircle } from '@lucide/vue'
-import { api } from '../api'
-import { friendlyError } from '../errors'
+import { ref } from "vue"
+import { Archive, UserRound, Lock, Eye, EyeOff, LoaderCircle } from "@lucide/vue"
+import { api } from "../api"
+import { friendlyError } from "../errors"
+import AlertBanner from "../components/AlertBanner.vue"
+import { Button } from "../components/ui/button"
+import { Card } from "../components/ui/card"
+import { Input } from "../components/ui/input"
 
 defineProps<{ notice?: string }>()
 const emit = defineEmits<{ done: [] }>()
 
-const username = ref('admin')
-const password = ref('')
+const username = ref("admin")
+const password = ref("")
 const showPassword = ref(false)
-const error = ref('')
+const error = ref("")
 const busy = ref(false)
 
 async function submit() {
-  error.value = ''
+  error.value = ""
   busy.value = true
   try {
     await api.login(username.value, password.value)
-    emit('done')
+    emit("done")
   } catch (e) {
     error.value = friendlyError(e)
   } finally {
@@ -28,74 +32,59 @@ async function submit() {
 </script>
 
 <template>
-  <div class="wrap">
-    <form class="card login" @submit.prevent="submit">
-      <div class="login-brand">
-        <span class="login-mark"><Archive :size="24" :stroke-width="1.8" /></span>
+  <div class="relative grid min-h-screen place-items-center overflow-hidden p-6 before:pointer-events-none before:absolute before:-top-[260px] before:left-1/2 before:size-[640px] before:-translate-x-1/2 before:rounded-full before:bg-[radial-gradient(circle,rgba(91,124,250,.2),transparent_66%)] before:content-['']">
+    <Card as="form" class="relative z-10 grid w-[min(390px,100%)] gap-4 px-7 py-[30px]" @submit.prevent="submit">
+      <div class="mb-0.5 flex items-center gap-3">
+        <span class="grid size-12 flex-none place-items-center rounded-[13px] bg-[image:linear-gradient(145deg,#8aa2ff,#5b7cfa_58%,#4a63dc)] text-white shadow-[0_12px_30px_rgba(74,102,235,.32),inset_0_1px_0_rgba(255,255,255,.24)]">
+          <Archive :size="24" :stroke-width="1.8" />
+        </span>
         <div>
-          <h2>UpSeek</h2>
-          <p class="muted">视频归档与多模态检索工作台</p>
+          <h2 class="m-0 text-[23px] font-semibold tracking-[-0.02em]">UpSeek</h2>
+          <p class="m-0 text-xs leading-normal text-muted-foreground">视频归档与多模态检索工作台</p>
         </div>
       </div>
-      <p v-if="notice" class="notice" role="status">{{ notice }}</p>
-      <label>用户名
-        <span class="input-wrap">
-          <UserRound :size="15" />
-          <input v-model="username" name="username" autocomplete="username" autofocus placeholder="输入用户名" />
+
+      <AlertBanner v-if="notice" tone="warn" class="text-xs">{{ notice }}</AlertBanner>
+
+      <label class="grid gap-1.5 text-xs font-medium text-muted-foreground">
+        <span>用户名</span>
+        <span class="relative min-w-0">
+          <UserRound :size="15" class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground" />
+          <Input v-model="username" name="username" autocomplete="username" autofocus placeholder="输入用户名" class="pl-9" />
         </span>
       </label>
-      <label>
-        密码
-        <span class="input-wrap password-wrap">
-          <Lock :size="15" />
-          <input v-model="password" name="password" :type="showPassword ? 'text' : 'password'" autocomplete="current-password" placeholder="输入密码" />
-          <button type="button" class="secret-toggle" :aria-label="showPassword ? '隐藏密码' : '显示密码'" :aria-pressed="showPassword" @click="showPassword = !showPassword">
+
+      <label class="grid gap-1.5 text-xs font-medium text-muted-foreground">
+        <span>密码</span>
+        <span class="relative min-w-0">
+          <Lock :size="15" class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            v-model="password"
+            name="password"
+            :type="showPassword ? 'text' : 'password'"
+            autocomplete="current-password"
+            placeholder="输入密码"
+            class="pr-10 pl-9"
+          />
+          <button
+            type="button"
+            class="absolute top-1 right-1 bottom-1 grid w-[30px] place-items-center rounded-[7px] text-muted-foreground transition-colors outline-none hover:bg-brand-soft hover:text-foreground focus-visible:ring-[2px] focus-visible:ring-brand-soft"
+            :aria-label="showPassword ? '隐藏密码' : '显示密码'"
+            :aria-pressed="showPassword"
+            @click="showPassword = !showPassword"
+          >
             <EyeOff v-if="showPassword" :size="16" />
             <Eye v-else :size="16" />
           </button>
         </span>
       </label>
-      <p v-if="error" class="error" role="alert">{{ error }}</p>
-      <button class="primary login-submit" :disabled="busy">
-        <LoaderCircle v-if="busy" class="spin" :size="16" />
-        {{ busy ? '登录中…' : '登录' }}
-      </button>
-    </form>
+
+      <AlertBanner v-if="error" tone="err" class="text-[12.5px]">{{ error }}</AlertBanner>
+
+      <Button type="submit" class="mt-0.5 w-full text-[13.5px]" :disabled="busy">
+        <LoaderCircle v-if="busy" class="animate-spin" :size="16" />
+        {{ busy ? "登录中…" : "登录" }}
+      </Button>
+    </Card>
   </div>
 </template>
-
-<style scoped>
-.wrap {
-  position: relative; overflow: hidden; min-height: 100vh;
-  display: grid; place-items: center; padding: 24px; box-sizing: border-box;
-}
-.wrap::before {
-  content: ""; position: absolute; width: 640px; height: 640px; border-radius: 50%;
-  background: radial-gradient(circle, rgba(91, 124, 250, .2), transparent 66%);
-  top: -260px; left: 50%; transform: translateX(-50%); pointer-events: none;
-}
-.login { position: relative; z-index: 1; width: min(390px, 100%); display: grid; gap: 17px; padding: 30px 28px; }
-.login-brand { display: flex; align-items: center; gap: 12px; margin-bottom: 2px; }
-.login-mark {
-  display: grid; place-items: center; width: 48px; height: 48px; flex: 0 0 auto;
-  border-radius: 13px; color: #fff;
-  background: linear-gradient(145deg, #8aa2ff, #5b7cfa 58%, #4a63dc);
-  box-shadow: 0 12px 30px rgba(74, 102, 235, .32), inset 0 1px 0 rgba(255, 255, 255, .24);
-}
-.login h2 { margin: 0; font-size: 23px; letter-spacing: -.02em; }
-.login p { margin: 0; font-size: 12px; line-height: 1.5; }
-label { display: grid; gap: 7px; font-size: 12px; color: var(--muted); font-weight: 500; }
-.password-wrap > input { padding-right: 44px; }
-.password-wrap button.secret-toggle {
-  position: absolute; right: 4px; top: 4px; bottom: 4px;
-  display: grid; place-items: center; width: 30px; min-height: 0; height: auto;
-  padding: 0; border: 0; border-radius: 7px;
-  background: transparent; color: var(--muted); cursor: pointer;
-}
-.password-wrap button.secret-toggle:hover:not(:disabled) {
-  color: var(--text); background: var(--accent-soft);
-}
-.notice { color: var(--warn); font-size: 12px; }
-.error { color: var(--err); font-size: 12.5px; background: rgba(255, 122, 138, .07); border: 1px solid rgba(255, 122, 138, .18); border-radius: 9px; padding: 9px 11px; }
-.login-submit { height: var(--ctl-h); margin-top: 3px; font-size: 13.5px; }
-</style>

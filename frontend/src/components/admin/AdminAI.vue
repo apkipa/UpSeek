@@ -4,7 +4,15 @@ import { api, type AIConfigMap, type AIConfigName, type ProviderConfig } from '.
 import { friendlyError } from '../../errors'
 import { toast } from '../../toast'
 import { confirmDialog, promptDialog } from '../../dialog'
+import AlertBanner from '../AlertBanner.vue'
+import SegmentedBar from '../SegmentedBar.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
+import { Badge } from '../ui/badge'
+import { Button } from '../ui/button'
+import { Card } from '../ui/card'
+import { Input } from '../ui/input'
+import { NativeSelect } from '../ui/native-select'
+import { Textarea } from '../ui/textarea'
 import { PlugZap, Save } from '@lucide/vue'
 
 const aiNames: { key: AIConfigName; label: string; hint: string }[] = [
@@ -52,6 +60,9 @@ const ai = reactive<Record<AIConfigName, AIDraft>>({
   llm: { text: aiDefaults.llm, mode: 'form', form: null, savedText: '', saving: false, testing: false, loading: true, missing: false, error: '', notice: '' },
 })
 const aiError = ref('')
+// Kept out of template prop literals: @vue/language-core 3.3.14 rewrites "//"
+// inside component attributes into block comments (vuejs/language-tools#6240).
+const endpointPlaceholder = 'http://127.0.0.1:8102'
 
 function safeAI(text: string): ProviderConfig | null {
   try {
@@ -336,110 +347,159 @@ onMounted(() => {
 </script>
 
 <template>
-  <p v-if="aiError" class="error" role="alert">
-    {{ aiError }} <button class="link" @click="loadAI">重新加载</button>
-  </p>
+  <AlertBanner v-if="aiError" tone="err">
+    <span>{{ aiError }}</span>
+    <Button type="button" variant="link" size="inline" @click="loadAI">重新加载</Button>
+  </AlertBanner>
+
   <datalist id="ai-drivers">
-    <option value="local_python" />
-    <option value="openai_compat" />
-    <option value="bailian" />
-    <option value="stub" />
+    <option value="local_python"></option>
+    <option value="openai_compat"></option>
+    <option value="bailian"></option>
+    <option value="stub"></option>
   </datalist>
-  <section v-for="n in aiNames" :key="n.key" class="card">
-    <header class="sec-head">
-      <h3>{{ n.label }} <span class="muted small">{{ n.key }}</span></h3>
-      <span v-if="aiDirty(n.key)" class="badge warn">未保存</span>
-      <span v-else-if="ai[n.key].missing" class="badge">未配置 · 默认值</span>
-      <span v-else-if="ai[n.key].notice" class="ok small">{{ ai[n.key].notice }}</span>
+
+  <Card v-for="n in aiNames" :key="n.key" class="grid gap-3">
+    <header class="flex items-center justify-between gap-2.5">
+      <h3 class="m-0 text-base font-semibold">
+        {{ n.label }} <span class="ml-1 font-mono text-xs font-normal text-muted-foreground">{{ n.key }}</span>
+      </h3>
+      <Badge v-if="aiDirty(n.key)" variant="warn">未保存</Badge>
+      <Badge v-else-if="ai[n.key].missing">未配置 · 默认值</Badge>
+      <span v-else-if="ai[n.key].notice" class="text-xs text-ok">{{ ai[n.key].notice }}</span>
     </header>
-    <p class="muted small">{{ n.hint }} 凭据以 *** 返回，原样保存会复用旧值。</p>
-    <div v-if="aiModels(n.key).length" class="badges">
-      <span v-for="m in aiModels(n.key)" :key="m.name" class="badge">
+
+    <p class="m-0 text-xs text-muted-foreground">{{ n.hint }} 凭据以 *** 返回，原样保存会复用旧值。</p>
+
+    <div v-if="aiModels(n.key).length" class="flex flex-wrap gap-1.5">
+      <Badge v-for="m in aiModels(n.key)" :key="m.name">
         {{ m.name }} · {{ m.driver }}<template v-if="m.dim"> · {{ m.dim }}d</template><template v-if="m.model"> · {{ m.model }}</template>
-      </span>
+      </Badge>
     </div>
 
-    <div class="ai-toolbar">
-      <div class="seg">
-        <button type="button" :class="{ active: ai[n.key].mode === 'form' }" @click="setAIMode(n.key, 'form')">表单</button>
-        <button type="button" :class="{ active: ai[n.key].mode === 'json' }" @click="setAIMode(n.key, 'json')">JSON</button>
-      </div>
-      <button class="link" @click="formatAI(n.key)">格式化</button>
-      <button class="link" @click="resetAI(n.key)">恢复默认</button>
+    <div class="flex flex-wrap items-center gap-2.5">
+      <SegmentedBar>
+        <button
+          type="button"
+          class="inline-flex h-7 items-center justify-center rounded-[7px] border px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft"
+          :class="ai[n.key].mode === 'form'
+            ? 'border-brand/35 bg-brand-soft text-foreground'
+            : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
+          @click="setAIMode(n.key, 'form')"
+        >
+          表单
+        </button>
+        <button
+          type="button"
+          class="inline-flex h-7 items-center justify-center rounded-[7px] border px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft"
+          :class="ai[n.key].mode === 'json'
+            ? 'border-brand/35 bg-brand-soft text-foreground'
+            : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
+          @click="setAIMode(n.key, 'json')"
+        >
+          JSON
+        </button>
+      </SegmentedBar>
+      <Button type="button" variant="link" size="inline" class="text-xs" @click="formatAI(n.key)">格式化</Button>
+      <Button type="button" variant="link" size="inline" class="text-xs" @click="resetAI(n.key)">恢复默认</Button>
     </div>
 
-    <div v-if="ai[n.key].mode === 'form' && ai[n.key].form" class="ai-form">
-      <label class="field">启用模型
-        <select v-model="ai[n.key].form!.active_model" @change="syncAIForm(n.key)">
+    <div v-if="ai[n.key].mode === 'form' && ai[n.key].form" class="grid gap-2.5">
+      <label class="grid gap-1.5 text-xs text-muted-foreground">
+        <span>启用模型</span>
+        <NativeSelect v-model="ai[n.key].form!.active_model" @change="syncAIForm(n.key)">
           <option v-for="key in aiModelNames(n.key)" :key="key" :value="key">{{ key }}</option>
-        </select>
+        </NativeSelect>
       </label>
-      <div v-for="key in aiModelNames(n.key)" :key="key" class="model-card" :class="{ active: ai[n.key].form!.active_model === key }">
-        <header>
-          <strong>{{ key }}</strong>
-          <button class="link" @click="removeAIModel(n.key, key)">删除模型</button>
+
+      <div
+        v-for="modelKey in aiModelNames(n.key)"
+        :key="modelKey"
+        class="grid gap-2.5 rounded-[10px] border p-3 transition-colors"
+        :class="ai[n.key].form!.active_model === modelKey ? 'border-brand/45 bg-secondary/45' : 'border-border bg-secondary/20'"
+      >
+        <header class="flex items-center justify-between gap-2.5">
+          <strong class="font-mono text-xs font-semibold">{{ modelKey }}</strong>
+          <Button type="button" variant="link" size="inline" class="text-xs text-err hover:text-err" @click="removeAIModel(n.key, modelKey)">
+            删除模型
+          </Button>
         </header>
-        <div class="model-grid">
-          <label>驱动<input v-model="ai[n.key].form!.models[key].driver" list="ai-drivers" @input="syncAIForm(n.key)" /></label>
-          <label>Endpoint<input v-model="ai[n.key].form!.models[key].endpoint" placeholder="http://127.0.0.1:8102" @input="syncAIForm(n.key)" /></label>
-          <label>模型名<input v-model="ai[n.key].form!.models[key].model" placeholder="服务端模型 ID" @input="syncAIForm(n.key)" /></label>
-          <label>维度<input v-model.number="ai[n.key].form!.models[key].dim" type="number" min="64" max="2048" @input="syncAIForm(n.key)" /></label>
-          <label>批大小<input v-model.number="ai[n.key].form!.models[key].batch_size" type="number" min="1" @input="syncAIForm(n.key)" /></label>
-          <label>凭据<input v-model="ai[n.key].form!.models[key].credential" type="password" autocomplete="new-password" placeholder="*** 表示保留旧值" @input="syncAIForm(n.key)" /></label>
+
+        <div class="grid grid-cols-[repeat(auto-fit,minmax(190px,1fr))] gap-2.5">
+          <label class="grid gap-1 text-xs text-muted-foreground">
+            <span>驱动</span>
+            <Input v-model="ai[n.key].form!.models[modelKey].driver" list="ai-drivers" @input="syncAIForm(n.key)" />
+          </label>
+          <label class="grid gap-1 text-xs text-muted-foreground">
+            <span>Endpoint</span>
+            <Input v-model="ai[n.key].form!.models[modelKey].endpoint" :placeholder="endpointPlaceholder" @input="syncAIForm(n.key)" />
+          </label>
+          <label class="grid gap-1 text-xs text-muted-foreground">
+            <span>模型名</span>
+            <Input v-model="ai[n.key].form!.models[modelKey].model" placeholder="服务端模型 ID" @input="syncAIForm(n.key)" />
+          </label>
+          <label class="grid gap-1 text-xs text-muted-foreground">
+            <span>维度</span>
+            <Input v-model.number="ai[n.key].form!.models[modelKey].dim" type="number" min="64" max="2048" @input="syncAIForm(n.key)" />
+          </label>
+          <label class="grid gap-1 text-xs text-muted-foreground">
+            <span>批大小</span>
+            <Input v-model.number="ai[n.key].form!.models[modelKey].batch_size" type="number" min="1" @input="syncAIForm(n.key)" />
+          </label>
+          <label class="grid gap-1 text-xs text-muted-foreground">
+            <span>凭据</span>
+            <Input
+              v-model="ai[n.key].form!.models[modelKey].credential"
+              type="password"
+              autocomplete="new-password"
+              placeholder="*** 表示保留旧值"
+              @input="syncAIForm(n.key)"
+            />
+          </label>
           <ToggleSwitch
-            class="vision-toggle"
-            :model-value="Boolean(ai[n.key].form!.models[key].vision)"
-            @update:model-value="setAIModelVision(n.key, key, $event)"
+            class="mb-1.5 self-end text-xs text-foreground"
+            :model-value="Boolean(ai[n.key].form!.models[modelKey].vision)"
+            @update:model-value="setAIModelVision(n.key, modelKey, $event)"
           >
             支持视觉
           </ToggleSwitch>
         </div>
       </div>
-      <button type="button" class="link" @click="addAIModel(n.key)">＋ 添加模型</button>
+
+      <Button type="button" variant="link" size="inline" class="justify-self-start text-xs" @click="addAIModel(n.key)">
+        ＋ 添加模型
+      </Button>
     </div>
-    <textarea
+
+    <Textarea
       v-else
       v-model="ai[n.key].text"
       spellcheck="false"
       aria-label="AI 配置 JSON"
+      class="min-h-[190px] font-mono text-xs leading-[1.55]"
       :disabled="ai[n.key].loading || ai[n.key].saving || Boolean(aiError)"
       @input="ai[n.key].form = safeAI(ai[n.key].text)"
     />
 
-    <p v-if="ai[n.key].loading" class="muted small">加载中…</p>
-    <p v-if="ai[n.key].error" class="error" role="alert">{{ ai[n.key].error }}</p>
-    <div class="actions">
-      <button :disabled="ai[n.key].loading || ai[n.key].saving || ai[n.key].testing || Boolean(aiError)" @click="testAI(n.key)">
-        <PlugZap :size="14" />{{ ai[n.key].testing ? '测试中…' : '测试连接' }}
-      </button>
-      <button class="primary" :disabled="ai[n.key].loading || ai[n.key].saving || ai[n.key].testing || Boolean(aiError)" @click="saveAI(n.key)">
-        <Save :size="14" />{{ ai[n.key].saving ? '校验中…' : '校验并保存' }}
-      </button>
-    </div>
-  </section>
-</template>
+    <p v-if="ai[n.key].loading" class="m-0 text-xs text-muted-foreground">加载中…</p>
+    <AlertBanner v-if="ai[n.key].error" tone="err" class="text-xs">{{ ai[n.key].error }}</AlertBanner>
 
-<style scoped>
-.sec-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.sec-head h3 { margin: 0; font-size: 16px; }
-.link { background: none; border: none; color: var(--accent); cursor: pointer; padding: 0 4px; }
-.badge.warn { color: var(--warn); border-color: rgba(230, 170, 80, .45); }
-.ai-toolbar { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
-.ai-form { display: grid; gap: 10px; margin-top: 10px; }
-.model-card { border: 1px solid var(--line); border-radius: 9px; padding: 10px; display: grid; gap: 8px; }
-.model-card.active { border-color: rgba(94, 178, 255, .45); }
-.model-card header { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
-.model-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
-.model-grid label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
-.vision-toggle { align-self: end; margin-bottom: 1px; }
-textarea {
-  width: 100%; min-height: 190px; resize: vertical; margin-top: 10px;
-  background: var(--input-bg); color: var(--text); border: 1px solid var(--line);
-  border-radius: 10px; padding: 11px; font: 12px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
-}
-.badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
-.badges .badge { margin: 0; }
-.actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
-.error { color: var(--err); }
-.ok { color: var(--ok); }
-</style>
+    <div class="flex flex-wrap items-center gap-2.5">
+      <Button
+        type="button"
+        variant="outline"
+        :disabled="ai[n.key].loading || ai[n.key].saving || ai[n.key].testing || Boolean(aiError)"
+        @click="testAI(n.key)"
+      >
+        <PlugZap :size="14" />{{ ai[n.key].testing ? "测试中…" : "测试连接" }}
+      </Button>
+      <Button
+        type="button"
+        :disabled="ai[n.key].loading || ai[n.key].saving || ai[n.key].testing || Boolean(aiError)"
+        @click="saveAI(n.key)"
+      >
+        <Save :size="14" />{{ ai[n.key].saving ? "校验中…" : "校验并保存" }}
+      </Button>
+    </div>
+  </Card>
+</template>
