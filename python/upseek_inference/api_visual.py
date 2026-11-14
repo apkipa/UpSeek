@@ -3,7 +3,7 @@
 Contract (DESIGN_v2 §6.4):
   POST /v1/embeddings
     req:  {"input": string | {"image"|"text", ...} | [mixed items],
-           "dimensions": 256, "encoding_format": "float"|"base64"}
+           "dimensions": 2048, "encoding_format": "float"|"base64"}
           Items may be bare strings (auto -> {"text"}), {"image": ...},
           {"text": ...}, or fused {"image": ..., "text": "<task prompt>"}
           (superset: fused item needed for instruction-guided image queries).
@@ -12,10 +12,10 @@ Contract (DESIGN_v2 §6.4):
            "usage": {prompt_tokens, completion_tokens, total_tokens},
            "stats": ...}
 
-Frame extraction (EXTRACT_FRAMES), medoid clustering, and Qdrant upsert are
-Go-side stages and intentionally absent here. Local MaxBatchSize = 32 per the
-Go EmbeddingProvider contract; this endpoint accepts up to 64 and sub-batches
-internally at 16 (measured saturation point)."""
+Frame extraction, medoid clustering, and Qdrant upsert are Go-side stages
+(VISUAL Worker + Master settlement) and intentionally absent here. Local
+MaxBatchSize = 32 per the Go EmbeddingProvider contract; this endpoint accepts
+up to 64 and sub-batches internally at 16 (measured saturation point)."""
 import asyncio
 import base64
 import contextlib
@@ -75,7 +75,7 @@ class EmbedRequest(BaseModel):
     # Superset of OpenAI/SiliconFlow: single string, single object, or mixed
     # array (bare strings are auto-wrapped as {"text": s})
     input: str | EmbedItem | list[str | EmbedItem]
-    dimensions: int = Field(default=256)
+    dimensions: int = Field(default=2048)
     encoding_format: str = Field(default="float", pattern="^(float|base64)$")
 
     @field_validator("input", mode="before")

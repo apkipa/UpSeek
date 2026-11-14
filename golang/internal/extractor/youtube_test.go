@@ -30,6 +30,42 @@ func TestYouTubeAnalyze(t *testing.T) {
 	}
 }
 
+func TestYouTubeSecurityAndRenderFallbacks(t *testing.T) {
+	y := NewYouTube("yt-dlp")
+	unsafe := []string{
+		"-o /tmp/pwn",
+		"--exec=id",
+		"javascript:alert(1)",
+		"file:///etc/passwd",
+		"http://169.254.169.254/watch?v=jNQXAC9IVRw",
+		"https://evil-youtube.com/watch?v=jNQXAC9IVRw",
+		"https://youtube.com.evil.example/watch?v=jNQXAC9IVRw",
+	}
+	for _, raw := range unsafe {
+		if y.Match(raw) {
+			t.Fatalf("Match(%q) = true, want false", raw)
+		}
+		if _, err := y.Analyze(raw); err == nil {
+			t.Fatalf("Analyze(%q) succeeded, want error", raw)
+		}
+	}
+
+	chURL, ok := canonicalYtChannelURL("https://m.youtube.com/@李子柒/videos?sub_confirmation=1")
+	if !ok || !strings.HasPrefix(chURL, "https://www.youtube.com/@") || strings.Contains(chURL, "?") {
+		t.Fatalf("canonicalYtChannelURL = (%q, %v)", chURL, ok)
+	}
+	if !y.Match("https://www.youtube.com/@李子柒/videos") {
+		t.Fatal("unicode @handle channel URL should Match")
+	}
+
+	if got := y.Render(IDs{Platform: "youtube", ExternalID: "up_12345"}, 30); got != "" {
+		t.Fatalf("Render(up_*) without RawURL = %q, want empty", got)
+	}
+	if got := y.Render(IDs{Platform: "youtube", ExternalID: "url_deadbeef", RawURL: "javascript:alert(1)"}, 30); got != "" {
+		t.Fatalf("Render(javascript:) = %q, want empty", got)
+	}
+}
+
 func TestParseVTT(t *testing.T) {
 	raw := []byte("WEBVTT\n\n00:00:01.200 --> 00:00:03.360\nAll right, so here we are,\nin front of the\nelephants\n\n00:00:04.000 --> 00:00:05.000\n<v jawed>Hello &amp; welcome</v>\n")
 	segs := parseVTT(raw)

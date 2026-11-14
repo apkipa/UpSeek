@@ -21,14 +21,15 @@ function stubVideo(patch: Partial<Video> = {}): Video {
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
     source_url: '',
-    cover_key: '',
-    media_ver: 1,
-    cc_ver: 1,
-    asr_ver: 0,
-    norm_version: 2,
-    visual_ver: null,
-    summary_ver: 1,
-    visual_state: 'NONE',
+    cover_hash: '',
+    has_video: true,
+    media_status: 'READY',
+    cc_status: 'READY',
+    asr_status: 'EMPTY',
+    visual_status: 'PENDING',
+    summary_status: 'READY',
+    norm_version: 1,
+    visual_state: 'PENDING',
     visual_model: '',
     task_status: 'DONE',
     ...patch,
@@ -43,7 +44,7 @@ describe('videoMeta', () => {
   })
 
   it('collapses unstarted cancelled ingests into a single badge', () => {
-    const cancelled = stubVideo({ media_ver: 0, task_status: 'CANCELLED' })
+    const cancelled = stubVideo({ media_status: 'PENDING', task_status: 'CANCELLED' })
     expect(isCancelledVideo(cancelled)).toBe(true)
     expect(videoBadges(cancelled).map((b) => [b.text, b.cls])).toEqual([['已取消', 'na']])
   })
@@ -58,6 +59,12 @@ describe('videoMeta', () => {
       ['画面索引', 'na'],
       ['AI 导读', 'ok'],
     ])
+  })
+
+  it('highlights outdated visual space with warn tone', () => {
+    const outdated = stubVideo({ visual_status: 'READY', visual_state: 'OUTDATED' })
+    const visual = videoBadges(outdated).find((b) => b.text === '画面索引')
+    expect(visual?.cls).toBe('warn')
   })
 
   it('slices subtitle snippets by Unicode code points', () => {

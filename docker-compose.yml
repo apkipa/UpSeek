@@ -6,7 +6,7 @@ name: upseek
 #      应改为模板 + .env/secrets 注入；
 #   3) s3.json 拆双身份：app 仅 Read/Write/List 给 Go，admin 仅给 s3-init；
 #   4) deploy.resources 资源上限按服务画像逐项配置；
-#   5) mysql:8.0 / redis:7-alpine 为浮动轨道 tag，是否 pin 到不可变版本待决策。
+#   5) redis:8.8-alpine 为小版本轨道 tag，生产上线前可进一步 pin 到具体补丁号或 digest。
 services:
   # 中间件不设自动重启：WSL 实例会因任何访问 \\wsl.localhost 或 wsl.exe 的进程被拉起，
   # unless-stopped 会让 9 个服务在每次拉起时静默恢复；启动统一走 `docker compose up -d`。
@@ -114,7 +114,7 @@ services:
     command: worker -admin=seaweedfs-admin:23646 -jobType=all
     restart: "no"
 
-  # 一次性初始化：建 Bucket + 挂 Lifecycle 规则
+  # 一次性初始化：建单一私有内网桶 upseek + 挂 Lifecycle 规则（1d 未完成分片中止 + 3d tmp/ 过期）
   s3-init:
     image: amazon/aws-cli:2.38.5
     depends_on:
@@ -122,24 +122,18 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - >
-        (aws s3api head-bucket --bucket upseek-perm --endpoint-url http://seaweedfs:8333 ||
-        aws s3 mb s3://upseek-perm --endpoint-url http://seaweedfs:8333) &&
-        (aws s3api head-bucket --bucket upseek-tmp --endpoint-url http://seaweedfs:8333 ||
-        aws s3 mb s3://upseek-tmp --endpoint-url http://seaweedfs:8333) &&
-        aws s3api put-bucket-lifecycle-configuration --bucket upseek-perm
-        --lifecycle-configuration file:///etc/seaweedfs/lifecycle-perm.json
+        (aws s3api head-bucket --bucket upseek --endpoint-url http://seaweedfs:8333 ||
+        aws s3 mb s3://upseek --endpoint-url http://seaweedfs:8333) &&
+        aws s3api put-bucket-lifecycle-configuration --bucket upseek
+        --lifecycle-configuration file:///etc/seaweedfs/lifecycle.json
         --endpoint-url http://seaweedfs:8333 &&
-        aws s3api put-bucket-lifecycle-configuration --bucket upseek-tmp
-        --lifecycle-configuration file:///etc/seaweedfs/lifecycle-tmp.json
-        --endpoint-url http://seaweedfs:8333 &&
-        aws s3api get-bucket-lifecycle-configuration --bucket upseek-tmp
+        aws s3api get-bucket-lifecycle-configuration --bucket upseek
         --endpoint-url http://seaweedfs:8333
     environment:
       AWS_ACCESS_KEY_ID: upseek
       AWS_SECRET_ACCESS_KEY: upseeksecret
     volumes:
-      - ./deploy/seaweedfs/lifecycle-perm.json:/etc/seaweedfs/lifecycle-perm.json:ro
-      - ./deploy/seaweedfs/lifecycle-tmp.json:/etc/seaweedfs/lifecycle-tmp.json:ro
+      - ./deploy/seaweedfs/lifecycle.json:/etc/seaweedfs/lifecycle.json:ro
     restart: "no"
 
   rmqnamesrv:

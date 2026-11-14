@@ -6,14 +6,29 @@ export interface Me {
   created_at: string
 }
 
+export type TrackStatus = 'PENDING' | 'READY' | 'EMPTY'
+export type TaskType = 'FETCH' | 'DEMUX' | 'ASR' | 'VISUAL' | 'SUMMARY'
+
 export interface Creator {
   id: number
   platform: string
   platform_uid: string
   name: string
-  avatar_key: string
+  avatar_hash: string
   space_url: string
   video_count: number
+}
+
+export interface CreateCreatorPayload {
+  platform?: string
+  platform_uid?: string
+  name?: string
+  space_url?: string
+  url?: string
+}
+
+export interface CreateCreatorResponse extends Creator {
+  existing: boolean
 }
 
 export interface CreatorPage {
@@ -48,23 +63,25 @@ export interface Video {
   creator_space_url: string
   platform: string
   external_id: string
+  part_id?: string
   page_no: number
   title: string
   part_title: string
   ingest_mode: string
   duration_sec: number
-  cover_key: string
+  cover_hash: string
+  has_video: boolean
   source_url: string
   description: string | null
   tags?: string[]
   pub_time: string | null
   created_at: string
   updated_at: string
-  media_ver: number | null
-  cc_ver: number | null
-  asr_ver: number | null
-  visual_ver: number | null
-  summary_ver: number | null
+  media_status: TrackStatus
+  cc_status: TrackStatus
+  asr_status: TrackStatus
+  visual_status: TrackStatus
+  summary_status: TrackStatus
   norm_version: number
   visual_model: string
   visual_state: string
@@ -80,6 +97,14 @@ export interface PreviewItem {
   part_title: string
   duration_sec: number
   cover_url: string
+  archived_video_id?: number
+}
+
+export interface ExistingVideoHint {
+  id: number
+  title: string
+  creator_id: number
+  creator_name: string
 }
 
 export interface TaskRow {
@@ -122,17 +147,21 @@ export interface TaskPage {
 
 export interface Snapshot {
   video_item_id: number
-  group_id: number
-  failed_group_id: number
-  failed_groups?: number[]
-  media_ver: number | null
-  cc_ver: number | null
-  asr_ver: number | null
-  visual_ver: number | null
-  summary_ver: number | null
+  duration_sec: number
+  cover_hash: string
+  media_status: TrackStatus
+  cc_status: TrackStatus
+  asr_status: TrackStatus
+  visual_status: TrackStatus
+  visual_state: string
+  visual_model: string
+  summary_status: TrackStatus
   norm_version: number
   tracks: Record<string, boolean>
   tasks: TaskRow[]
+  group_id: number
+  failed_group_id: number
+  failed_groups?: number[]
 }
 
 export interface SubtitleHit {
@@ -152,9 +181,9 @@ export interface SubtitleVideo {
   title: string
   creator_name: string
   platform: string
-  cover_key: string
+  cover_hash: string
   source_url: string
-  media_ver: number | null
+  media_status: TrackStatus
   score: number
   hits: SubtitleHit[]
 }
@@ -171,9 +200,9 @@ export interface VisualVideo {
   title: string
   creator_name: string
   platform: string
-  cover_key: string
+  cover_hash: string
   source_url: string
-  media_ver: number | null
+  media_status: TrackStatus
   score: number
   hits: VisualHit[]
 }
@@ -216,19 +245,27 @@ export type AIConfigMap = Record<AIConfigName, ProviderConfig | null>
 export class ApiError extends Error {
   code: string
   fields: SysPatchError[]
+  existingVideoId?: number
+  existingVideo?: ExistingVideoHint
 
-  constructor(message: string, code: string, fields: SysPatchError[] = []) {
+  constructor(
+    message: string,
+    code: string,
+    fields: SysPatchError[] = [],
+    existingVideoId?: number,
+    existingVideo?: ExistingVideoHint,
+  ) {
     super(message)
     this.name = 'ApiError'
     this.code = code
     this.fields = fields
+    this.existingVideoId = existingVideoId
+    this.existingVideo = existingVideo
   }
 }
 
 async function call<T>(path: string, init?: RequestInit, timeoutOverride?: number): Promise<T> {
-  // Upload chunks can legitimately take minutes; control-plane calls must not
-  // leave the UI busy forever when a proxy or backend stalls.
-  const timeoutMs = timeoutOverride ?? (path.includes('/upload/') ? 10 * 60_000 : 30_000)
+  const timeoutMs = timeoutOverride ?? (path.includes('/uploads/') ? 10 * 60_000 : 30_000)
   const controller = new AbortController()
   let timedOut = false
   const timer = setTimeout(() => {
@@ -244,25 +281,29 @@ async function call<T>(path: string, init?: RequestInit, timeoutOverride?: numbe
   try {
     const resp = await fetch(path, { credentials: 'include', ...init, signal: controller.signal })
     if (resp.status === 401 && !path.includes('/auth/login')) {
-      // Requests fail independently; a single session-expiry event lets the shell
-      // leave detail/SSE and show the login form once.
       window.dispatchEvent(new CustomEvent('upseek:unauthorized'))
     }
     if (!resp.ok) {
       let code = resp.statusText
       let detail = ''
       let fields: SysPatchError[] = []
+      let existingVideoId: number | undefined
+      let existingVideo: ExistingVideoHint | undefined
       try {
         const body = await resp.json()
         if (typeof body.error === 'string' && body.error) code = body.error
-        // Endpoint validation carries the actionable probe reason in detail
-        // (for example which model or dimension failed); keep it visible.
         if (typeof body.detail === 'string') detail = body.detail
         if (Array.isArray(body.errors)) fields = body.errors as SysPatchError[]
+        if (typeof body.existing_video_id === 'number' && body.existing_video_id > 0) {
+          existingVideoId = body.existing_video_id
+        }
+        if (body.existing_video && typeof body.existing_video.id === 'number') {
+          existingVideo = body.existing_video as ExistingVideoHint
+        }
       } catch {
         // keep the status text
       }
-      throw new ApiError(detail ? code + ': ' + detail : code, code, fields)
+      throw new ApiError(detail ? code + ': ' + detail : code, code, fields, existingVideoId, existingVideo)
     }
     return (await resp.json()) as T
   } catch (e) {
@@ -289,10 +330,6 @@ export interface SysFieldSpec {
   step: number
 }
 
-/**
- * One managed sys_config key: the effective value (defaults overlaid by the
- * stored row), those defaults, and whether the row changes anything.
- */
 export interface SysConfigItem {
   key: string
   value: Record<string, unknown>
@@ -302,7 +339,6 @@ export interface SysConfigItem {
   fields: SysFieldSpec[]
 }
 
-/** A rejected key or field in a batch config write. */
 export interface SysPatchError {
   key: string
   field?: string
@@ -312,6 +348,46 @@ export interface SysPatchError {
 export interface SysConfigPatch {
   upserts?: Record<string, Record<string, unknown>>
   resets?: string[]
+}
+
+export interface UploadInitPayload {
+  creator_id: number
+  source_url?: string
+  part_id?: string
+  page_no?: number
+  file_sha256: string
+  total_size: number
+  resume_session_id?: string
+}
+
+export interface UploadInitResponse {
+  session_id: string
+  instant: boolean
+  part_size: number
+  total_size: number
+  total_parts: number
+  missing_parts: number[]
+  existing_video?: ExistingVideoHint
+}
+
+export interface UploadCompletePayload {
+  creator_id: number
+  title: string
+  part_title?: string
+  description?: string
+  tags?: string[]
+  source_url?: string
+  part_id?: string
+  page_no?: number
+  force_duplicate?: boolean
+}
+
+export interface UploadCompleteResponse {
+  id: number
+  group_id: number
+  tasks: Record<string, number>
+  video_hash: string
+  duplicate?: boolean
 }
 
 export const api = {
@@ -347,21 +423,16 @@ export const api = {
     return call<CreatorPage>('/api/v1/creators?' + query.toString())
   },
   creator: (id: number) => call<CreatorDetail>('/api/v1/creators/' + id),
-  // The browser's <img> request carries the HttpOnly session cookie. The
-  // creator updated_at query busts the 5-minute private cache after a redo
-  // replaces the avatar object.
-  creatorAvatar: (id: number, ver = '') =>
-    '/api/v1/creators/' + id + '/avatar' + (ver ? '?v=' + encodeURIComponent(ver) : ''),
+  createCreator: (body: CreateCreatorPayload, signal?: AbortSignal) =>
+    call<CreateCreatorResponse>('/api/v1/creators', { ...jsonInit(body), signal }, 60_000),
+  // ?h={avatar_hash} unlocks 1-year private immutable caching on CAS blobs.
+  creatorAvatar: (id: number, avatarHash = '') =>
+    '/api/v1/creators/' + id + '/avatar' + (avatarHash ? '?h=' + encodeURIComponent(avatarHash) : ''),
   video: (id: number) => call<Video>('/api/v1/videos/' + id),
-  // SSE is the live channel; this bounded snapshot is the fallback when the
-  // browser cannot keep an EventSource open (proxies, sleep/resume).
   snapshot: (id: number) => call<Snapshot>('/api/v1/videos/' + id + '/snapshot'),
-  // The browser's <img> request carries the HttpOnly session cookie; the
-  // version query busts the private cover cache when a redo replaces it.
-  cover: (id: number, ver = 0) => '/api/v1/videos/' + id + '/cover?v=' + ver,
-  // Platform preview and URL ingest include remote metadata calls that can
-  // outlive the control-plane budget; aborting at 30s would show a timeout for
-  // a request the server may already have committed.
+  // ?h={cover_hash} unlocks 1-year private immutable caching on CAS blobs.
+  cover: (id: number, coverHash = '') =>
+    '/api/v1/videos/' + id + '/cover' + (coverHash ? '?h=' + encodeURIComponent(coverHash) : ''),
   extractPreview: (url: string, limit = 20) =>
     call<{ platform: string; limit: number; items: PreviewItem[] }>(
       '/api/v1/extract/preview',
@@ -374,22 +445,24 @@ export const api = {
       { ...jsonInit(body), signal },
       120_000,
     ),
-  uploadInit: (id: number, sha256: string, size: number, signal?: AbortSignal) =>
-    call<{ upload_id: string; part_size: number; total_parts: number; missing_parts: number[] }>(
-      '/api/v1/videos/' + id + '/upload/init',
-      { ...jsonInit({ file_sha256: sha256, total_size: size }), signal },
+  uploadInit: (body: UploadInitPayload, signal?: AbortSignal) =>
+    call<UploadInitResponse>(
+      '/api/v1/uploads/init',
+      { ...jsonInit(body), signal },
     ),
-  uploadChunk: (id: number, part: number, body: Blob, signal?: AbortSignal) =>
-    call<{ part_number: number; etag: string }>('/api/v1/videos/' + id + '/upload/chunks/' + part, {
+  uploadChunk: (sessionId: string, part: number, body: Blob, signal?: AbortSignal) =>
+    call<{ part_number: number; etag: string }>('/api/v1/uploads/' + encodeURIComponent(sessionId) + '/chunks/' + part, {
       method: 'PUT',
       body,
       signal,
     }),
-  uploadComplete: (id: number, signal?: AbortSignal) =>
-    call<{ video_id: number; media_ver: number; promoted: string[] }>('/api/v1/videos/' + id + '/upload/complete', {
-      method: 'POST',
+  uploadComplete: (sessionId: string, body: UploadCompletePayload, signal?: AbortSignal) =>
+    call<UploadCompleteResponse>('/api/v1/uploads/' + encodeURIComponent(sessionId) + '/complete', {
+      ...jsonInit(body),
       signal,
     }),
+  uploadAbort: (sessionId: string) =>
+    call<{ aborted: boolean }>('/api/v1/uploads/' + encodeURIComponent(sessionId), { method: 'DELETE' }),
 
   summary: (id: number) =>
     call<{ available: boolean; stale?: boolean; summary?: { overall_summary: string; chapters: { start_sec: number; end_sec: number; title: string; summary: string; jump_url?: string }[] } }>(
@@ -409,9 +482,8 @@ export const api = {
   cancelTask: (groupId: number) => call<{ group_id: number; cancelled: number }>('/api/v1/tasks/' + groupId + '/cancel', { method: 'POST' }),
   deleteTask: (groupId: number) => call<{ deleted: number }>('/api/v1/tasks/' + groupId, { method: 'DELETE' }),
   triggerSummary: (id: number) => call<{ group_id: number; task_id: number }>('/api/v1/videos/' + id + '/summary', { method: 'POST' }),
-  // media 重做会在服务端持锁解析平台元数据，控制面默认 30s 不够。
   redoVideo: (id: number, target: string) =>
-    call<{ group_id: number; tasks: Record<string, number> }>('/api/v1/videos/' + id + '/redo', jsonInit({ target }), 120_000),
+    call<{ group_id?: number; tasks?: Record<string, number>; reindexed?: number; norm_version?: number }>('/api/v1/videos/' + id + '/redo', jsonInit({ target }), 120_000),
   deleteVideo: (id: number) => call<{ deleted: number }>('/api/v1/videos/' + id, { method: 'DELETE' }),
 
   users: (params: { q?: string; page?: number; size?: number } = {}) => {

@@ -27,7 +27,22 @@ const (
 	wbiTTL      = 24 * time.Hour
 )
 
-var bvPattern = regexp.MustCompile(`(BV[0-9A-Za-z]{10})`)
+var (
+	bvIDRe    = regexp.MustCompile(`^BV[0-9A-Za-z]{10}$`)
+	bvPattern = regexp.MustCompile(`(BV[0-9A-Za-z]{10})`)
+)
+
+func parseBilibiliURL(rawURL string) (*url.URL, bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "bilibili.com" || strings.HasSuffix(host, ".bilibili.com") {
+		return u, true
+	}
+	return nil, false
+}
 
 // Bilibili talks the WBI-signed web API and DASH streams.
 type Bilibili struct {
@@ -40,6 +55,27 @@ type Bilibili struct {
 	mixinExp time.Time
 	buvid    string
 	buvidExp time.Time
+}
+
+type biliSessKey struct{}
+
+// WithBiliSessdata attaches a per-task SESSDATA credential carried inside a
+// stateless WorkMessage so standalone Workers do not need a sys_config handle.
+func WithBiliSessdata(ctx context.Context, sessdata string) context.Context {
+	if sessdata == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, biliSessKey{}, sessdata)
+}
+
+func (b *Bilibili) sessdata(ctx context.Context) string {
+	if v, ok := ctx.Value(biliSessKey{}).(string); ok && v != "" {
+		return v
+	}
+	if b.sess != nil {
+		return b.sess()
+	}
+	return ""
 }
 
 // NewBilibili keeps a static credential; main uses NewBilibiliDynamic so a
@@ -65,8 +101,10 @@ func (b *Bilibili) Preview(ctx context.Context, rawURL string, limit int) ([]Pre
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
-	if m := spaceRe.FindStringSubmatch(rawURL); m != nil {
-		return b.spaceVideos(ctx, m[1], limit)
+	if u, ok := parseBilibiliURL(rawURL); ok && strings.EqualFold(u.Hostname(), "space.bilibili.com") {
+		if m := spaceRe.FindStringSubmatch(u.Host + u.Path); m != nil {
+			return b.spaceVideos(ctx, m[1], limit)
+		}
 	}
 	ids, err := b.Analyze(rawURL)
 	if err != nil {
@@ -132,8 +170,8 @@ func (b *Bilibili) spaceVideos(ctx context.Context, mid string, limit int) ([]Pr
 		} `json:"data"`
 	}
 	cookie := "buvid3=" + b.buvid3(ctx)
-	if b.sess() != "" {
-		cookie += "; SESSDATA=" + b.sess()
+	if sd := b.sessdata(ctx); sd != "" {
+		cookie += "; SESSDATA=" + sd
 	}
 	items := make([]PreviewItem, 0, limit)
 	seen := make(map[string]bool, limit)
@@ -200,23 +238,29 @@ func parseClock(s string) int {
 }
 
 func (b *Bilibili) Match(rawURL string) bool {
-	return bvPattern.MatchString(rawURL) || strings.Contains(rawURL, "bilibili.com")
+	u, ok := parseBilibiliURL(rawURL)
+	if !ok {
+		return false
+	}
+	return bvPattern.MatchString(u.Path) || strings.EqualFold(u.Hostname(), "space.bilibili.com")
 }
 
 func (b *Bilibili) Analyze(rawURL string) (IDs, error) {
-	m := bvPattern.FindStringSubmatch(rawURL)
+	u, ok := parseBilibiliURL(rawURL)
+	if !ok {
+		return IDs{}, fmt.Errorf("not a valid bilibili URL: %q", rawURL)
+	}
+	m := bvPattern.FindStringSubmatch(u.Path)
 	if len(m) < 2 {
 		return IDs{}, fmt.Errorf("no BV id in %q", rawURL)
 	}
 	pageNo := 1
-	if u, err := url.Parse(rawURL); err == nil {
-		if p := u.Query().Get("p"); p != "" {
-			if n, err := strconv.Atoi(p); err == nil && n > 0 {
-				pageNo = n
-			}
+	if p := u.Query().Get("p"); p != "" {
+		if n, err := strconv.Atoi(p); err == nil && n > 0 {
+			pageNo = n
 		}
 	}
-	return IDs{Platform: "bilibili", ExternalID: m[1], PageNo: pageNo, RawURL: rawURL}, nil
+	return IDs{Platform: "bilibili", ExternalID: m[1], PageNo: pageNo, RawURL: strings.TrimSpace(rawURL)}, nil
 }
 
 type viewResp struct {
@@ -414,7 +458,8 @@ func (b *Bilibili) Subtitles(ctx context.Context, ids IDs) ([]subtitle.Segment, 
 	if err := b.lim.Wait(ctx); err != nil {
 		return nil, CCUnknown, err
 	}
-	if b.sess() == "" {
+	sd := b.sessdata(ctx)
+	if sd == "" {
 		return nil, CCUnknown, nil
 	}
 	cid, err := b.cid(ctx, ids)
@@ -435,14 +480,14 @@ func (b *Bilibili) Subtitles(ctx context.Context, ids IDs) ([]subtitle.Segment, 
 	}
 	req.Header.Set("User-Agent", biliUA)
 	req.Header.Set("Referer", biliReferer)
-	req.AddCookie(&http.Cookie{Name: "SESSDATA", Value: b.sess()})
+	req.AddCookie(&http.Cookie{Name: "SESSDATA", Value: sd})
 
 	var pv playerV2Resp
 	if err := b.doJSON(req, &pv); err != nil {
 		return nil, CCUnknown, err
 	}
 	if pv.Code != 0 {
-		if pv.Code == -101 && b.sess() != "" {
+		if pv.Code == -101 && sd != "" {
 			slog.Warn("SESSDATA_STALE: bilibili rejected the login", "bvid", ids.ExternalID, "code", pv.Code)
 			return nil, CCUnknown, nil
 		}
@@ -452,7 +497,7 @@ func (b *Bilibili) Subtitles(ctx context.Context, ids IDs) ([]subtitle.Segment, 
 		return nil, CCUnknown, fmt.Errorf("player v2 code %d", pv.Code)
 	}
 	if len(pv.Data.Subtitle.Subtitles) == 0 {
-		if b.sess() != "" && pv.Data.Subtitle.NeedLoginSubtitle {
+		if sd != "" && pv.Data.Subtitle.NeedLoginSubtitle {
 			slog.Warn("SESSDATA_STALE: bilibili requires login for subtitles", "bvid", ids.ExternalID)
 			return nil, CCUnknown, nil
 		}
@@ -492,8 +537,11 @@ func (b *Bilibili) Subtitles(ctx context.Context, ids IDs) ([]subtitle.Segment, 
 }
 
 func (b *Bilibili) Render(ids IDs, sec int) string {
-	if ids.ExternalID == "" {
-		return ids.RawURL
+	if !bvIDRe.MatchString(ids.ExternalID) {
+		if IsHTTPURL(ids.RawURL) {
+			return ids.RawURL
+		}
+		return ""
 	}
 	return fmt.Sprintf("https://www.bilibili.com/video/%s?p=%d&t=%d", ids.ExternalID, max(ids.PageNo, 1), sec)
 }

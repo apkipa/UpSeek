@@ -1,0 +1,386 @@
+// Package worker implements UpSeek's stateless compute plane (FETCH, DEMUX, ASR,
+// VISUAL, SUMMARY). It has zero dependencies on MySQL, Redis, Bleve, or Qdrant:
+// all inputs arrive in queue.WorkMessage + S3 blobs/, all outputs stage under
+// tmp/{task_id}/ and report via queue.DoneMessage (DESIGN_v2 §2.1, §3.4).
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	rmq "github.com/apache/rocketmq-clients/golang/v5"
+	"github.com/apache/rocketmq-clients/golang/v5/credentials"
+
+	"upseek/internal/blob"
+	"upseek/internal/extractor"
+	"upseek/internal/queue"
+	"upseek/internal/retry"
+)
+
+const (
+	typeFetch   = "FETCH"
+	typeDemux   = "DEMUX"
+	typeASR     = "ASR"
+	typeVisual  = "VISUAL"
+	typeSummary = "SUMMARY"
+
+	maxWorkAttempts = 5
+	leaseDuration   = 2 * time.Minute
+	renewalInterval = 20 * time.Second
+)
+
+var errTaskCancelled = errors.New("task cancelled")
+
+// Runner executes stateless compute stages from either an in-process
+// MemoryTransport or RocketMQ SimpleConsumers.
+type Runner struct {
+	blob       *blob.Client
+	pub        queue.Publisher
+	extractors *extractor.Registry
+}
+
+func New(bl *blob.Client, pub queue.Publisher, extractors *extractor.Registry) *Runner {
+	if pub == nil {
+		pub = queue.NoopPublisher{}
+	}
+	return &Runner{blob: bl, pub: pub, extractors: extractors}
+}
+
+func (r *Runner) emitStart(ctx context.Context, wm queue.WorkMessage) {
+	attempt := wm.Attempt + 1
+	_ = r.pub.PublishEvent(ctx, queue.EventMessage{
+		VideoItemID: wm.VideoItemID,
+		GroupID:     wm.GroupID,
+		TaskID:      wm.TaskID,
+		TaskType:    wm.TaskType,
+		Kind:        "start",
+		Pct:         1,
+		Phase:       fmt.Sprintf("第 %d 次执行", attempt),
+		Level:       "info",
+		Message:     fmt.Sprintf("任务开始（第 %d 次）", attempt),
+	})
+}
+
+func (r *Runner) emitProgress(ctx context.Context, wm queue.WorkMessage, pct int, phase string) {
+	_ = r.pub.PublishEvent(ctx, queue.EventMessage{
+		VideoItemID: wm.VideoItemID,
+		GroupID:     wm.GroupID,
+		TaskID:      wm.TaskID,
+		TaskType:    wm.TaskType,
+		Kind:        "progress",
+		Pct:         pct,
+		Phase:       phase,
+	})
+}
+
+func (r *Runner) emitLog(ctx context.Context, wm queue.WorkMessage, level, message string) {
+	_ = r.pub.PublishEvent(ctx, queue.EventMessage{
+		VideoItemID: wm.VideoItemID,
+		GroupID:     wm.GroupID,
+		TaskID:      wm.TaskID,
+		TaskType:    wm.TaskType,
+		Kind:        "log",
+		Level:       level,
+		Message:     message,
+	})
+}
+
+func (r *Runner) emitRetry(ctx context.Context, wm queue.WorkMessage, nextAttempt int, delay time.Duration, err error) {
+	_ = r.pub.PublishEvent(ctx, queue.EventMessage{
+		VideoItemID: wm.VideoItemID,
+		GroupID:     wm.GroupID,
+		TaskID:      wm.TaskID,
+		TaskType:    wm.TaskType,
+		Kind:        "retry",
+		Attempt:     nextAttempt,
+		Pct:         5,
+		Phase:       fmt.Sprintf("等待重试（%s）", delay),
+		Level:       "warn",
+		Message:     fmt.Sprintf("阶段限流/暂态错误（%s），将在 %s 后进行第 %d 次重试", trimErrText(err.Error()), delay, nextAttempt),
+	})
+}
+
+// isCancelled checks whether Master placed a cooperative cancel tombstone at
+// tmp/{task_id}/cancel in S3.
+func (r *Runner) isCancelled(ctx context.Context, taskID uint64) bool {
+	if r.blob == nil || taskID == 0 {
+		return false
+	}
+	hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_, err := r.blob.Head(hctx, blob.TmpCancelKey(taskID))
+	return err == nil
+}
+
+func (r *Runner) watchCancel(ctx context.Context, taskID uint64) (context.Context, context.CancelFunc) {
+	taskCtx, cancel := context.WithCancel(ctx)
+	if r.blob == nil || taskID == 0 {
+		return taskCtx, cancel
+	}
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-taskCtx.Done():
+				return
+			case <-t.C:
+				if r.isCancelled(ctx, taskID) {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return taskCtx, cancel
+}
+
+func (r *Runner) dispatchStage(ctx context.Context, wm queue.WorkMessage) (queue.DoneResult, error) {
+	if r.isCancelled(ctx, wm.TaskID) {
+		return queue.DoneResult{}, errTaskCancelled
+	}
+	switch wm.TaskType {
+	case typeFetch:
+		return r.runMediaFetch(ctx, wm)
+	case typeDemux:
+		return r.runMediaDemux(ctx, wm)
+	case typeASR:
+		return r.runASR(ctx, wm)
+	case typeVisual:
+		return r.runVisual(ctx, wm)
+	case typeSummary:
+		return r.runSummary(ctx, wm)
+	default:
+		return queue.DoneResult{}, fmt.Errorf("unknown worker task_type %q", wm.TaskType)
+	}
+}
+
+// Process executes one WorkMessage end-to-end and publishes either a delayed
+// retry or a terminal TASK_DONE verdict.
+func (r *Runner) Process(ctx context.Context, wm queue.WorkMessage) error {
+	if wm.TaskID == 0 {
+		slog.Error("worker discarded message without task_id")
+		return nil
+	}
+	if r.isCancelled(ctx, wm.TaskID) {
+		return nil
+	}
+
+	r.emitStart(ctx, wm)
+	taskCtx, cancelTask := r.watchCancel(ctx, wm.TaskID)
+	res, werr := r.dispatchStage(taskCtx, wm)
+	cancelTask()
+
+	// Process shutdown (SIGINT/SIGTERM): leave the broker message unacked so
+	// another worker or restart picks it up instead of recording a permanent error.
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	if werr != nil && (errors.Is(werr, errTaskCancelled) || r.isCancelled(ctx, wm.TaskID)) {
+		if r.blob != nil {
+			_ = r.blob.DeletePrefix(ctx, blob.TmpAttemptPrefix(wm.TaskID, wm.Attempt))
+		}
+		return nil
+	}
+
+	if werr != nil {
+		if r.blob != nil {
+			_ = r.blob.DeletePrefix(ctx, blob.TmpAttemptPrefix(wm.TaskID, wm.Attempt))
+		}
+		if delay, ok := retry.Delay(werr); ok && wm.Attempt < maxWorkAttempts {
+			next := wm.Attempt + 1
+			nextMsg := wm
+			nextMsg.Attempt = next
+			if perr := r.pub.PublishWorkDelayed(ctx, nextMsg, delay); perr == nil {
+				r.emitRetry(ctx, wm, next, delay, werr)
+				slog.Warn("worker task requeued", "task_id", wm.TaskID, "type", wm.TaskType, "delay_ms", delay.Milliseconds(), "attempt", next, "err", werr, "trace_id", wm.TraceID)
+				return nil
+			} else {
+				slog.Error("worker delayed requeue failed", "task_id", wm.TaskID, "err", perr)
+				werr = fmt.Errorf("%w (requeue failed: %v)", werr, perr)
+			}
+		}
+		return r.pub.PublishDone(ctx, queue.DoneMessage{
+			VideoItemID: wm.VideoItemID,
+			TaskID:      wm.TaskID,
+			TaskType:    wm.TaskType,
+			Error:       werr.Error(),
+		})
+	}
+
+	r.emitProgress(ctx, wm, 99, "提交阶段产物")
+	return r.pub.PublishDone(ctx, queue.DoneMessage{
+		VideoItemID: wm.VideoItemID,
+		TaskID:      wm.TaskID,
+		TaskType:    wm.TaskType,
+		Result:      res,
+	})
+}
+
+// RunMemory starts per-stage worker goroutines reading from an in-process
+// MemoryTransport.
+func (r *Runner) RunMemory(ctx context.Context, mem *queue.MemoryTransport) {
+	if mem == nil {
+		return
+	}
+	stages := []struct {
+		taskType string
+		workers  int
+	}{
+		{typeFetch, 2},
+		{typeDemux, 2},
+		{typeASR, 1},
+		{typeVisual, 1},
+		{typeSummary, 2},
+	}
+	for _, st := range stages {
+		ch := mem.WorkChan(st.taskType)
+		if ch == nil {
+			continue
+		}
+		for range st.workers {
+			go func(c <-chan queue.WorkMessage) {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case wm, ok := <-c:
+						if !ok {
+							return
+						}
+						if err := r.Process(ctx, wm); err != nil {
+							slog.Error("in-process worker failed to report", "task_id", wm.TaskID, "type", wm.TaskType, "err", err)
+						}
+					}
+				}
+			}(ch)
+		}
+	}
+}
+
+// RunMQ starts one RocketMQ SimpleConsumer per compute stage (CG_GO_FETCH,
+// CG_GO_DEMUX, CG_GO_ASR, CG_GO_VISUAL, CG_GO_SUMMARY).
+func (r *Runner) RunMQ(ctx context.Context, endpoint, accessKey, secretKey string) {
+	rmq.EnableSsl = false
+	stages := []struct {
+		group  string
+		filter string
+	}{
+		{queue.GroupFetch, queue.TagFetch},
+		{queue.GroupDemux, queue.TagDemux},
+		{queue.GroupASR, queue.TagASR},
+		{queue.GroupVisual, queue.TagVisual},
+		{queue.GroupSummary, queue.TagSummary},
+	}
+	for _, st := range stages {
+		go r.runStageConsumer(ctx, endpoint, accessKey, secretKey, st.group, st.filter)
+	}
+}
+
+func (r *Runner) runStageConsumer(ctx context.Context, endpoint, accessKey, secretKey, group, filter string) {
+	for ctx.Err() == nil {
+		r.consumeStageOnce(ctx, endpoint, accessKey, secretKey, group, filter)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+func (r *Runner) consumeStageOnce(ctx context.Context, endpoint, accessKey, secretKey, group, filter string) {
+	c, err := rmq.NewSimpleConsumer(&rmq.Config{
+		Endpoint:      endpoint,
+		ConsumerGroup: group,
+		Credentials:   &credentials.SessionCredentials{AccessKey: accessKey, AccessSecret: secretKey},
+	},
+		rmq.WithSimpleAwaitDuration(10*time.Second),
+		rmq.WithSimpleSubscriptionExpressions(map[string]*rmq.FilterExpression{
+			queue.Topic:      rmq.NewFilterExpression(filter),
+			queue.RetryTopic: rmq.NewFilterExpression(filter),
+		}),
+	)
+	if err != nil {
+		slog.Error("mq worker consumer init", "group", group, "err", err)
+		return
+	}
+	if err := c.Start(); err != nil {
+		slog.Error("mq worker consumer start", "group", group, "err", err)
+		return
+	}
+	defer func() { _ = c.GracefulStop() }()
+	slog.Info("mq worker consumer started", "group", group, "filter", filter)
+
+	for ctx.Err() == nil {
+		mvs, err := c.Receive(ctx, 1, leaseDuration)
+		if err != nil {
+			continue
+		}
+		for _, mv := range mvs {
+			var wm queue.WorkMessage
+			if err := json.Unmarshal(mv.GetBody(), &wm); err != nil {
+				slog.Error("mq work message discarded", "group", group, "err", err, "body_len", len(mv.GetBody()))
+				_ = c.Ack(ctx, mv)
+				continue
+			}
+			stop := r.renewWorkLease(ctx, c, mv, group, wm)
+			perr := r.Process(ctx, wm)
+			stop()
+			if perr != nil {
+				slog.Error("mq worker process error, left unacked", "group", group, "task_id", wm.TaskID, "err", perr)
+				continue
+			}
+			_ = c.Ack(ctx, mv)
+		}
+	}
+}
+
+func (r *Runner) renewWorkLease(ctx context.Context, c rmq.SimpleConsumer, mv *rmq.MessageView, group string, wm queue.WorkMessage) func() {
+	done := make(chan struct{})
+	var once sync.Once
+	go func() {
+		t := time.NewTicker(renewalInterval)
+		defer t.Stop()
+		ticks := 0
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				ticks++
+				if err := c.ChangeInvisibleDuration(mv, leaseDuration); err != nil {
+					slog.Warn("mq renew lease", "group", group, "task_id", wm.TaskID, "err", err)
+				} else {
+					once.Do(func() { slog.Info("mq lease renewed for long delivery", "group", group, "task_id", wm.TaskID) })
+				}
+				// Periodically emit a heartbeat event every ~1m so Master refreshes
+				// video_task.updated_at for multi-hour stages without overwriting UI progress.
+				if ticks%3 == 0 && wm.TaskID != 0 {
+					_ = r.pub.PublishEvent(ctx, queue.EventMessage{
+						VideoItemID: wm.VideoItemID,
+						GroupID:     wm.GroupID,
+						TaskID:      wm.TaskID,
+						TaskType:    wm.TaskType,
+						Kind:        "heartbeat",
+					})
+				}
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+func trimErrText(s string) string {
+	if len(s) > 480 {
+		return s[:480]
+	}
+	return s
+}

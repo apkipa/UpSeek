@@ -1,23 +1,24 @@
 package httpapi
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"sort"
 
 	"github.com/gin-gonic/gin"
 
 	"upseek/internal/blob"
+	"upseek/internal/cas"
 	"upseek/internal/db"
 	"upseek/internal/extractor"
 	"upseek/internal/tasks"
 )
 
 // createSummary queues a standalone SUMMARY dispatch for the video. It requires
-// at least one settled subtitle track and a free summary slot.
+// at least one READY subtitle track and a free SUMMARY slot.
 func (s *Server) createSummary(c *gin.Context) {
 	videoID, ok := s.videoIDParam(c)
 	if !ok {
@@ -37,14 +38,15 @@ func (s *Server) createSummary(c *gin.Context) {
 	}
 
 	var (
-		asrVer sql.NullInt64
-		ccVer  sql.NullInt64
+		asrStatus string
+		ccStatus  string
 	)
-	if err := tx.QueryRowContext(ctx, "SELECT asr_ver, cc_ver FROM video_item WHERE id = ?", videoID).Scan(&asrVer, &ccVer); err != nil {
+	if err := tx.QueryRowContext(ctx,
+		"SELECT asr_status, cc_status FROM video_item WHERE id = ?", videoID).Scan(&asrStatus, &ccStatus); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
-	if asrVer.Int64 <= 0 && ccVer.Int64 <= 0 {
+	if asrStatus != tasks.TrackReady && ccStatus != tasks.TrackReady {
 		fail(c, http.StatusConflict, "no_subtitles")
 		return
 	}
@@ -70,7 +72,7 @@ func (s *Server) createSummary(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
-	s.dispatchGroup(ctx, groupID)
+	s.dispatchGroup(context.WithoutCancel(ctx), groupID)
 	s.hub.Publish(videoID)
 	c.JSON(http.StatusAccepted, gin.H{"group_id": groupID, "task_id": ids[tasks.TypeSummary]})
 }
@@ -86,12 +88,12 @@ type summaryChapter struct {
 type summaryPayload struct {
 	OverallSummary string           `json:"overall_summary"`
 	Chapters       []summaryChapter `json:"chapters"`
-	SrcASRVer      int64            `json:"src_asr_ver"`
-	SrcCCVer       int64            `json:"src_cc_ver"`
+	SrcASRHash     string           `json:"src_asr_hash"`
+	SrcCCHash      string           `json:"src_cc_hash"`
 }
 
-// getSummary returns the stored summary and whether its subtitle snapshot is
-// older than the current versions.
+// getSummary returns the stored CAS summary JSON and whether its source
+// subtitle hashes differ from the video's current cc_hash / asr_hash.
 func (s *Server) getSummary(c *gin.Context) {
 	videoID, ok := s.videoIDParam(c)
 	if !ok {
@@ -100,18 +102,19 @@ func (s *Server) getSummary(c *gin.Context) {
 	ctx := c.Request.Context()
 
 	var (
-		summaryVer sql.NullInt64
-		asrVer     sql.NullInt64
-		ccVer      sql.NullInt64
-		platform   string
-		externalID string
-		pageNo     int
-		sourceURL  string
+		summaryStatus string
+		summaryHash   []byte
+		asrHash       []byte
+		ccHash        []byte
+		platform      string
+		externalID    string
+		pageNo        int
+		sourceURL     string
 	)
 	if err := s.db.QueryRowContext(ctx,
-		"SELECT v.summary_ver, v.asr_ver, v.cc_ver, c.platform, v.external_id, v.page_no, v.source_url"+
+		"SELECT v.summary_status, v.summary_hash, v.asr_hash, v.cc_hash, c.platform, v.external_id, v.page_no, v.source_url"+
 			db.VideoJoin+" WHERE v.id = ?", videoID).
-		Scan(&summaryVer, &asrVer, &ccVer, &platform, &externalID, &pageNo, &sourceURL); err != nil {
+		Scan(&summaryStatus, &summaryHash, &asrHash, &ccHash, &platform, &externalID, &pageNo, &sourceURL); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			fail(c, http.StatusNotFound, "not_found")
 		} else {
@@ -119,13 +122,12 @@ func (s *Server) getSummary(c *gin.Context) {
 		}
 		return
 	}
-	if !summaryVer.Valid || summaryVer.Int64 <= 0 {
+	if summaryStatus != tasks.TrackReady || len(summaryHash) != 32 {
 		c.JSON(http.StatusOK, gin.H{"available": false})
 		return
 	}
 
-	key := fmt.Sprintf("content/%d/summary.%d.json", videoID, summaryVer.Int64)
-	raw, err := s.blob.GetBytes(ctx, s.blob.Perm, key)
+	raw, err := s.blob.GetBytes(ctx, blob.CASKey(cas.EncodeHex(summaryHash)))
 	if err != nil {
 		if blob.IsNotFound(err) {
 			c.JSON(http.StatusOK, gin.H{"available": false})
@@ -140,8 +142,6 @@ func (s *Server) getSummary(c *gin.Context) {
 		return
 	}
 
-	// Persisted summaries are already ordered, but older objects predate that
-	// normalization; the UI renders a timeline, so sort on read as well.
 	sort.SliceStable(doc.Chapters, func(i, j int) bool {
 		return doc.Chapters[i].StartSec < doc.Chapters[j].StartSec
 	})
@@ -150,7 +150,7 @@ func (s *Server) getSummary(c *gin.Context) {
 	for i := range doc.Chapters {
 		doc.Chapters[i].JumpURL = r.Render(ids, int(doc.Chapters[i].StartSec))
 	}
-	stale := doc.SrcASRVer != asrVer.Int64 || doc.SrcCCVer != ccVer.Int64
+	stale := doc.SrcASRHash != cas.EncodeHex(asrHash) || doc.SrcCCHash != cas.EncodeHex(ccHash)
 	c.JSON(http.StatusOK, gin.H{
 		"available": true,
 		"summary":   doc,

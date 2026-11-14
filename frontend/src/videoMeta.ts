@@ -1,6 +1,6 @@
 import type { Component } from 'vue'
 import { AudioLines, Ban, Captions, Link2, LoaderCircle, ScanSearch, Sparkles, TextSearch, TriangleAlert, Upload } from '@lucide/vue'
-import type { SubtitleHit, Video } from './api'
+import type { SubtitleHit, TrackStatus, Video } from './api'
 
 export type BadgeTone = 'default' | 'ok' | 'run' | 'warn' | 'err' | 'brand' | 'na'
 
@@ -20,17 +20,18 @@ export function ingestModeIcon(mode: string): Component {
   return mode === 'URL_FETCH' ? Link2 : Upload
 }
 
-function trackBadge(text: string, ver: number | null, icon: Component): BadgeView {
-  return { text, cls: ver && ver > 0 ? 'ok' : 'na', icon }
+function trackBadge(text: string, ready: boolean, icon: Component, toneWhenReady: BadgeTone = 'ok'): BadgeView {
+  return { text, cls: ready ? toneWhenReady : 'na', icon }
+}
+
+function isReady(status: TrackStatus | undefined): boolean {
+  return status === 'READY'
 }
 
 export function isCancelledVideo(v: Video): boolean {
-  return (!v.media_ver || v.media_ver <= 0) && v.task_status === 'CANCELLED'
+  return v.media_status !== 'READY' && v.task_status === 'CANCELLED'
 }
 
-// 0 and NULL both mean "this track has no asset" once the pipeline settles, so
-// they stay neutral; only > 0 is lit. A cancelled ingest has no track versions
-// at all, so show one explicit badge instead of five grey placeholders.
 export function videoBadges(v: Video): BadgeView[] {
   if (isCancelledVideo(v)) return [{ text: '已取消', cls: 'na', icon: Ban }]
   const out: BadgeView[] = []
@@ -40,12 +41,14 @@ export function videoBadges(v: Video): BadgeView[] {
   } else if (state === 'FAILED') {
     out.push({ text: '有失败', cls: 'err', icon: TriangleAlert })
   }
+  const hasSubtitle = isReady(v.cc_status) || isReady(v.asr_status)
+  const visualTone: BadgeTone = v.visual_state === 'OUTDATED' ? 'warn' : 'ok'
   out.push(
-    trackBadge('CC', v.cc_ver, Captions),
-    trackBadge('ASR', v.asr_ver, AudioLines),
-    trackBadge('台词索引', v.norm_version > 0 ? 1 : 0, TextSearch),
-    trackBadge('画面索引', v.visual_ver, ScanSearch),
-    trackBadge('AI 导读', v.summary_ver, Sparkles),
+    trackBadge('CC', isReady(v.cc_status), Captions),
+    trackBadge('ASR', isReady(v.asr_status), AudioLines),
+    trackBadge('台词索引', hasSubtitle && v.norm_version > 0, TextSearch),
+    trackBadge('画面索引', isReady(v.visual_status), ScanSearch, visualTone),
+    trackBadge('AI 导读', isReady(v.summary_status), Sparkles),
   )
   return out
 }

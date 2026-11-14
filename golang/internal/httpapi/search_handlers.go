@@ -37,6 +37,7 @@ func (s *Server) searchVisual(c *gin.Context) {
 // searchSubtitle scores every candidate track with the §5.1 formula and groups
 // the hits by video.
 func (s *Server) searchSubtitle(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
 	var req search.Request
 	if err := c.ShouldBindJSON(&req); err != nil {
 		fail(c, http.StatusBadRequest, "invalid_request")

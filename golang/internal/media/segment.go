@@ -66,7 +66,12 @@ func remuxAudioRange(inPath, outPath string, startMs, endMs int64, windowed bool
 
 	var out *C.AVFormatContext
 	if rc := C.avformat_alloc_output_context2(&out, nil, nil, cout); rc < 0 || out == nil {
-		return fmt.Errorf("output context: %s", avErr(int(rc)))
+		cfmt := C.CString("matroska")
+		rc = C.avformat_alloc_output_context2(&out, nil, cfmt, cout)
+		C.free(unsafe.Pointer(cfmt))
+		if rc < 0 || out == nil {
+			return fmt.Errorf("output context: %s", avErr(int(rc)))
+		}
 	}
 	defer C.avformat_free_context(out)
 

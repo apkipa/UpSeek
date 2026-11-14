@@ -13,6 +13,7 @@ import (
 
 	"upseek/internal/db"
 	"upseek/internal/infer"
+	"upseek/internal/queue"
 )
 
 // sys_config keys and driver names from DESIGN_v2 2.3.
@@ -174,13 +175,12 @@ func HasSpace(ctx context.Context, store *db.SysConfig, space string) bool {
 }
 
 // LoadASR resolves the active transcription client. Phase one implements the
-// local contract (audio_url + hotwords) only.
+// local_python multipart/JSON contract only.
 func LoadASR(ctx context.Context, store *db.SysConfig) (*infer.ASRClient, error) {
 	active, entry, err := loadActive(ctx, store, KeyASR)
 	if err != nil {
 		return nil, err
 	}
-	// Phase one only speaks the local contract (audio_url + hotwords).
 	switch entry.Driver {
 	case DriverLocalPython:
 	default:
@@ -233,6 +233,90 @@ func LLMName(ctx context.Context, store *db.SysConfig) string {
 		return entry.Model
 	}
 	return entry.Driver
+}
+
+// VisualSpec resolves a WorkMessage ModelSpec for VISUAL dispatch. When
+// pinnedSpace is non-empty (e.g., pinned in payload_json on group creation),
+// that space's model entry is used; otherwise the current active_model is used.
+func VisualSpec(ctx context.Context, store *db.SysConfig, pinnedSpace string) (*queue.ModelSpec, error) {
+	if store == nil {
+		return nil, errors.New("providers: nil sys_config store")
+	}
+	raw, err := store.Get(ctx, KeyVisual)
+	if err != nil {
+		return nil, fmt.Errorf("providers: read %s: %w", KeyVisual, err)
+	}
+	cfg, err := parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("providers: %s: %w", KeyVisual, err)
+	}
+	space := pinnedSpace
+	if space == "" {
+		space = cfg.ActiveModel
+	}
+	entry, ok := cfg.Models[space]
+	if !ok {
+		return nil, fmt.Errorf("providers: visual space %q is not in models", space)
+	}
+	dim := entry.Dim
+	if dim <= 0 {
+		dim = defaultDim
+	}
+	modelName := entry.Model
+	if modelName == "" {
+		modelName = space
+	}
+	v := Visual{Space: space, Model: entry}
+	return &queue.ModelSpec{
+		Space:      space,
+		Driver:     entry.Driver,
+		Endpoint:   entry.Endpoint,
+		Credential: entry.Credential,
+		Model:      modelName,
+		Dim:        dim,
+		BatchSize:  v.BatchSize(),
+	}, nil
+}
+
+// ASRSpec resolves the active ASR ModelSpec for stateless Worker dispatch.
+// local_python uses no bearer credential, so Credential is omitted from MQ payloads.
+func ASRSpec(ctx context.Context, store *db.SysConfig) (*queue.ModelSpec, error) {
+	if store == nil {
+		return nil, errors.New("providers: nil sys_config store")
+	}
+	active, entry, err := loadActive(ctx, store, KeyASR)
+	if err != nil {
+		return nil, err
+	}
+	return &queue.ModelSpec{
+		Space:    active,
+		Driver:   entry.Driver,
+		Endpoint: entry.Endpoint,
+		Model:    entry.Model,
+	}, nil
+}
+
+// LLMSpec resolves the active LLM ModelSpec for stateless SUMMARY dispatch.
+func LLMSpec(ctx context.Context, store *db.SysConfig) (*queue.ModelSpec, error) {
+	if store == nil {
+		return nil, errors.New("providers: nil sys_config store")
+	}
+	active, entry, err := loadActive(ctx, store, KeyLLM)
+	if err != nil {
+		return nil, err
+	}
+	modelName := entry.Model
+	if modelName == "" {
+		modelName = active
+	}
+	return &queue.ModelSpec{
+		Space:      active,
+		Driver:     entry.Driver,
+		Endpoint:   entry.Endpoint,
+		Credential: entry.Credential,
+		Model:      modelName,
+		Vision:     entry.Vision,
+	}, nil
 }
 
 func visualEmbedder(space string, m Model) (infer.Embedder, error) {

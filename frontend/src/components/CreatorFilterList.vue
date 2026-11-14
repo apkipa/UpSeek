@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue"
 import { api, type Creator } from "../api"
 import { friendlyError } from "../errors"
 import Pager from "./Pager.vue"
+import { Input } from "./ui/input"
 import { Check, ExternalLink, UserRound } from "@lucide/vue"
 
 const props = withDefaults(defineProps<{ modelValue: number | null; q?: string }>(), { q: "" })
@@ -13,19 +14,23 @@ const PAGE = 10
 const items = ref<Creator[]>([])
 const total = ref(0)
 const page = ref(1)
+const creatorQ = ref("")
 const loading = ref(false)
 const error = ref("")
+const failedAvatars = ref<Record<string, boolean>>({})
 let seq = 0
 let debounce: number | undefined
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / PAGE)))
+const effectiveQ = computed(() => creatorQ.value.trim() || props.q.trim())
+const searchVisible = computed(() => creatorQ.value !== "" || total.value > PAGE)
 
 async function load(target = page.value) {
   const cur = ++seq
   loading.value = true
   error.value = ""
   try {
-    const res = await api.creators({ page: target, size: PAGE, q: props.q })
+    const res = await api.creators({ page: target, size: PAGE, q: effectiveQ.value })
     if (cur !== seq) return
     items.value = res.items
     total.value = res.total
@@ -38,7 +43,7 @@ async function load(target = page.value) {
 }
 
 watch(
-  () => props.q,
+  effectiveQ,
   () => {
     if (debounce) window.clearTimeout(debounce)
     debounce = window.setTimeout(() => void load(1), 300)
@@ -56,6 +61,14 @@ function pick(id: number | null) {
 
 <template>
   <div class="grid gap-2">
+    <Input
+      v-if="searchVisible"
+      v-model="creatorQ"
+      type="search"
+      placeholder="搜索创作者名称或 UID"
+      aria-label="搜索创作者"
+      @keydown.enter.prevent
+    />
     <div
       class="grid max-h-[min(46vh,480px)] gap-0.5 overflow-auto rounded-[10px] border border-border bg-input-surface p-1 transition-opacity"
       :class="{ 'opacity-70': loading }"
@@ -80,8 +93,16 @@ function pick(id: number | null) {
           :class="modelValue === c.id ? 'border-brand/20 bg-brand-soft' : 'border-transparent bg-transparent hover:bg-hover-soft'"
           @click="pick(c.id)"
         >
-          <span class="grid size-[26px] flex-none place-items-center rounded-full border border-border bg-secondary text-[11px] font-semibold text-[color:var(--avatar-text)]">
-            {{ c.name.slice(0, 1).toUpperCase() }}
+          <span class="grid size-[26px] flex-none place-items-center overflow-hidden rounded-full border border-border bg-secondary text-[11px] font-semibold text-[color:var(--avatar-text)]">
+            <img
+              v-if="c.avatar_hash && !failedAvatars[c.id + ':' + c.avatar_hash]"
+              :src="api.creatorAvatar(c.id, c.avatar_hash)"
+              alt=""
+              loading="lazy"
+              class="size-full object-cover"
+              @error="failedAvatars[c.id + ':' + c.avatar_hash] = true"
+            >
+            <template v-else>{{ c.name.slice(0, 1).toUpperCase() }}</template>
           </span>
           <span class="grid min-w-0 gap-px text-[12.5px] text-foreground">
             <span class="truncate">{{ c.name }}</span>

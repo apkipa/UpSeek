@@ -22,6 +22,11 @@ import (
 // everything here is bootstrap-only. Precedence is built-in defaults <
 // config.yaml < UPSEEK_* environment variables (DESIGN_v2 §2.4).
 type Config struct {
+	// Role selects process responsibilities: "all" (default, Master + stateless
+	// Worker in one binary), "master" (HTTP + orchestrator + GC), or "worker"
+	// (stateless MQ/S3 compute only, zero DB/Redis/Bleve/Qdrant connections).
+	Role string `koanf:"role"`
+
 	HTTPAddr           string   `koanf:"http.addr"`
 	HTTPCookieSecure   bool     `koanf:"http.cookie_secure"`
 	HTTPTrustedProxies []string `koanf:"http.trusted_proxies"`
@@ -34,12 +39,11 @@ type Config struct {
 	RedisCoreAddr  string `koanf:"redis.core_addr"`
 	RedisCacheAddr string `koanf:"redis.cache_addr"`
 
-	S3Endpoint   string `koanf:"s3.endpoint"`
-	S3AccessKey  string `koanf:"s3.access_key"`
-	S3SecretKey  string `koanf:"s3.secret_key"`
-	S3Region     string `koanf:"s3.region"`
-	S3PermBucket string `koanf:"s3.perm_bucket"`
-	S3TmpBucket  string `koanf:"s3.tmp_bucket"`
+	S3Endpoint  string `koanf:"s3.endpoint"`
+	S3AccessKey string `koanf:"s3.access_key"`
+	S3SecretKey string `koanf:"s3.secret_key"`
+	S3Region    string `koanf:"s3.region"`
+	S3Bucket    string `koanf:"s3.bucket"`
 
 	QdrantURL    string `koanf:"qdrant.url"`
 	QdrantAPIKey string `koanf:"qdrant.api_key"`
@@ -69,9 +73,10 @@ type Config struct {
 
 const defaultPath = "config.yaml"
 
-// knownSections lists the top-level YAML sections (plus single-word "ytdlp")
-// owned by Config so unrelated UPSEEK_* test/probe variables are ignored.
+// knownSections lists the top-level YAML sections (plus single-word "role" and
+// "ytdlp") owned by Config so unrelated UPSEEK_* test/probe variables are ignored.
 var knownSections = map[string]bool{
+	"role":     true,
 	"http":     true,
 	"log":      true,
 	"mysql":    true,
@@ -164,6 +169,8 @@ func Load() (Config, error) {
 
 func defaultMap() map[string]any {
 	return map[string]any{
+		"role": "all",
+
 		"http.addr":          ":8090",
 		"http.cookie_secure": false,
 
@@ -180,12 +187,11 @@ func defaultMap() map[string]any {
 		"redis.core_addr":  "127.0.0.1:6380",
 		"redis.cache_addr": "127.0.0.1:6381",
 
-		"s3.endpoint":    "http://127.0.0.1:8333",
-		"s3.access_key":  "upseek",
-		"s3.secret_key":  "upseeksecret",
-		"s3.region":      "us-east-1",
-		"s3.perm_bucket": "upseek-perm",
-		"s3.tmp_bucket":  "upseek-tmp",
+		"s3.endpoint":   "http://127.0.0.1:8333",
+		"s3.access_key": "upseek",
+		"s3.secret_key": "upseeksecret",
+		"s3.region":     "us-east-1",
+		"s3.bucket":     "upseek",
 
 		"qdrant.url":     "http://127.0.0.1:6333",
 		"qdrant.api_key": "",
@@ -214,8 +220,8 @@ func transformEnv(k, v string) (string, any) {
 		return "", nil
 	}
 	rest := strings.ToLower(strings.TrimPrefix(k, "UPSEEK_"))
-	if rest == "ytdlp" {
-		return "ytdlp", v
+	if rest == "ytdlp" || rest == "role" {
+		return rest, v
 	}
 	sec, field, ok := strings.Cut(rest, "_")
 	if !ok || field == "" || !knownSections[sec] {
@@ -268,6 +274,18 @@ func stringSliceDecodeHook(from, to reflect.Type, data any) (any, error) {
 }
 
 func validate(cfg *Config) error {
+	cfg.Role = strings.ToLower(strings.TrimSpace(cfg.Role))
+	switch cfg.Role {
+	case "all", "master", "worker":
+	default:
+		return fmt.Errorf("role: unsupported role %q (want all, master, or worker)", cfg.Role)
+	}
+	if cfg.Role == "worker" && cfg.InProcessDispatch {
+		return fmt.Errorf("dispatch.in_process cannot be enabled when role=worker")
+	}
+	if strings.TrimSpace(cfg.S3Bucket) == "" {
+		return fmt.Errorf("s3.bucket must not be empty")
+	}
 	if cfg.SessionTTL <= 0 {
 		return fmt.Errorf("session.ttl must be positive")
 	}

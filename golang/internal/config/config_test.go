@@ -49,6 +49,9 @@ func TestLoadDefaultsWithoutConfigFile(t *testing.T) {
 	if cfg.LogLevel != "info" || cfg.LogFormat != "json" {
 		t.Fatalf("log defaults = (%q, %q)", cfg.LogLevel, cfg.LogFormat)
 	}
+	if cfg.Role != "all" || cfg.S3Bucket != "upseek" {
+		t.Fatalf("role/bucket defaults = (%q, %q), want (all, upseek)", cfg.Role, cfg.S3Bucket)
+	}
 	if cfg.MQEndpoint != "" || cfg.InProcessDispatch {
 		t.Fatalf("queue defaults changed: endpoint=%q inprocess=%v", cfg.MQEndpoint, cfg.InProcessDispatch)
 	}
@@ -206,6 +209,35 @@ func TestLoadRepositoryConfig(t *testing.T) {
 	}
 	if cfg.SessionTTL != 168*time.Hour {
 		t.Fatalf("SessionTTL = %v", cfg.SessionTTL)
+	}
+	if cfg.Role != "all" || cfg.S3Bucket != "upseek" {
+		t.Fatalf("repo role/bucket = (%q, %q)", cfg.Role, cfg.S3Bucket)
+	}
+}
+
+func TestLoadRoleValidation(t *testing.T) {
+	clearEnv(t)
+	t.Chdir(t.TempDir())
+
+	t.Setenv("UPSEEK_ROLE", "worker")
+	t.Setenv("UPSEEK_S3_BUCKET", "custom-bucket")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load worker role: %v", err)
+	}
+	if cfg.Role != "worker" || cfg.S3Bucket != "custom-bucket" {
+		t.Fatalf("got role=%q bucket=%q", cfg.Role, cfg.S3Bucket)
+	}
+
+	t.Setenv("UPSEEK_DISPATCH_IN_PROCESS", "true")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "role=worker") {
+		t.Fatalf("err = %v, want worker+in_process rejection", err)
+	}
+
+	t.Setenv("UPSEEK_DISPATCH_IN_PROCESS", "false")
+	t.Setenv("UPSEEK_ROLE", "bogus")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "role:") {
+		t.Fatalf("err = %v, want invalid role error", err)
 	}
 }
 

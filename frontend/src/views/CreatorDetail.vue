@@ -93,7 +93,7 @@ watch(() => props.id, () => {
   void load(1)
 }, { immediate: true })
 
-watch(() => creator.value?.avatar_key, () => {
+watch(() => creator.value?.avatar_hash, () => {
   avatarFailed.value = false
 })
 </script>
@@ -101,7 +101,7 @@ watch(() => creator.value?.avatar_key, () => {
 <template>
   <div class="grid min-w-0 gap-4">
     <Button type="button" variant="ghost" size="sm" class="justify-self-start px-2 text-xs" @click="emit('back')">
-      <ArrowLeft :size="15" />返回归档库
+      <ArrowLeft :size="15" />返回
     </Button>
 
     <AlertBanner v-if="error" tone="err">
@@ -122,8 +122,8 @@ watch(() => creator.value?.avatar_key, () => {
           aria-hidden="true"
         >
           <img
-            v-if="creator.avatar_key && !avatarFailed"
-            :src="api.creatorAvatar(creator.id, creator.updated_at)"
+            v-if="creator.avatar_hash && !avatarFailed"
+            :src="api.creatorAvatar(creator.id, creator.avatar_hash)"
             alt=""
             class="size-full object-cover"
             @error="avatarFailed = true"
@@ -140,7 +140,7 @@ watch(() => creator.value?.avatar_key, () => {
             <Badge>{{ creator.platform }}</Badge>
             <span v-if="creator.platform_uid" class="text-xs text-muted-foreground">UID {{ creator.platform_uid }}</span>
             <a
-              v-if="creator.space_url"
+              v-if="creator.space_url && /^https?:\/\//i.test(creator.space_url)"
               :href="creator.space_url"
               target="_blank"
               rel="noreferrer"

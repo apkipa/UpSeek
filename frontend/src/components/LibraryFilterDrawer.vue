@@ -76,7 +76,7 @@ function apply() {
       <span class="flex items-center gap-1.5 text-[11px] tracking-[0.06em] text-muted-foreground uppercase">
         <UserRound :size="13" />创作者
       </span>
-      <CreatorFilterList v-model="draft.creatorId" :q="draft.q" @open-creator="emit('openCreator', $event)" />
+      <CreatorFilterList v-model="draft.creatorId" @open-creator="emit('openCreator', $event)" />
     </div>
 
     <div class="grid grid-cols-3 gap-2.5 max-[560px]:grid-cols-1">

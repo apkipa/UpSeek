@@ -96,3 +96,20 @@ func TestCopyURLRangesWithoutHead(t *testing.T) {
 		t.Fatal("content mismatch")
 	}
 }
+
+func TestCASKeyAndSHA256Validation(t *testing.T) {
+	h := SHA256Bytes([]byte("hello cas"))
+	if !IsValidSHA256Hex(h) {
+		t.Fatalf("SHA256Bytes invalid hex: %q", h)
+	}
+	norm, ok := NormalizeSHA256Hex("  " + strings.ToUpper(h) + " ")
+	if !ok || norm != h {
+		t.Fatalf("NormalizeSHA256Hex = (%q, %v), want (%q, true)", norm, ok, h)
+	}
+	if _, ok := NormalizeSHA256Hex("not-a-hash"); ok {
+		t.Fatal("accepted invalid hash")
+	}
+	if got := CASKey(h); got != "blobs/"+h[:2]+"/"+h {
+		t.Fatalf("CASKey = %q", got)
+	}
+}

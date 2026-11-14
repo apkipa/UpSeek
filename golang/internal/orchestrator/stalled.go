@@ -2,119 +2,113 @@ package orchestrator
 
 import (
 	"context"
-	"database/sql"
-	"encoding/json"
-	"errors"
-	"fmt"
+	"log/slog"
+	"time"
 
 	"upseek/internal/tasks"
 )
 
-// FailStalledMedia fails upload MEDIA rows whose transfer has not moved for an
-// hour. URL_FETCH rows have no client heartbeat and are covered by the 24h
-// stale-running sweep instead; applying this 1h rule to them would abort a
-// legitimately long platform download. Each row is re-checked under the
-// video_item row lock and its downstream members are failed in the same record
-// (DESIGN_v2 `3.1⑤, `3.2).
-func (s *Service) FailStalledMedia(ctx context.Context) ([]uint64, error) {
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT id FROM video_task WHERE task_type = ? AND status = ? "+
-			"AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(payload_json, '$.driver')), '') = 'upload' "+
-			"AND updated_at < NOW() - INTERVAL 1 HOUR",
-		tasks.TypeMedia, tasks.StatusRunning)
+// RunRecoverStale periodically sweeps RUNNING rows left behind by dead workers.
+func (s *Service) RunRecoverStale(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 5 * time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.RecoverStale(ctx)
+		}
+	}
+}
+
+// ResetInProcessRunning resets any leftover RUNNING rows back to PENDING at
+// startup in single-process in-memory mode, where no worker survives restart.
+func (s *Service) ResetInProcessRunning(ctx context.Context) {
+	res, err := s.db.ExecContext(ctx,
+		"UPDATE video_task SET status = ?, updated_at = NOW(3) WHERE status = ?",
+		tasks.StatusPending, tasks.StatusRunning)
 	if err != nil {
-		return nil, err
+		slog.Error("reset in-process running tasks", "err", err)
+		return
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		slog.Info("reset leftover in-process running tasks", "tasks", n)
+	}
+}
+
+// RecoverStale fails rows a dead worker left RUNNING beyond the 24h ceiling,
+// propagating failure to WAITING descendants under LockVideo.
+func (s *Service) RecoverStale(ctx context.Context) {
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT id FROM video_task WHERE status = ? AND updated_at < NOW() - INTERVAL 24 HOUR",
+		tasks.StatusRunning)
+	if err != nil {
+		slog.Error("recover stale scan", "err", err)
+		return
+	}
+	var ids []uint64
+	for rows.Next() {
+		var id uint64
+		if err := rows.Scan(&id); err != nil {
+			slog.Error("recover stale scan row", "err", err)
+			break
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		slog.Error("recover stale scan rows", "err", err)
+		_ = rows.Close()
+		return
+	}
+	_ = rows.Close()
+
+	for _, id := range ids {
+		if err := s.FailTask(ctx, id, "stale_running"); err != nil {
+			slog.Error("recover fail task", "task_id", id, "err", err)
+		}
+	}
+	if len(ids) > 0 {
+		slog.Warn("recovered stale running tasks", "tasks", len(ids))
+	}
+}
+
+// ReconcilePending republishes every PENDING row at Master startup so a crash
+// between transaction commit and broker send self-heals.
+func (s *Service) ReconcilePending(ctx context.Context) {
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT id FROM video_task WHERE status = ? ORDER BY id ASC",
+		tasks.StatusPending)
+	if err != nil {
+		slog.Error("reconcile scan", "err", err)
+		return
 	}
 	var ids []uint64
 	for rows.Next() {
 		var id uint64
 		if err := rows.Scan(&id); err != nil {
 			_ = rows.Close()
-			return nil, err
+			return
 		}
 		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
+		slog.Error("reconcile scan rows", "err", err)
 		_ = rows.Close()
-		return nil, err
+		return
 	}
 	_ = rows.Close()
 
-	failed := make([]uint64, 0, len(ids))
+	sent := 0
 	for _, id := range ids {
-		videoID, ok, err := s.failStalledMedia(ctx, id)
-		if err != nil || !ok {
-			continue
+		if s.DispatchTask(ctx, id) {
+			sent++
 		}
-		failed = append(failed, videoID)
 	}
-	return failed, nil
-}
-
-func (s *Service) failStalledMedia(ctx context.Context, id uint64) (uint64, bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, false, err
+	if sent > 0 {
+		slog.Info("reconcile republished", "tasks", sent)
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	var videoID uint64
-	err = tx.QueryRowContext(ctx,
-		"SELECT video_item_id FROM video_task WHERE id = ? AND status = ?",
-		id, tasks.StatusRunning).Scan(&videoID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, err
-	}
-	// Take the video lock before re-reading the task row: every close/retry/
-	// cancel transaction uses this order, so a concurrent heartbeat cannot
-	// deadlock against them.
-	if err := tasks.LockVideo(ctx, tx, videoID); err != nil {
-		return 0, false, err
-	}
-	var (
-		groupID  uint64
-		taskType string
-		payload  []byte
-		stale    bool
-	)
-	err = tx.QueryRowContext(ctx,
-		"SELECT group_id, task_type, payload_json, updated_at < NOW() - INTERVAL 1 HOUR "+
-			"FROM video_task WHERE id = ? AND status = ? FOR UPDATE",
-		id, tasks.StatusRunning).Scan(&groupID, &taskType, &payload, &stale)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, false, err
-	}
-	if !stale {
-		return 0, false, nil
-	}
-
-	reason := "UPLOAD_ABORT"
-	var p struct {
-		Driver   string `json:"driver"`
-		UploadID string `json:"upload_id"`
-	}
-	_ = json.Unmarshal(payload, &p)
-	if _, err := tx.ExecContext(ctx,
-		"UPDATE video_task SET status = ?, error_msg = ? WHERE id = ?",
-		tasks.StatusFailed, reason, id); err != nil {
-		return 0, false, err
-	}
-	if err := s.failDescendants(ctx, tx, &tasks.Row{ID: id, VideoItemID: videoID, GroupID: groupID, Type: taskType}); err != nil {
-		return 0, false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, false, err
-	}
-	// The abandoned browser session must not keep an S3 multipart upload alive;
-	// cancel does the same after its transaction commits (§3.1⑦).
-	if p.Driver == "upload" && p.UploadID != "" && s.blob != nil {
-		_ = s.blob.AbortMultipart(ctx, s.blob.Tmp, fmt.Sprintf("items/%d/upload.m4s", videoID), p.UploadID)
-	}
-	return videoID, true, nil
 }

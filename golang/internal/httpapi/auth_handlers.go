@@ -23,6 +23,7 @@ type changePasswordRequest struct {
 }
 
 func (s *Server) login(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxSmallJSONBody)
 	var req loginRequest
 	if err := c.ShouldBindJSON(&req); err != nil || req.Username == "" || req.Password == "" {
 		fail(c, http.StatusBadRequest, "invalid_request")
@@ -111,6 +112,7 @@ func (s *Server) me(c *gin.Context) {
 // are revoked first: if Redis is unavailable the password stays unchanged, so a
 // half-applied rotation cannot leave stale sessions with a new credential.
 func (s *Server) changePassword(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxSmallJSONBody)
 	var req changePasswordRequest
 	if err := c.ShouldBindJSON(&req); err != nil || req.CurrentPassword == "" || req.NewPassword == "" {
 		fail(c, http.StatusBadRequest, "invalid_request")

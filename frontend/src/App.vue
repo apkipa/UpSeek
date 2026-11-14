@@ -66,7 +66,11 @@ async function reloadLibrary() {
   await libraryRef.value?.reload()
 }
 
-const activeTab = computed<Tab>(() => (tab.value === "admin" && !isAdmin.value ? "library" : tab.value))
+const activeTab = computed<Tab>(() => {
+  if (tab.value === "admin" && !isAdmin.value) return "library"
+  if (tab.value === "tasks" && !canWrite.value) return "library"
+  return tab.value
+})
 
 watch(
   () => [activeTab.value, isDetail.value, creating.value] as const,
@@ -109,7 +113,7 @@ function openVideo(id: number) {
 }
 
 function openCreator(id: number) {
-  void router.push({ name: "creator", params: { tab: "library", id } })
+  void router.push({ name: "creator", params: { tab: activeTab.value, id } })
 }
 
 function backFromVideo() {
@@ -128,7 +132,10 @@ async function refresh() {
   try {
     me.value = await api.me()
     sessionNotice.value = ""
-    if (me.value.role !== "ADMIN" && tab.value === "admin") {
+    if (
+      (me.value.role !== "ADMIN" && tab.value === "admin") ||
+      (me.value.role === "VIEWER" && (tab.value === "tasks" || creating.value))
+    ) {
       void router.replace({ name: "tab", params: { tab: "library" } })
     }
   } catch {
@@ -165,13 +172,17 @@ function onOffline() {
   toast("网络已断开，恢复后请重试当前操作。", "error")
 }
 
-function onUploadDone(result: { id: number; count: number; background?: boolean }) {
+function onUploadDone(result: { id: number; count: number; background?: boolean; existing?: boolean }) {
+  if (result.existing && result.id) {
+    void router.replace({ name: "video", params: { tab: activeTab.value, id: result.id } })
+    return
+  }
   if (result.background) {
     if (creating.value) void router.replace({ name: "tab", params: { tab: "library" } })
     if (result.count > 1) toast("已在后台提交 " + result.count + " 条归档任务，可在归档库或任务中心查看。", "ok")
     else toast("已在后台提交归档，可在归档库或任务中心查看。", "ok")
     libraryDirty = true
-    if (activeTab.value === "library" && videoId.value === null) void reloadLibrary()
+    if (activeTab.value === "library" && !isDetail.value) void reloadLibrary()
     return
   }
   if (result.count > 1) toast("已提交 " + result.count + " 条归档任务，正在等待媒体处理。", "ok")
@@ -278,8 +289,8 @@ onUnmounted(() => {
       >
         <button
           type="button"
-          :class="navItemClass(activeTab === 'library' && !videoId && !creating)"
-          :aria-current="activeTab === 'library' && !videoId && !creating ? 'page' : undefined"
+          :class="navItemClass(activeTab === 'library' && !isDetail && !creating)"
+          :aria-current="activeTab === 'library' && !isDetail && !creating ? 'page' : undefined"
           :aria-label="sidebarCollapsed ? '归档库' : undefined"
           :title="sidebarCollapsed ? '归档库' : undefined"
           @click="openLibrary"
@@ -289,8 +300,8 @@ onUnmounted(() => {
         </button>
         <button
           type="button"
-          :class="navItemClass(activeTab === 'search')"
-          :aria-current="activeTab === 'search' ? 'page' : undefined"
+          :class="navItemClass(activeTab === 'search' && !isDetail)"
+          :aria-current="activeTab === 'search' && !isDetail ? 'page' : undefined"
           :aria-label="sidebarCollapsed ? '多模态检索' : undefined"
           :title="sidebarCollapsed ? '多模态检索' : undefined"
           @click="openSearch"
@@ -299,9 +310,10 @@ onUnmounted(() => {
           <span :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''">多模态检索</span>
         </button>
         <button
+          v-if="canWrite"
           type="button"
-          :class="navItemClass(activeTab === 'tasks')"
-          :aria-current="activeTab === 'tasks' ? 'page' : undefined"
+          :class="navItemClass(activeTab === 'tasks' && !isDetail)"
+          :aria-current="activeTab === 'tasks' && !isDetail ? 'page' : undefined"
           :aria-label="sidebarCollapsed ? '任务' : undefined"
           :title="sidebarCollapsed ? '任务' : undefined"
           @click="openTasks"
@@ -312,8 +324,8 @@ onUnmounted(() => {
         <button
           v-if="isAdmin"
           type="button"
-          :class="navItemClass(activeTab === 'admin' && !videoId)"
-          :aria-current="activeTab === 'admin' ? 'page' : undefined"
+          :class="navItemClass(activeTab === 'admin' && !isDetail)"
+          :aria-current="activeTab === 'admin' && !isDetail ? 'page' : undefined"
           :aria-label="sidebarCollapsed ? '管理' : undefined"
           :title="sidebarCollapsed ? '管理' : undefined"
           @click="openAdmin"
@@ -353,7 +365,7 @@ onUnmounted(() => {
         >
           <span
             class="grid size-[30px] flex-none place-items-center rounded-full border bg-[image:linear-gradient(145deg,rgba(124,150,255,.28),rgba(124,150,255,.08))] text-xs font-semibold text-[color:var(--avatar-text)] transition-shadow max-[760px]:size-[27px]"
-            :class="activeTab === 'account' && !videoId ? 'border-brand/55 ring-[3px] ring-brand-soft' : 'border-brand/25'"
+            :class="activeTab === 'account' && !isDetail ? 'border-brand/55 ring-[3px] ring-brand-soft' : 'border-brand/25'"
           >
             {{ me.username.slice(0, 1).toUpperCase() }}
           </span>
@@ -363,7 +375,7 @@ onUnmounted(() => {
           >
             <strong
               class="truncate text-xs font-semibold transition-colors group-hover:text-brand"
-              :class="activeTab === 'account' && !videoId ? 'text-brand' : 'text-foreground'"
+              :class="activeTab === 'account' && !isDetail ? 'text-brand' : 'text-foreground'"
             >
               {{ me.username }}
             </strong>
@@ -424,12 +436,12 @@ onUnmounted(() => {
       <VideoDetail v-else-if="videoId" :id="videoId" :role="me.role" @back="backFromVideo" @deleted="onVideoDeleted" @open-creator="openCreator" />
       <template v-else-if="!creating">
         <Account v-if="activeTab === 'account'" :me="me" />
-        <Tasks v-else-if="activeTab === 'tasks'" @open="openFromTasks" />
+        <Tasks v-else-if="activeTab === 'tasks' && canWrite" @open="openFromTasks" />
         <Admin v-else-if="activeTab === 'admin' && isAdmin" :me="me" />
       </template>
       <!-- Always mounted: an in-flight upload keeps running while the user is
            elsewhere; the component renders nothing unless the route is /new. -->
-      <Upload :active="creating" @close="closeCreate" @done="onUploadDone" />
+      <Upload v-if="canWrite" :active="creating" @close="closeCreate" @done="onUploadDone" />
     </main>
 
     <ToastHost />

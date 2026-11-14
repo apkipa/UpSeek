@@ -21,11 +21,21 @@ const MESSAGES: Record<string, string> = {
   invalid_target: '不支持的重做目标',
   no_subtitles: '还没有可用字幕，无法生成导读',
   upload_session_lost: '上传会话已丢失，请重新上传',
+  upload_session_not_found: '上传会话不存在或已过期，请重新上传',
+  invalid_session_id: '上传会话标识无效',
+  complete_in_progress: '正在合并校验该上传，请勿重复提交',
+  already_completed: '该上传会话已完成归档',
+  duplicate_content: '库中已存在相同视频内容',
   sha256_mismatch: '文件校验失败，请重传',
+  size_mismatch: '文件大小与已归档内容不一致',
+  instant_blob_missing: '秒传对象已失效，请重新上传',
+  index_error: '台词索引重建失败，请稍后重试',
   unsupported_platform: '暂不支持这个站点',
   invalid_url: '链接无法解析',
   extractor_error: '源站解析失败，请稍后重试',
-  creator_required: '请填写创作者信息',
+  creator_required: '请先选择或创建创作者',
+  name_required: '请填写创作者名称',
+  platform_uid_required: '平台创作者必须填写平台 UID（或粘贴链接自动解析）',
   creator_not_found: '创作者不存在',
   platform_mismatch: '链接与所选创作者站点不一致',
   already_exists: '这个视频已经归档过了',
@@ -39,6 +49,37 @@ const MESSAGES: Record<string, string> = {
   session_revoke_failed: '无法撤销其他会话，请稍后重试',
   session_error: '登录会话创建失败，请稍后重试',
   use_account_password: '请在“我的账号”中修改自己的密码',
+  invalid_credentials: '用户名或密码错误',
+  rate_limited: '操作过于频繁，请稍后再试',
+  superseded_by_newer_dispatch: '已有更新的任务派发，请刷新状态',
+  media_not_ready: '媒体处理尚未完成，请等待完成后再试',
+  file_too_large: '文件超过最大上传限制（32 GiB）',
+  invalid_part: '上传分片编号不合法',
+  invalid_state: '当前上传会话状态不支持此操作',
+  part_too_large: '单个分片大小超出限制',
+  invalid_tags: '标签格式不合法',
+  use_uploads_endpoint: '本地文件请通过分片上传接口提交',
+  invalid_video_item_id: '视频 ID 不合法',
+  source_url_required: '请填写视频源链接',
+  url_required: '请粘贴有效的链接',
+  bad_creator_id: '创作者参数不合法',
+  search_error: '检索服务暂时不可用，请稍后重试',
+  invalid_image: '图片格式或尺寸不合法',
+  vector_error: '视觉向量检索失败，请稍后重试',
+  decode_error: '文件解析失败，请检查格式是否受支持',
+  config_error: '模型配置异常，请检查管理设置',
+  unknown_config: '未知的配置项',
+  invalid_username: '用户名格式不合法',
+  invalid_role: '角色不合法',
+  invalid_status: '账号状态不合法',
+  cannot_delete_self: '不能删除当前登录账号',
+  hash_error: '密码哈希处理失败，请稍后重试',
+  invalid_group_id: '任务组参数不合法',
+  record_cancelled: '该任务组已取消，无法重试',
+  no_failed_members: '没有需要重试的失败子任务',
+  record_not_terminal: '任务仍在运行，请先取消或等待结束',
+  redis_error: '缓存/会话服务暂时不可用，请稍后重试',
+  video_not_found: '视频不存在或已被删除',
 }
 
 // The API already concatenates actionable detail after the code (probe reason,
@@ -48,6 +89,10 @@ export function friendlyError(e: unknown): string {
   const sep = raw.indexOf(': ')
   const code = sep >= 0 ? raw.slice(0, sep) : raw
   const detail = sep >= 0 ? raw.slice(sep + 2) : ''
+  if (code.startsWith('incomplete:')) {
+    const progress = code.slice('incomplete:'.length)
+    return progress ? '分片尚未传齐（' + progress + ' 字节），请继续续传' : '分片尚未传齐，请继续续传'
+  }
   const zh = MESSAGES[code]
   if (!zh) return raw
   return detail ? zh + '（' + detail + '）' : zh

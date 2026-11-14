@@ -57,13 +57,13 @@ docker exec upseek-rmqbroker-1 sh -lc 'cd /home/rocketmq/rocketmq-5.5.0/bin && \
   sh mqadmin updateTopic -n rmqnamesrv:9876 -c DefaultCluster -t UPSEEK_RETRY_TASK -a +message.type=DELAY'
 
 # 3.2 阶段订阅组 + 死信读取组
-for g in CG_GO_MEDIA CG_GO_ASR CG_GO_INDEX CG_GO_VISUAL CG_GO_SUMMARY CG_GO_ORCH CG_GO_DLQ; do
+for g in CG_GO_FETCH CG_GO_DEMUX CG_GO_ASR CG_GO_VISUAL CG_GO_SUMMARY CG_GO_ORCH CG_GO_DLQ; do
   docker exec upseek-rmqbroker-1 sh -lc "cd /home/rocketmq/rocketmq-5.5.0/bin && \
     sh mqadmin updateSubGroup -n rmqnamesrv:9876 -c DefaultCluster -g $g"
 done
 
 # 3.3 六个死信 topic（CG_GO_DLQ 启动时一次订阅全部，缺一个就整体无法接入）
-for g in CG_GO_MEDIA CG_GO_ASR CG_GO_INDEX CG_GO_VISUAL CG_GO_SUMMARY CG_GO_ORCH; do
+for g in CG_GO_FETCH CG_GO_DEMUX CG_GO_ASR CG_GO_VISUAL CG_GO_SUMMARY CG_GO_ORCH; do
   docker exec upseek-rmqbroker-1 sh -lc "cd /home/rocketmq/rocketmq-5.5.0/bin && \
     sh mqadmin updateTopic -n rmqnamesrv:9876 -c DefaultCluster -t \"%DLQ%$g\""
 done
@@ -75,9 +75,9 @@ done
 docker exec upseek-rmqbroker-1 sh -lc 'cd /home/rocketmq/rocketmq-5.5.0/bin && \
   sh mqadmin topicRoute -n rmqnamesrv:9876 -t UPSEEK_INGEST_TASK' | head
 docker exec upseek-rmqbroker-1 sh -lc 'cd /home/rocketmq/rocketmq-5.5.0/bin && \
-  sh mqadmin getConsumerConfig -n rmqnamesrv:9876 -g CG_GO_MEDIA'
+  sh mqadmin getConsumerConfig -n rmqnamesrv:9876 -g CG_GO_FETCH'
 docker exec upseek-rmqbroker-1 sh -lc 'cd /home/rocketmq/rocketmq-5.5.0/bin && \
-  sh mqadmin topicRoute -n rmqnamesrv:9876 -t "%DLQ%CG_GO_MEDIA"' | head
+  sh mqadmin topicRoute -n rmqnamesrv:9876 -t "%DLQ%CG_GO_FETCH"' | head
 ```
 
 UPSEEK_RETRY_TASK 必须是 message.type=DELAY 类型：出口限流遇到 429/-352 时会把工单以 DeliveryTimestamp 延迟重投（§1.3），而 5.5 的 local mode 不支持 MIXED 类型 topic，普通 topic 会拒绝定时消息。两个 topic 共用同一批订阅组。
@@ -96,7 +96,8 @@ UPSEEK_RETRY_TASK 必须是 message.type=DELAY 类型：出口限流遇到 429/-
 
 | YAML 键 | 环境变量覆盖 | 内置默认 | 说明 |
 |---|---|---|---|
-| `http.addr` | `UPSEEK_HTTP_ADDR` | `:8090` | HTTP 监听地址 |
+| `role` | `UPSEEK_ROLE` | `all` | 进程角色：`all`（默认合跑 Master + Worker）、`master`（仅 API / 编排 / Online GC）、`worker`（纯无状态算力节点，不连接 MySQL / Redis / Bleve / Qdrant） |
+| `http.addr` | `UPSEEK_HTTP_ADDR` | `:8090` | HTTP 监听地址（仅 `all` / `master`） |
 | `http.cookie_secure` | `UPSEEK_HTTP_COOKIE_SECURE` | `false` | TLS 反代后置 `true`，为会话 Cookie 附带 `Secure` |
 | `http.trusted_proxies` | `UPSEEK_HTTP_TRUSTED_PROXIES` | 空（不信任转发头） | 可信反代 IP/CIDR 列表（环境变量以逗号分隔），供登录限流识别真实客户端 IP |
 | `log.level` / `log.format` | `UPSEEK_LOG_LEVEL` / `UPSEEK_LOG_FORMAT` | `info` / `json` | 进程日志级别（`debug/info/warn/error`）与格式（`json/text`；`golang/config.yaml` 设为 `text`） |
@@ -104,20 +105,20 @@ UPSEEK_RETRY_TASK 必须是 message.type=DELAY 类型：出口限流遇到 429/-
 | `redis.core_addr` | `UPSEEK_REDIS_CORE_ADDR` | `127.0.0.1:6380` | 会话/限流 Redis（支持 `host:port` 或 `redis://` / `rediss://` URL） |
 | `redis.cache_addr` | `UPSEEK_REDIS_CACHE_ADDR` | `127.0.0.1:6381` | 缓存 Redis（同上） |
 | `qdrant.url` / `qdrant.api_key` | `UPSEEK_QDRANT_URL` / `UPSEEK_QDRANT_API_KEY` | `http://127.0.0.1:6333` / 空 | Qdrant REST 地址与可选 `api-key` 请求头 |
-| `bleve.root` | `UPSEEK_BLEVE_ROOT` | `./data/bleve` | 字幕索引目录（单实例持有） |
-| `s3.endpoint` | `UPSEEK_S3_ENDPOINT` | `http://127.0.0.1:8333` | S3 网关 |
+| `bleve.root` | `UPSEEK_BLEVE_ROOT` | `./data/bleve` | 字幕索引目录（Master 单实例持有） |
+| `s3.endpoint` | `UPSEEK_S3_ENDPOINT` | `http://127.0.0.1:8333` | 内网 S3 网关 |
 | `s3.access_key` / `s3.secret_key` | `UPSEEK_S3_ACCESS_KEY` / `UPSEEK_S3_SECRET_KEY` | `upseek` / `upseeksecret` | S3 凭据 |
 | `s3.region` | `UPSEEK_S3_REGION` | `us-east-1` | S3 region |
-| `s3.perm_bucket` / `s3.tmp_bucket` | `UPSEEK_S3_PERM_BUCKET` / `UPSEEK_S3_TMP_BUCKET` | `upseek-perm` / `upseek-tmp` | 永久/临时桶 |
+| `s3.bucket` | `UPSEEK_S3_BUCKET` | `upseek` | 单一私有内网桶（`blobs/` 全局 CAS + `tmp/` 暂存区） |
 | `ytdlp` | `UPSEEK_YTDLP` | `yt-dlp` | YouTube 提取器使用的可执行文件 |
 
 ### 队列与调度
 
 | YAML 键 | 环境变量覆盖 | 内置默认 | 说明 |
 |---|---|---|---|
-| `mq.endpoint` | `UPSEEK_MQ_ENDPOINT` | 空 | RocketMQ gRPC 端点（如 `127.0.0.1:8081`）；`dispatch.in_process=false` 时必填 |
+| `mq.endpoint` | `UPSEEK_MQ_ENDPOINT` | 空 | RocketMQ gRPC 端点（如 `127.0.0.1:8081`）；`dispatch.in_process=false` 或 `role=worker` 时必填 |
 | `mq.access_key` / `mq.secret_key` | `UPSEEK_MQ_ACCESS_KEY` / `UPSEEK_MQ_SECRET_KEY` | 空 | broker 未开 ACL 时留空 |
-| `dispatch.in_process` | `UPSEEK_DISPATCH_IN_PROCESS` | `false` | 仅单进程开发：`true` 时强制走进程内轮询（忽略 `mq.endpoint`）；该模式没有延迟重试 Topic、DLQ 接管与跨进程租约，不得用于部署 |
+| `dispatch.in_process` | `UPSEEK_DISPATCH_IN_PROCESS` | `false` | 仅 `role=all` 单进程开发：`true` 时走进程内内存通道调度（忽略 `mq.endpoint`）；没有延迟重试 Topic、DLQ 接管与跨进程租约，不得用于部署 |
 
 仓库内的 `golang/config.yaml` 把 `mq.endpoint` 设为 `127.0.0.1:8081`；内置默认仍为空，所以不提供 `config.yaml` 的部署必须显式给端点，或显式开启进程内调度。
 
@@ -134,12 +135,12 @@ UPSEEK_RETRY_TASK 必须是 message.type=DELAY 类型：出口限流遇到 429/-
 
 | 资源 | 创建方式 |
 |---|---|
-| MySQL 库与 5 张表 | compose 的 `MYSQL_DATABASE` + 后端启动时 `db.Migrate` 用 goose 跑内嵌迁移（`golang/internal/db/migrations`，已应用版本记在 `goose_db_version`） |
+| MySQL 库与 7 张表 | compose 的 `MYSQL_DATABASE` + Master 启动时 `db.Migrate` 用 goose 跑内嵌迁移（`golang/internal/db/migrations`，已应用版本记在 `goose_db_version`） |
 | 初始管理员 | `db.BootstrapAdmin`（用户表为空时写一条 ADMIN） |
 | `ai.visual/asr/llm.config` | 首次启动由 `providers.SeedDefaults` 写入默认值，已存在的行不覆盖 |
-| S3 两个桶与生命周期规则 | compose 的 `s3-init` 一次性任务 |
-| Qdrant collection 与 5 个 payload index | 首个 VISUAL 任务收尾时 `EnsureCollection` |
-| Bleve 索引目录 | 启动时 `search.OpenIndex`（`subtitles_v{N}.bleve`） |
+| S3 `upseek` 单桶与生命周期规则 | compose 的 `s3-init` 一次性任务（1d 未完成分片中止 + 3d `tmp/` 前缀过期） |
+| Qdrant collection 与 4 个 payload index | 首个 VISUAL 任务收尾时 Master 执行 `EnsureCollection` |
+| Bleve 索引目录 | Master 启动时 `search.OpenIndex`（`subtitles_v{N}.bleve`） |
 | Redis 键（会话/缓存/限流） | 运行时按需创建 |
 | RocketMQ 业务 topic、订阅组、`%DLQ%` | compose 的 `rocketmq-init` 一次性任务；`%RETRY%` 由 broker 在首次需要时创建 |
 
@@ -165,17 +166,21 @@ UPSEEK_RETRY_TASK 必须是 message.type=DELAY 类型：出口限流遇到 429/-
 cd golang
 go build ./cmd/upseek
 
-# A) 标准路径：golang/config.yaml 已配置 mq.endpoint（必须先完成第 3 节）
+# A) 标准路径：单进程合跑 Master + Worker（golang/config.yaml 已配置 mq.endpoint）
 ./upseek
 
-# B) 使用仓库外的部署配置
+# B) 物理分离部署：Master 与纯无状态 Worker 独立运行
+UPSEEK_ROLE=master ./upseek
+UPSEEK_ROLE=worker ./upseek
+
+# C) 使用仓库外的部署配置
 UPSEEK_CONFIG=/etc/upseek/config.yaml ./upseek
 
-# C) 进程内轮询（仅单进程调试：无延迟重试 Topic / DLQ / 跨进程租约）
+# D) 进程内通道调度（仅 role=all 单进程调试：无延迟重试 Topic / DLQ / 跨进程租约）
 UPSEEK_DISPATCH_IN_PROCESS=1 ./upseek
 ```
 
-- 模型来自 `sys_config`：启动会补写缺失的 `ai.*.config`，并打印当前 `visual model` / `summary model`。
+- 模型来自 `sys_config`：Master 启动会补写缺失的 `ai.*.config`，并打印当前 `visual model` / `summary model`。
 
 健康检查：
 
@@ -184,7 +189,7 @@ curl -s http://127.0.0.1:8090/healthz   # {"status":"ok"}
 curl -s http://127.0.0.1:8090/readyz    # mysql / redis_core 状态
 ```
 
-后端进程持有 `bleve.root` 的文件锁，同一目录只能起一个实例。启动时先做两项修复：把超过 24h 的 `RUNNING` 行置 `FAILED(stale_running)`、按 `CurrentNormVersion` 补建 `INDEX`；MQ 模式下随后还会把 `PENDING` 任务重新投递，进程内模式则由轮询器直接认领。
+Master 进程持有 `bleve.root` 的文件锁，同一目录只能起一个 Master 实例（无状态 `role=worker` 实例可水平起任意多个）。Master 启动时先把超过 24h 的 `RUNNING` 行置 `FAILED(stale_running)`，并在后台静默同步 `norm_version != CurrentNormVersion` 的历史字幕索引；MQ 模式下随后把滞留 `PENDING` 任务补投递。
 
 ## 7. 首次登录与最小验收
 
@@ -196,13 +201,13 @@ curl -s -c /tmp/jar -H 'Content-Type: application/json' \
 
 浏览器打开 `http://127.0.0.1:5173`（第 8 节）后用同一账号登录，然后：
 
-1. 归档库 →「新建归档」：链接方式粘贴 B 站单视频链接；或「上传」方式选本地音视频（浏览器按 8MB 分片续传）。
-   - `upload/complete` 对顺序完整分片在合成前流式预校验整文件 SHA-256；所有路径都先合成到 `upseek-tmp` staging，复核对象 SHA-256 通过后再 `CopyObject` 到 `media/{id}/video.m4s`，永久桶不接收未校验对象，校验失败不翻 `media_ver`。
-2. 详情页看徽标推进：`MEDIA → {FRAMES, ASR} → VISUAL / INDEX`；`GET /api/v1/tasks` 可看任务记录。
-3. 详情页「AI 导读」手动生成一次；`summary_ver` 翻牌后可见章节。
+1. 归档库 →「新建归档」：链接方式粘贴 B 站单视频链接；或「本地文件」方式先选定/新建创作者，再选本地音视频（`POST /uploads/init` 命中全局 `cas_blob` 支持秒传软确认，否则浏览器按 8MB 多路并发分片上传至 `tmp/uploads/{session_id}/raw`）。
+   - `POST /uploads/{session_id}/complete` 合成后由服务端对 S3 实际对象流式验算真实 `SHA-256`，通过后原子 `Promote` 至 `blobs/xx/{sha256}`，单事务创建 `video_item` 并派发 `DEMUX` 提取时长、纯音轨与首帧封面，`blobs/` 永不接收未验算对象。
+2. 详情页看徽标推进：`FETCH → {ASR, VISUAL}`（链接抓取）或 `DEMUX → {ASR, VISUAL}`（本地上传），Bleve 字幕倒排与 Qdrant 向量由 Master 收尾内联提交；`GET /api/v1/tasks` 可看任务记录。
+3. 详情页「AI 导读」手动生成一次；`summary_status` 变为 `READY` 后可见章节。
 4. 检索页「搜台词」输入台词片段；「搜画面」输入描述、或粘贴/框选一张截图。
-5. `GET /api/v1/videos/{id}` 检查五个版本戳：`media_ver / cc_ver / asr_ver / visual_ver / summary_ver`。
-6. 归档库选中创作者 →「创作者详情」：核对归档数、总时长、最近归档与五轨覆盖；列表按发布时间倒序，点击视频进入详情，返回时保留筛选与滚动位置。
+5. `GET /api/v1/videos/{id}` 检查五个显式轨道状态：`media_status / cc_status / asr_status / visual_status / summary_status` 及 `cover_hash`。
+6. 归档库选中创作者 →「创作者详情」：核对头像、归档数、总时长、最近归档与五轨覆盖；列表按发布时间倒序，点击视频进入详情，返回时保留筛选与滚动位置。
 7. 桌面侧栏点品牌右侧的折叠按钮，确认缩为 72px 图标轨道、刷新后保持；≤760px 时折叠按钮隐藏，侧栏恢复顶部横向导航。
 
 ### 预览与批量入库
@@ -211,7 +216,7 @@ curl -s -c /tmp/jar -H 'Content-Type: application/json' \
 - 创作者主页依赖平台投稿列表：bilibili 会携带 buvid3 + WBI 尝试匿名访问，被风控时（`code -352` / `http 412`）返回 `502` 并提示配置 `extractor.bilibili.sessdata`；YouTube 频道页由 `yt-dlp --flat-playlist` 解析。
 - 前端「新建归档 → 链接抓取 → 预览」勾选后逐条调用 `POST /videos` 建档；单次上限 20 条。
 
-推理服务没起来时的表现：视觉服务不可用 → VISUAL 失败、画面检索无数据；ASR 不可用 → ASR 失败、INDEX 随上游失败、台词检索不可用。三者配置都能在 `sys_config` 里改，30s 生效，不需要重启后端。
+推理服务没起来时的表现：视觉服务不可用 → VISUAL 失败、画面检索无数据；ASR 不可用 → ASR 失败（若 `FETCH` 已拉取到平台原生 CC 字幕，CC 台词检索依然立即可用）。三者配置都能在 `sys_config` 里改，30s 生效，不需要重启后端。
 
 ## 8. 前端
 
@@ -229,7 +234,7 @@ npm run preview   # http://127.0.0.1:4173，同样代理 /api
 - 样式统一采用 Tailwind CSS 4 + shadcn-vue：`src/ui.css` 定义亮/暗双主题设计令牌并经 `@theme inline` 映射为语义工具类（含标准 Preflight 重置），视图与业务组件全部使用 Tailwind 工具类与 `shadcn-vue` 原语，不再维护独立的 `<style scoped>` 样式表。
 - 基础 UI 原语源码位于 `src/components/ui/`（button、input、textarea、native-select、switch、checkbox、badge、card、dialog、sheet、skeleton、sonner），需要调整全局控件质感时直接修改对应组件。
 
-ADMIN 登录后侧栏出现「管理」入口（`/admin`），可维护用户、AI 模型配置与运行配置；封面通过带会话 Cookie 的 `GET /api/v1/videos/{id}/cover` 读取，`<img>` 不需要额外的 Bearer 头。
+ADMIN 登录后侧栏出现「管理」入口（`/admin`），可维护用户、AI 模型配置与运行配置；封面与头像通过带会话 Cookie 的 `GET /api/v1/videos/{id}/cover?h={cover_hash}` / `GET /api/v1/creators/{id}/avatar?h={avatar_hash}` 流式读取（`Cache-Control: private, max-age=31536000, immutable`），`<img>` 不需要额外的 Bearer 头。
 
 ## 9. Python 推理服务
 
@@ -252,7 +257,7 @@ uv run python -m upseek_inference.serve visual --port 8102
 - local mode：proxy 用 `LocalMetadataService` 直读 broker 的 `subscriptionGroupTable`，不触发 `findSubscriptionGroupConfig` 的自动建组 → 订阅组必须预建（第 3 节）。
 - cluster mode：独立 `mqproxy`，经 broker 的 `GET_SUBSCRIPTIONGROUP_CONFIG` 读配置，该路径会自动建组。
 
-死信：消费超过重试上限的消息进入 `%DLQ%CG_GO_*`；`rocketmq-init` 预建六个死信 topic（local mode 不会在订阅时自动创建路由），后端以 `CG_GO_DLQ` 一次订阅全部。若 topic 被删，消费者每分钟重试接入，接入后把对应工单置 `FAILED(dead_letter)`。
+死信：消费超过重试上限的消息进入 `%DLQ%CG_GO_*`；`rocketmq-init` 预建六个死信 topic（local mode 不会在订阅时自动创建路由），Master 以 `CG_GO_DLQ` 一次订阅全部。若 topic 被删，消费者每分钟重试接入，接入后把对应工单置 `FAILED(dead_letter)`。
 
 ## 11. SeaweedFS 说明
 
@@ -262,7 +267,7 @@ uv run python -m upseek_inference.serve visual --port 8102
 
 ## 12. 运行期配置（sys_config）
 
-进程内 30s 缓存，热改无需重启。AI 模型参数全部在这里；DESIGN_v2 §2.3 定义语义，本节是操作速查。
+优先走 `redis-cache`（`upseek:cfg:<key>`，30s TTL，未配 Redis 时回退进程内 30s 缓存），写库时主动失效缓存，热改无需重启。AI 模型参数全部在这里；DESIGN_v2 §2.3 定义语义，本节是操作速查。
 
 ### AI Provider
 
@@ -274,36 +279,39 @@ uv run python -m upseek_inference.serve visual --port 8102
 | `ai.asr.config` | `moss_transcribe` | `{"driver":"local_python","endpoint":"http://127.0.0.1:8101"}` |
 | `ai.llm.config` | `stub` | `{"driver":"stub"}` |
 
-- `driver`：视觉与 LLM 支持 `local_python` / `openai_compat` / `bailian` / `stub`；ASR 一期只实现 `local_python`（`audio_url` + `hotwords` 契约），其余 driver 会明确报错。`stub` 只用于无模型联调，不是默认部署形态。
+- `driver`：视觉与 LLM 支持 `local_python` / `openai_compat` / `bailian` / `stub`；ASR 一期实现 `local_python`（`multipart/form-data` 二进制音频流 + `hotwords` 主契约，兼容 JSON `audio_url` 供本地调试），其余 driver 会明确报错。`stub` 只用于无模型联调，不是默认部署形态。
 - 视觉条目的 `credential` 会作为 `Authorization: Bearer` 头发给编码服务；`model` 为空时用空间名。
-- LLM 条目可加 `"vision": true`：`SUMMARY` 生成时会把 `cover_key` 的预签名 URL 作为 `image_url` 一并送模型；未声明则只发文本。
+- LLM 条目可加 `"vision": true`：`SUMMARY` 生成时会把 `cover_hash` 对应的 WebP 编码为 `data:image/webp;base64,...` 一并送模型；未声明则只发文本。
 - **models 的 key 就是向量空间**：Qdrant 集合为 `visual_frames_{key}`。`active_model` 决定写入与检索用哪个空间；切换后旧空间的点保留但对检索不可见（读时按 `visual_model` 派生 OUTDATED）。
 - 改 `active_model` 后 30s 内生效、无需重启；需要清 embedding 查询缓存时见第 13 节。
-- VISUAL 工单在认领时把当前条目快照进 `payload_json`，任务中途改配置不会串空间。
+- Master 派发算力工单时把当前激活模型条目快照进 `WorkMessage`，任务中途改配置不会串空间。
 
 ### 配置读写接口（ADMIN）
 
-- `GET /api/v1/config/ai`：返回 visual/asr/llm 三份配置，`credential` 脱敏成 `sk-***`。
-- `PUT /api/v1/config/ai/{visual|asr|llm}`：请求体就是配置 JSON。写入前校验 `active_model ∈ models`、driver 合法、endpoint 可探活（`local_python` 探 `/readyz` 并核对 `model` 与 `mrl_dims`；`openai_compat` / `bailian` 探 `/models`），失败返回 `422` 和 `detail`。
+- `GET /api/v1/config/ai`：返回 visual/asr/llm 三份配置，`credential` 脱敏成 `***`（长度 > 6 时保留前 3 位加 `***`）。
+- `PUT /api/v1/config/ai/{visual|asr|llm}`：请求体就是配置 JSON。写入前校验 `active_model ∈ models`、driver 合法、endpoint 可探活（`local_python` 探 `/readyz` 并核对 `model` 与 `mrl_dims`；`openai_compat` / `bailian` 探 `/models`），失败返回 `422` 和 `detail`。`POST /api/v1/config/ai/{name}/test` 可在不落库的前提下探活草稿。
 - 脱敏后的 `credential` 原样回传时会按模型名恢复库里的明文，管理面不需要持有密钥。
+- `GET / PATCH /api/v1/config/sys`：批量读取与修改其余运行期旋钮（支持按 key 重置回默认值）。
 
-### 用户管理接口（ADMIN）
+### 用户与会话管理接口
 
-- `GET /api/v1/users`：列出 `id / username / role / status / created_at`。
-- `POST /api/v1/users`：请求体 `{"username":"...","password":"...","role":"VIEWER|MEMBER|ADMIN"}`；用户名唯一，密码至少 8 位。
-- `PATCH /api/v1/users/{id}`：`{"status"?: "ACTIVE|DISABLED", "role"?: "..."}`。禁用或改角色会删除该用户全部 Redis 会话（旧 Cookie 立即 401）；不允许禁用自己。
+- `GET /api/v1/users`（ADMIN）：列出 `id / username / role / status / created_at`。
+- `POST /api/v1/users`（ADMIN）：请求体 `{"username":"...","password":"...","role":"VIEWER|MEMBER|ADMIN"}`；用户名唯一，密码至少 8 位。
+- `PATCH /api/v1/users/{id}`（ADMIN）：支持修改 `status`（`ACTIVE|DISABLED`）、`role`、`password` 或传 `"revoke_sessions": true`。禁用、改角色、重置密码或显式踢线都会删除该用户全部 Redis 会话（旧 Cookie 立即 401）；不允许禁用或踢线自己，且系统至少保留一个活跃 ADMIN。
+- `DELETE /api/v1/users/{id}`（ADMIN）：删除用户并清理其会话（不允许删自己或最后一个 ADMIN）。
+- `POST /api/v1/auth/password` / `POST /api/v1/auth/sessions/revoke-others`（全角色自服务）：修改本人密码或踢掉本账号其他终端登录态。
 - 首次启动仍按 `admin.username` / `admin.password`（或 `UPSEEK_ADMIN_USERNAME` / `UPSEEK_ADMIN_PASSWORD` 覆盖；空密码自动生成随机初始口令并打日志）初始化默认 ADMIN。
 
 ### 其他旋钮
 
-| key | 默认 | 说明 |
+| key | 默认 JSON | 说明 |
 |---|---|---|
-| `extractor.bilibili` | 无 | `{"sessdata": "..."}`，缺失时 CC 轨落 `NULL` |
-| `summary.auto` | `false` | 建档时是否把 `SUMMARY` 烘进 DAG |
+| `extractor.bilibili` | `{"sessdata":""}` | 未填或失效时无法拉取需登录字幕，`cc_status` 保持 `PENDING`；无字幕视频置 `EMPTY` |
+| `summary.auto` | `{"enabled":false}` | 建档时是否把 `SUMMARY` 烘进 DAG |
 | `task.retention` | `{"done_days":30,"failed_days":90}` | 历史任务记录清理周期 |
-| `search.subtitle.m` | `2000` | 字幕命中归组前的 Top-M |
-| `search.visual.k` | `4000` | 画面检索单次取回候选点数 |
-| `search.visual.min_score` | `0.55` | 画面检索帧级相似度阈值，低于该值的帧在归组前丢弃；0 表示不过滤 |
+| `search.subtitle.m` | `{"m":2000}` | 字幕命中归组前的 Top-M |
+| `search.visual.k` | `{"k":4000}` | 画面检索单次取回候选点数 |
+| `search.visual.min_score` | `{"min_score":0.55}` | 画面检索帧级相似度阈值，低于该值的帧在归组前丢弃；0 表示不过滤 |
 | `ratelimit.{login,search,ingest,summary}` | 见代码 | `{"limit": N, "window_sec": W}` |
 
 ### 日志

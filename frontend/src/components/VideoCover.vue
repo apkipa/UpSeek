@@ -2,25 +2,31 @@
 import { ref, watch } from "vue"
 import { api } from "../api"
 
-const props = defineProps<{ id: number; ver?: number | null; alt?: string }>()
+const props = defineProps<{ id: number; hash?: string | null; alt?: string }>()
+const emit = defineEmits<{ error: [] }>()
 const failed = ref(false)
 
 watch(
-  () => [props.id, props.ver],
+  () => [props.id, props.hash],
   () => {
     failed.value = false
   },
 )
+
+function onError() {
+  failed.value = true
+  emit("error")
+}
 </script>
 
 <template>
   <img
-    v-if="!failed"
+    v-if="hash && !failed"
     class="block h-full w-full bg-[color:var(--cover-bg-2)] object-cover"
-    :src="api.cover(id, ver ?? 0)"
+    :src="api.cover(id, hash)"
     :alt="alt ?? ''"
     loading="lazy"
-    @error="failed = true"
+    @error="onError"
   >
   <div
     v-else

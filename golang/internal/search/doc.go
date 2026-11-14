@@ -21,6 +21,7 @@ type Anchor struct {
 type Doc struct {
 	VideoItemID uint64             `json:"video_item_id"`
 	Track       string             `json:"track"`
+	Hash        string             `json:"hash,omitempty"`
 	NormSeq     string             `json:"norm_seq"`
 	CaseMask    string             `json:"case_mask"`
 	Anchors     []Anchor           `json:"anchors"`

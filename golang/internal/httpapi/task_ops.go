@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"upseek/internal/blob"
 	"upseek/internal/tasks"
 )
 
@@ -31,8 +31,6 @@ type groupMember struct {
 	Payload []byte
 }
 
-// openLockedGroup starts a transaction, takes the video_item lock first, and
-// then locks every row of the dispatch record (matching closeTask's lock order).
 func (s *Server) openLockedGroup(c *gin.Context) (uint64, uint64, []groupMember, *sql.Tx, bool) {
 	groupID, ok := s.groupIDParam(c)
 	if !ok {
@@ -72,7 +70,6 @@ func (s *Server) openLockedGroup(c *gin.Context) (uint64, uint64, []groupMember,
 	return groupID, members[0].VideoID, members, tx, true
 }
 
-// loadGroup locks every row of one dispatch record.
 func loadGroup(ctx context.Context, tx *sql.Tx, groupID uint64) ([]groupMember, error) {
 	rows, err := tx.QueryContext(ctx,
 		"SELECT id, video_item_id, task_type, status, payload_json FROM video_task WHERE group_id = ? ORDER BY id FOR UPDATE", groupID)
@@ -81,7 +78,7 @@ func loadGroup(ctx context.Context, tx *sql.Tx, groupID uint64) ([]groupMember, 
 	}
 	defer func() { _ = rows.Close() }()
 
-	out := make([]groupMember, 0, 6)
+	out := make([]groupMember, 0, 4)
 	for rows.Next() {
 		var m groupMember
 		if err := rows.Scan(&m.ID, &m.VideoID, &m.Type, &m.Status, &m.Payload); err != nil {
@@ -92,8 +89,6 @@ func loadGroup(ctx context.Context, tx *sql.Tx, groupID uint64) ([]groupMember, 
 	return out, rows.Err()
 }
 
-// retryTaskGroup resets the FAILED members of one record so the dispatcher picks
-// them up again. Rows are processed in insertion order, which is upstream first.
 func (s *Server) retryTaskGroup(c *gin.Context) {
 	groupID, videoID, members, tx, ok := s.openLockedGroup(c)
 	if !ok {
@@ -130,6 +125,7 @@ func (s *Server) retryTaskGroup(c *gin.Context) {
 	}
 
 	reset := make([]uint64, 0, len(failed))
+	resetPending := make([]groupMember, 0, len(failed))
 	for _, m := range failed {
 		status := tasks.StatusPending
 		for _, in := range tasks.InputsOf(m.Type) {
@@ -149,25 +145,34 @@ func (s *Server) retryTaskGroup(c *gin.Context) {
 			}
 		}
 		if _, err := tx.ExecContext(ctx,
-			"UPDATE video_task SET status = ?, error_msg = NULL, retry_count = retry_count + 1 WHERE id = ?",
+			"UPDATE video_task SET status = ?, error_msg = NULL, retry_count = 0, updated_at = NOW(3) WHERE id = ?",
 			status, m.ID); err != nil {
 			fail(c, http.StatusInternalServerError, "db_error")
 			return
 		}
 		reset = append(reset, m.ID)
+		if status == tasks.StatusPending {
+			resetPending = append(resetPending, m)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
-	s.dispatchGroup(ctx, groupID)
+	postCtx := context.WithoutCancel(ctx)
+	if s.blob != nil {
+		for _, id := range reset {
+			_ = s.blob.Delete(postCtx, blob.TmpCancelKey(id))
+		}
+	}
+	for _, m := range resetPending {
+		s.dispatchSingle(postCtx, groupID, m.ID, videoID, m.Type, 0)
+	}
 	s.hub.Publish(videoID)
 	c.JSON(http.StatusOK, gin.H{"group_id": groupID, "reset": reset})
 }
 
-// cancelTaskGroup flips every non-terminal member to CANCELLED. Cancelled
-// records never revive.
 func (s *Server) cancelTaskGroup(c *gin.Context) {
 	groupID, videoID, members, tx, ok := s.openLockedGroup(c)
 	if !ok {
@@ -176,19 +181,19 @@ func (s *Server) cancelTaskGroup(c *gin.Context) {
 	defer func() { _ = tx.Rollback() }()
 	ctx := c.Request.Context()
 
-	active := 0
+	var nonTerminal []groupMember
 	for _, m := range members {
 		if !tasks.IsTerminal(m.Status) {
-			active++
+			nonTerminal = append(nonTerminal, m)
 		}
 	}
-	if active == 0 {
+	if len(nonTerminal) == 0 {
 		fail(c, http.StatusConflict, "record_already_terminal")
 		return
 	}
 
 	res, err := tx.ExecContext(ctx,
-		"UPDATE video_task SET status = ? WHERE group_id = ? AND status IN (?, ?, ?)",
+		"UPDATE video_task SET status = ?, updated_at = NOW(3) WHERE group_id = ? AND status IN (?, ?, ?)",
 		tasks.StatusCancelled, groupID, tasks.StatusWaiting, tasks.StatusPending, tasks.StatusRunning)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
@@ -199,20 +204,14 @@ func (s *Server) cancelTaskGroup(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
-	// A cancelled upload session must not linger in S3 (§3.1.3⑦).
-	for _, m := range members {
-		if m.Type != tasks.TypeMedia || m.Status != tasks.StatusRunning || len(m.Payload) == 0 {
-			continue
-		}
-		var p struct {
-			Driver   string `json:"driver"`
-			UploadID string `json:"upload_id"`
-		}
-		if json.Unmarshal(m.Payload, &p) != nil || p.Driver != "upload" || p.UploadID == "" {
-			continue
-		}
-		if err := s.blob.AbortMultipart(ctx, s.blob.Tmp, uploadStagingKey(m.VideoID), p.UploadID); err != nil {
-			slog.Warn("cancel group: abort multipart", "group_id", groupID, "video_id", m.VideoID, "err", err)
+
+	postCtx := context.WithoutCancel(ctx)
+	if s.blob != nil {
+		for _, m := range nonTerminal {
+			// Cooperative cancellation tombstone polled by stateless Workers.
+			if perr := s.blob.PutBytes(postCtx, blob.TmpCancelKey(m.ID), []byte("1"), "text/plain"); perr != nil {
+				slog.Warn("cancel group: write cancel tombstone", "task_id", m.ID, "err", perr)
+			}
 		}
 	}
 
@@ -220,9 +219,6 @@ func (s *Server) cancelTaskGroup(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"group_id": groupID, "cancelled": n})
 }
 
-// deleteTaskGroup physically removes a fully terminal record. It deliberately
-// does not check version stamps: §3.2 lists that dangling-stamp risk as an open
-// question of the archive flow rather than a delete precondition.
 func (s *Server) deleteTaskGroup(c *gin.Context) {
 	groupID, videoID, members, tx, ok := s.openLockedGroup(c)
 	if !ok {

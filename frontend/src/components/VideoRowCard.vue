@@ -34,7 +34,7 @@ const emit = defineEmits<{ open: [id: number] }>()
         ? 'h-20 w-[142px]'
         : 'h-[93px] w-[166px] max-[940px]:h-[66px] max-[940px]:w-[118px]'"
     >
-      <VideoCover v-if="video.cover_key" :id="video.id" :ver="video.media_ver" :alt="video.title" />
+      <VideoCover v-if="video.cover_hash" :id="video.id" :hash="video.cover_hash" :alt="video.title" />
       <span
         v-else
         class="grid h-full w-full place-content-center justify-items-center gap-1.5 bg-[radial-gradient(circle_at_50%_30%,var(--accent-soft),transparent_62%)] text-[10px] tracking-[0.04em] text-muted-foreground"

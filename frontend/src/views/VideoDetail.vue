@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
-import { ArrowLeft, RefreshCw, Copy, Sparkles, Search as SearchIcon, Ban, RotateCcw, Wand2, Trash2, X, LoaderCircle, Captions, AudioLines, ScanSearch, Gauge, ExternalLink, Clock3, CalendarDays, Film, Images, TextSearch, Play, UserRound } from '@lucide/vue'
+import { ArrowLeft, RefreshCw, Copy, Sparkles, Search as SearchIcon, Ban, RotateCcw, Wand2, Trash2, X, LoaderCircle, Captions, AudioLines, ScanSearch, Gauge, ExternalLink, Clock3, CalendarDays, Film, Play, UserRound } from '@lucide/vue'
 import { api, fmtSeconds, type Snapshot, type SubtitleHit, type Video, type VisualHit } from '../api'
 import AlertBanner from '../components/AlertBanner.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -33,11 +33,14 @@ const searchedVisual = ref(false)
 const inVideoTrack = ref('')
 const inVideoMode = ref<'subtitle' | 'visual'>('subtitle')
 const redoTarget = ref('visual')
-// media redo re-fetches the platform source and is only valid for URL_FETCH;
-// a local upload has no upstream stream to re-read.
+// media redo re-runs cover/audio extraction for FILE_UPLOAD (when video_hash
+// is present) or re-fetches the platform source for URL_FETCH.
 const redoTargets = computed(() => {
   const all = ['media', 'asr', 'index', 'visual', 'summary']
-  return video.value?.ingest_mode === 'FILE_UPLOAD' ? all.filter((t) => t !== 'media') : all
+  if (video.value?.ingest_mode === 'FILE_UPLOAD' && !video.value?.has_video) {
+    return all.filter((t) => t !== 'media')
+  }
+  return all
 })
 watch(
   redoTargets,
@@ -179,24 +182,44 @@ watch(
 
 const tagList = computed(() => video.value?.tags ?? [])
 
+function applySnapshotToVideo(snap: Snapshot) {
+  const v = video.value
+  if (!v || v.id !== snap.video_item_id) return
+  v.duration_sec = snap.duration_sec
+  v.cover_hash = snap.cover_hash
+  v.media_status = snap.media_status
+  v.cc_status = snap.cc_status
+  v.asr_status = snap.asr_status
+  v.visual_status = snap.visual_status
+  v.visual_state = snap.visual_state
+  v.visual_model = snap.visual_model
+  v.summary_status = snap.summary_status
+  v.norm_version = snap.norm_version
+}
+
 watch(
-  () => snapshot.value?.summary_ver,
-  async (ver, old) => {
-    if (ver !== old) await loadSummary()
+  () => snapshot.value,
+  (snap) => {
+    if (snap) applySnapshotToVideo(snap)
   },
 )
 
-// Media stamp changes mean duration/cover were just backfilled by FRAMES, so the
-// video row itself has to be re-read, not just the task snapshot.
 watch(
-  () => snapshot.value?.media_ver,
-  async (ver) => {
-    if (ver !== video.value?.media_ver) {
-      try {
-        video.value = await api.video(props.id)
-      } catch {
-        // keep the previous row
-      }
+  () => {
+    const snap = snapshot.value
+    if (!snap) return ''
+    const sumTask = snap.tasks.find((t) => t.type === 'SUMMARY')
+    return `${snap.summary_status}:${sumTask?.id ?? 0}:${sumTask?.status ?? ''}`
+  },
+  async (next, prev) => {
+    if (!next || next === prev) return
+    const snap = snapshot.value
+    if (!snap) return
+    if (
+      (prev === '' && snap.summary_status === 'READY' && !summary.value) ||
+      (prev !== '' && (snap.summary_status === 'READY' || summary.value !== null))
+    ) {
+      await loadSummary()
     }
   },
 )
@@ -260,7 +283,14 @@ watch(
   (snap) => {
     if (!summaryRequested.value || !snap) return
     const task = snap.tasks.find((t) => t.type === 'SUMMARY')
-    if (snap.summary_ver || task?.status === 'FAILED' || task?.status === 'CANCELLED') summaryRequested.value = false
+    if (
+      task?.status === 'DONE' ||
+      task?.status === 'FAILED' ||
+      task?.status === 'CANCELLED' ||
+      (!task && snap.summary_status === 'READY')
+    ) {
+      summaryRequested.value = false
+    }
   },
 )
 const sseLabel = computed(() => {
@@ -316,7 +346,11 @@ async function redo() {
   error.value = ''
   try {
     const res = await api.redoVideo(props.id, redoTarget.value)
-    toast(`已创建重做任务组 #${res.group_id}（${Object.keys(res.tasks).length} 个任务）`, 'ok')
+    if (res.reindexed) {
+      toast('台词索引已同步重建', 'ok')
+    } else {
+      toast(`已创建重做任务组 #${res.group_id}（${Object.keys(res.tasks ?? {}).length} 个任务）`, 'ok')
+    }
   } catch (e) {
     error.value = friendlyError(e)
     toast(error.value, 'error')
@@ -374,7 +408,7 @@ async function cancelRunning() {
   if (!group) return
   const confirmed = await confirmDialog({
     title: '取消任务组',
-    message: '取消当前任务组？正在运行的上传会话会被中止，已完成的产物保留。',
+    message: '取消当前任务组？正在运行的阶段会收到取消标记，已完成的产物保留。',
     confirmText: '取消任务',
     danger: true,
   })
@@ -392,15 +426,13 @@ async function cancelRunning() {
 }
 
 async function reloadSnapshot() {
-  // SSE is authoritative while it is live. After a write action the row still
-  // has to move immediately, and with the stream down the task snapshot must be
-  // rebuilt from REST or the controls keep showing the pre-action state.
+  // Always refresh both video and snapshot after an explicit write action so
+  // buttons and task badges update immediately even if the SSE stream lags.
   const id = props.id
   try {
     const [v, snap] = await Promise.all([api.video(id), api.snapshot(id)])
     if (id !== props.id) return
     video.value = v
-    if (sseState.value === 'live') return
     snapshot.value = snap
   } catch {
     // best effort
@@ -506,11 +538,10 @@ const taskProgress = computed(() => {
 })
 
 const taskLabels: Record<string, string> = {
-  MEDIA: '媒体',
-  FRAMES: '抽帧',
+  FETCH: '媒体抓取',
+  DEMUX: '媒体解复用',
   ASR: '语音识别',
   VISUAL: '画面索引',
-  INDEX: '台词索引',
   SUMMARY: 'AI 导读',
 }
 const statusLabels: Record<string, string> = {
@@ -529,16 +560,13 @@ function statusLabel(status: string): string {
 }
 function taskIcon(type: string): Component {
   switch (type) {
-    case 'MEDIA':
+    case 'FETCH':
+    case 'DEMUX':
       return Film
-    case 'FRAMES':
-      return Images
     case 'ASR':
       return AudioLines
     case 'VISUAL':
       return ScanSearch
-    case 'INDEX':
-      return TextSearch
     case 'SUMMARY':
       return Sparkles
     default:
@@ -546,10 +574,7 @@ function taskIcon(type: string): Component {
   }
 }
 
-// The two retrieval tracks open independently once their own artifacts settle
-// (§1.2): subtitle needs INDEX DONE plus both source verdicts, visual needs a
-// positive generation. Controls stay hidden until then instead of failing at
-// the API.
+// The two retrieval tracks open independently once their own artifacts settle.
 const subtitleReady = computed(() => Boolean(snapshot.value?.tracks?.subtitle))
 const visualReady = computed(() => Boolean(snapshot.value?.tracks?.visual))
 
@@ -621,7 +646,7 @@ function jump(url: string | undefined) {
                 {{ video.creator_name }}
               </button>
               <a
-                v-if="video.creator_space_url"
+                v-if="video.creator_space_url && /^https?:\/\//i.test(video.creator_space_url)"
                 :href="video.creator_space_url"
                 target="_blank"
                 rel="noreferrer"
@@ -636,7 +661,7 @@ function jump(url: string | undefined) {
             <span>{{ ingestModeText(video.ingest_mode) }}</span>
             <span v-if="video.pub_time" class="inline-flex items-center gap-1"><CalendarDays :size="13" />{{ fmtDay(video.pub_time) }}</span>
             <a
-              v-if="video.source_url"
+              v-if="video.source_url && /^https?:\/\//i.test(video.source_url)"
               :href="video.source_url"
               target="_blank"
               rel="noreferrer"
@@ -648,10 +673,10 @@ function jump(url: string | undefined) {
         </div>
 
         <div
-          v-if="video.cover_key"
+          v-if="video.cover_hash"
           class="h-[133px] w-[236px] flex-none overflow-hidden rounded-[10px] border border-border shadow-[var(--shadow)] max-[640px]:h-[180px] max-[640px]:w-full"
         >
-          <VideoCover :id="video.id" :ver="video.media_ver" :alt="video.title" />
+          <VideoCover :id="video.id" :hash="video.cover_hash" :alt="video.title" />
         </div>
       </div>
 
@@ -712,9 +737,9 @@ function jump(url: string | undefined) {
           </span>
           AI 导读
         </h3>
-        <Button v-if="canWrite && snapshot && (!snapshot.summary_ver || stale)" type="button" :disabled="busy || summaryInFlight" @click="regenerate">
+        <Button v-if="canWrite && snapshot && (snapshot.summary_status !== 'READY' || stale)" type="button" :disabled="busy || summaryInFlight" @click="regenerate">
           <LoaderCircle v-if="summaryInFlight" class="animate-spin" :size="15" />
-          {{ summaryInFlight ? "生成中…" : snapshot.summary_ver ? "重新生成" : "生成 AI 章节导读" }}
+          {{ summaryInFlight ? "生成中…" : snapshot.summary_status === "READY" ? "重新生成" : "生成 AI 章节导读" }}
         </Button>
       </header>
 
@@ -773,7 +798,10 @@ function jump(url: string | undefined) {
         </Button>
       </div>
 
-      <p v-if="!subtitleReady && !visualReady" class="m-0 text-[13px] text-muted-foreground">台词索引与画面索引尚未就绪。</p>
+      <p v-if="!subtitleReady && !visualReady && video?.visual_state === 'OUTDATED'" class="m-0 text-[13px] text-muted-foreground">
+        台词索引尚未就绪；画面索引因模型空间切换已过期，请重做画面索引或切回原模型。
+      </p>
+      <p v-else-if="!subtitleReady && !visualReady" class="m-0 text-[13px] text-muted-foreground">台词索引与画面索引尚未就绪。</p>
 
       <ul v-if="hits.length" class="m-0 grid list-none gap-2.5 p-0">
         <li

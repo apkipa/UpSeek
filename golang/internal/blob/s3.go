@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -18,19 +19,16 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
-// Client is the S3 gateway wrapper. SeaweedFS speaks the S3 API; path-style
-// addressing is required because the bucket is a path segment.
+// Client wraps S3 operations against the single private internal bucket
+// (DESIGN_v2 §3.1: blobs/{hex[:2]}/{sha256_hex} + tmp/{task_id}/...).
+// SeaweedFS speaks the S3 API; path-style addressing is required because the
+// bucket is a path segment.
 type Client struct {
-	s3 *s3.Client
-
-	Perm string
-	Tmp  string
+	s3     *s3.Client
+	Bucket string
 }
 
-func New(endpoint, region, key, secret, permBucket, tmpBucket string) (*Client, error) {
-	// SeaweedFS is always addressed with an explicit endpoint and static keys;
-	// skipping config.LoadDefaultConfig keeps the SSO/STS/signin chain, which
-	// this deployment never uses, out of the binary (§7.3).
+func New(endpoint, region, key, secret, bucket string) (*Client, error) {
 	cfg := aws.Config{
 		Region:      region,
 		Credentials: credentials.NewStaticCredentialsProvider(key, secret, ""),
@@ -40,12 +38,76 @@ func New(endpoint, region, key, secret, permBucket, tmpBucket string) (*Client, 
 		o.BaseEndpoint = aws.String(endpoint)
 		o.UsePathStyle = true
 	})
-	return &Client{s3: c, Perm: permBucket, Tmp: tmpBucket}, nil
+	return &Client{s3: c, Bucket: bucket}, nil
 }
 
-func (c *Client) CreateMultipart(ctx context.Context, bucket, key string) (string, error) {
+// IsValidSHA256Hex reports whether s is a 64-character lowercase hex digest.
+func IsValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// NormalizeSHA256Hex lowercases and trims s, returning ("", false) if invalid.
+func NormalizeSHA256Hex(s string) (string, bool) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if !IsValidSHA256Hex(s) {
+		return "", false
+	}
+	return s, true
+}
+
+// CASKey returns the canonical immutable CAS key blobs/{hex[:2]}/{hex}.
+func CASKey(sha256Hex string) string {
+	norm, ok := NormalizeSHA256Hex(sha256Hex)
+	if !ok {
+		return "blobs/__/invalid"
+	}
+	return "blobs/" + norm[:2] + "/" + norm
+}
+
+// TmpPrefix returns the task-isolated staging prefix tmp/{task_id}/.
+func TmpPrefix(taskID uint64) string {
+	return fmt.Sprintf("tmp/%d/", taskID)
+}
+
+// TmpAttemptPrefix returns the attempt-isolated staging prefix
+// tmp/{task_id}/{attempt}/ nested under TmpPrefix(taskID).
+func TmpAttemptPrefix(taskID uint64, attempt int) string {
+	if attempt < 0 {
+		attempt = 0
+	}
+	return fmt.Sprintf("tmp/%d/%d/", taskID, attempt)
+}
+
+// TmpUploadSessionKey returns the session-isolated multipart upload staging key
+// tmp/uploads/{session_id}/raw.
+func TmpUploadSessionKey(sessionID string) string {
+	return "tmp/uploads/" + sessionID + "/raw"
+}
+
+// TmpCancelKey returns the cooperative cancellation tombstone key, kept outside
+// TmpPrefix(taskID) so staging cleanup never erases the cancellation marker.
+func TmpCancelKey(taskID uint64) string {
+	return fmt.Sprintf("tmp/cancel/%d", taskID)
+}
+
+// SHA256Bytes returns the lowercase hex SHA-256 of data.
+func SHA256Bytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func (c *Client) CreateMultipart(ctx context.Context, key string) (string, error) {
 	out, err := c.s3.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
-		Bucket: aws.String(bucket),
+		Bucket: aws.String(c.Bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {
@@ -55,9 +117,9 @@ func (c *Client) CreateMultipart(ctx context.Context, bucket, key string) (strin
 }
 
 // UploadPart returns the ETag S3 assigned to the part.
-func (c *Client) UploadPart(ctx context.Context, bucket, key, uploadID string, part int32, body io.Reader) (string, error) {
+func (c *Client) UploadPart(ctx context.Context, key, uploadID string, part int32, body io.Reader) (string, error) {
 	out, err := c.s3.UploadPart(ctx, &s3.UploadPartInput{
-		Bucket:     aws.String(bucket),
+		Bucket:     aws.String(c.Bucket),
 		Key:        aws.String(key),
 		UploadId:   aws.String(uploadID),
 		PartNumber: aws.Int32(part),
@@ -69,14 +131,14 @@ func (c *Client) UploadPart(ctx context.Context, bucket, key, uploadID string, p
 	return aws.ToString(out.ETag), nil
 }
 
-func (c *Client) ListParts(ctx context.Context, bucket, key, uploadID string) ([]types.Part, error) {
+func (c *Client) ListParts(ctx context.Context, key, uploadID string) ([]types.Part, error) {
 	var (
 		parts []types.Part
 		mark  *string
 	)
 	for {
 		out, err := c.s3.ListParts(ctx, &s3.ListPartsInput{
-			Bucket:           aws.String(bucket),
+			Bucket:           aws.String(c.Bucket),
 			Key:              aws.String(key),
 			UploadId:         aws.String(uploadID),
 			PartNumberMarker: mark,
@@ -92,8 +154,8 @@ func (c *Client) ListParts(ctx context.Context, bucket, key, uploadID string) ([
 	}
 }
 
-func (c *Client) CompleteMultipart(ctx context.Context, bucket, key, uploadID string) error {
-	parts, err := c.ListParts(ctx, bucket, key, uploadID)
+func (c *Client) CompleteMultipart(ctx context.Context, key, uploadID string) error {
+	parts, err := c.ListParts(ctx, key, uploadID)
 	if err != nil {
 		return fmt.Errorf("CompleteMultipart: %w", err)
 	}
@@ -108,7 +170,7 @@ func (c *Client) CompleteMultipart(ctx context.Context, bucket, key, uploadID st
 		})
 	}
 	_, err = c.s3.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
-		Bucket:          aws.String(bucket),
+		Bucket:          aws.String(c.Bucket),
 		Key:             aws.String(key),
 		UploadId:        aws.String(uploadID),
 		MultipartUpload: &types.CompletedMultipartUpload{Parts: completed},
@@ -119,9 +181,9 @@ func (c *Client) CompleteMultipart(ctx context.Context, bucket, key, uploadID st
 	return nil
 }
 
-func (c *Client) AbortMultipart(ctx context.Context, bucket, key, uploadID string) error {
+func (c *Client) AbortMultipart(ctx context.Context, key, uploadID string) error {
 	_, err := c.s3.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
-		Bucket:   aws.String(bucket),
+		Bucket:   aws.String(c.Bucket),
 		Key:      aws.String(key),
 		UploadId: aws.String(uploadID),
 	})
@@ -131,10 +193,11 @@ func (c *Client) AbortMultipart(ctx context.Context, bucket, key, uploadID strin
 	return nil
 }
 
-// ObjectSHA256 streams the object and returns its SHA-256 hex digest and size.
-func (c *Client) ObjectSHA256(ctx context.Context, bucket, key string) (string, int64, error) {
+// ObjectSHA256 streams the stored object and returns its ground-truth SHA-256
+// hex digest and byte length.
+func (c *Client) ObjectSHA256(ctx context.Context, key string) (string, int64, error) {
 	out, err := c.s3.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(bucket),
+		Bucket: aws.String(c.Bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {
@@ -150,36 +213,44 @@ func (c *Client) ObjectSHA256(ctx context.Context, bucket, key string) (string, 
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// PresignGet returns a time-limited GET URL for the inference service.
-func (c *Client) PresignGet(ctx context.Context, bucket, key string, ttl time.Duration) (string, error) {
-	pc := s3.NewPresignClient(c.s3)
-	out, err := pc.PresignGetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(bucket),
+// GetStream opens an object body stream and its Content-Length for zero-buffer
+// HTTP forwarding (covers, avatars). Caller must close the returned ReadCloser.
+func (c *Client) GetStream(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	out, err := c.s3.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(c.Bucket),
 		Key:    aws.String(key),
-	}, func(o *s3.PresignOptions) { o.Expires = ttl })
+	})
 	if err != nil {
-		return "", err
+		return nil, 0, err
 	}
-	return out.URL, nil
+	return out.Body, aws.ToInt64(out.ContentLength), nil
 }
 
-// GetBytes reads a bounded object into memory.
-func (c *Client) GetBytes(ctx context.Context, bucket, key string) ([]byte, error) {
+// GetBytes reads a bounded object (<= 64 MiB) into memory.
+func (c *Client) GetBytes(ctx context.Context, key string) ([]byte, error) {
+	const maxBytes = 64 << 20
 	out, err := c.s3.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(bucket),
+		Bucket: aws.String(c.Bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = out.Body.Close() }()
-	return io.ReadAll(io.LimitReader(out.Body, 64<<20))
+	buf, err := io.ReadAll(io.LimitReader(out.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(buf) > maxBytes {
+		return nil, fmt.Errorf("GetBytes %s: object exceeds %d bytes", key, maxBytes)
+	}
+	return buf, nil
 }
 
 // DownloadTo streams an object into a local file.
-func (c *Client) DownloadTo(ctx context.Context, bucket, key, path string) error {
+func (c *Client) DownloadTo(ctx context.Context, key, path string) error {
 	out, err := c.s3.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(bucket),
+		Bucket: aws.String(c.Bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {
@@ -198,9 +269,9 @@ func (c *Client) DownloadTo(ctx context.Context, bucket, key, path string) error
 	return f.Close()
 }
 
-func (c *Client) PutBytes(ctx context.Context, bucket, key string, data []byte, contentType string) error {
+func (c *Client) PutBytes(ctx context.Context, key string, data []byte, contentType string) error {
 	_, err := c.s3.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:      aws.String(bucket),
+		Bucket:      aws.String(c.Bucket),
 		Key:         aws.String(key),
 		Body:        bytes.NewReader(data),
 		ContentType: aws.String(contentType),
@@ -211,9 +282,18 @@ func (c *Client) PutBytes(ctx context.Context, bucket, key string, data []byte, 
 	return nil
 }
 
-// DownloadURLToFile streams an HTTP resource to disk, honouring per-platform
-// request headers.
+// PutBytesHashed uploads data to key and returns its SHA-256 hex digest and size.
+func (c *Client) PutBytesHashed(ctx context.Context, key string, data []byte, contentType string) (string, int64, error) {
+	if err := c.PutBytes(ctx, key, data, contentType); err != nil {
+		return "", 0, err
+	}
+	return SHA256Bytes(data), int64(len(data)), nil
+}
+
+// DownloadURLToFile streams a bounded HTTP resource (<= 64 MiB, such as cover
+// or avatar images) to disk, honouring per-platform request headers.
 func DownloadURLToFile(ctx context.Context, hc *http.Client, target string, headers map[string]string, path string) (int64, error) {
+	const maxDownloadBytes = 64 << 20
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return 0, err
@@ -233,19 +313,23 @@ func DownloadURLToFile(ctx context.Context, hc *http.Client, target string, head
 	if err != nil {
 		return 0, err
 	}
-	n, err := io.Copy(f, resp.Body)
+	n, err := io.Copy(f, io.LimitReader(resp.Body, maxDownloadBytes+1))
 	if cerr := f.Close(); err == nil {
 		err = cerr
+	}
+	if err == nil && n > maxDownloadBytes {
+		_ = os.Remove(path)
+		return 0, fmt.Errorf("download %s: exceeds %d bytes", target, maxDownloadBytes)
 	}
 	return n, err
 }
 
-// CopyObject performs a server-side copy inside one bucket.
-func (c *Client) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string) error {
+// CopyObject performs a server-side copy inside c.Bucket.
+func (c *Client) CopyObject(ctx context.Context, srcKey, dstKey string) error {
 	_, err := c.s3.CopyObject(ctx, &s3.CopyObjectInput{
-		Bucket:     aws.String(dstBucket),
+		Bucket:     aws.String(c.Bucket),
 		Key:        aws.String(dstKey),
-		CopySource: aws.String(srcBucket + "/" + srcKey),
+		CopySource: aws.String(c.Bucket + "/" + srcKey),
 	})
 	if err != nil {
 		return fmt.Errorf("CopyObject: %w", err)
@@ -253,65 +337,72 @@ func (c *Client) CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, d
 	return nil
 }
 
-// UploadFileMultipart streams a local file into S3 with fixed-size parts.
-func (c *Client) UploadFileMultipart(ctx context.Context, bucket, key, path string, partSize int64) error {
+// UploadFileMultipart streams a local file into S3 with fixed-size parts while
+// computing its SHA-256 hex digest on the fly.
+func (c *Client) UploadFileMultipart(ctx context.Context, key, path string, partSize int64) (string, int64, error) {
+	if partSize <= 0 {
+		partSize = 8 << 20
+	}
 	f, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("UploadFileMultipart: %w", err)
+		return "", 0, fmt.Errorf("UploadFileMultipart: %w", err)
 	}
 	defer func() { _ = f.Close() }()
-	uploadID, err := c.CreateMultipart(ctx, bucket, key)
+	uploadID, err := c.CreateMultipart(ctx, key)
 	if err != nil {
-		return fmt.Errorf("UploadFileMultipart: %w", err)
+		return "", 0, fmt.Errorf("UploadFileMultipart: %w", err)
 	}
+	h := sha256.New()
 	chunk := make([]byte, partSize)
-	var part int32
+	var (
+		part  int32
+		total int64
+	)
 	for {
 		n, rerr := io.ReadFull(f, chunk)
 		if n > 0 {
 			part++
-			if _, err := c.UploadPart(ctx, bucket, key, uploadID, part, bytes.NewReader(chunk[:n])); err != nil {
-				c.abortDetached(ctx, bucket, key, uploadID)
-				return fmt.Errorf("UploadFileMultipart: %w", err)
+			if _, err := c.UploadPart(ctx, key, uploadID, part, bytes.NewReader(chunk[:n])); err != nil {
+				c.abortDetached(ctx, key, uploadID)
+				return "", total, fmt.Errorf("UploadFileMultipart: %w", err)
 			}
+			_, _ = h.Write(chunk[:n])
+			total += int64(n)
 		}
 		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
 			break
 		}
 		if rerr != nil {
-			c.abortDetached(ctx, bucket, key, uploadID)
-			return rerr
+			c.abortDetached(ctx, key, uploadID)
+			return "", total, rerr
 		}
 	}
 	if part == 0 {
-		c.abortDetached(ctx, bucket, key, uploadID)
-		return fmt.Errorf("empty file %s", path)
+		c.abortDetached(ctx, key, uploadID)
+		return "", 0, fmt.Errorf("empty file %s", path)
 	}
-	if err := c.CompleteMultipart(ctx, bucket, key, uploadID); err != nil {
-		c.abortDetached(ctx, bucket, key, uploadID)
-		return fmt.Errorf("UploadFileMultipart: %w", err)
+	if err := c.CompleteMultipart(ctx, key, uploadID); err != nil {
+		c.abortDetached(ctx, key, uploadID)
+		return "", total, fmt.Errorf("UploadFileMultipart: %w", err)
 	}
-	return nil
+	return hex.EncodeToString(h.Sum(nil)), total, nil
 }
 
-// abortDetached aborts a multipart session even when the worker's context was
-// cancelled. A cancelled context would make the abort request itself fail and
-// leave the session until the bucket lifecycle reaps it.
-func (c *Client) abortDetached(ctx context.Context, bucket, key, uploadID string) {
+func (c *Client) abortDetached(ctx context.Context, key, uploadID string) {
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	_ = c.AbortMultipart(actx, bucket, key, uploadID)
+	_ = c.AbortMultipart(actx, key, uploadID)
 }
 
 // AbortMultipartUploads aborts every incomplete multipart upload under prefix.
-func (c *Client) AbortMultipartUploads(ctx context.Context, bucket, prefix string) error {
+func (c *Client) AbortMultipartUploads(ctx context.Context, prefix string) error {
 	var (
 		keyMarker string
 		idMarker  string
 	)
 	for {
 		in := &s3.ListMultipartUploadsInput{
-			Bucket: aws.String(bucket),
+			Bucket: aws.String(c.Bucket),
 			Prefix: aws.String(prefix),
 		}
 		if keyMarker != "" {
@@ -329,7 +420,7 @@ func (c *Client) AbortMultipartUploads(ctx context.Context, bucket, prefix strin
 				continue
 			}
 			if _, err := c.s3.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
-				Bucket:   aws.String(bucket),
+				Bucket:   aws.String(c.Bucket),
 				Key:      up.Key,
 				UploadId: up.UploadId,
 			}); err != nil {
@@ -345,14 +436,14 @@ func (c *Client) AbortMultipartUploads(ctx context.Context, bucket, prefix strin
 }
 
 // ListKeys returns every object key under prefix.
-func (c *Client) ListKeys(ctx context.Context, bucket, prefix string) ([]string, error) {
+func (c *Client) ListKeys(ctx context.Context, prefix string) ([]string, error) {
 	var (
 		token *string
 		keys  []string
 	)
 	for {
 		out, err := c.s3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket:            aws.String(bucket),
+			Bucket:            aws.String(c.Bucket),
 			Prefix:            aws.String(prefix),
 			ContinuationToken: token,
 		})
@@ -372,11 +463,11 @@ func (c *Client) ListKeys(ctx context.Context, bucket, prefix string) ([]string,
 }
 
 // DeletePrefix removes every object under a prefix.
-func (c *Client) DeletePrefix(ctx context.Context, bucket, prefix string) error {
+func (c *Client) DeletePrefix(ctx context.Context, prefix string) error {
 	var token *string
 	for {
 		out, err := c.s3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket:            aws.String(bucket),
+			Bucket:            aws.String(c.Bucket),
 			Prefix:            aws.String(prefix),
 			ContinuationToken: token,
 		})
@@ -388,7 +479,7 @@ func (c *Client) DeletePrefix(ctx context.Context, bucket, prefix string) error 
 				continue
 			}
 			if _, err := c.s3.DeleteObject(ctx, &s3.DeleteObjectInput{
-				Bucket: aws.String(bucket),
+				Bucket: aws.String(c.Bucket),
 				Key:    obj.Key,
 			}); err != nil {
 				return fmt.Errorf("DeletePrefix: %w", err)
@@ -401,9 +492,9 @@ func (c *Client) DeletePrefix(ctx context.Context, bucket, prefix string) error 
 	}
 }
 
-func (c *Client) Delete(ctx context.Context, bucket, key string) error {
+func (c *Client) Delete(ctx context.Context, key string) error {
 	_, err := c.s3.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(bucket),
+		Bucket: aws.String(c.Bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {
@@ -412,9 +503,9 @@ func (c *Client) Delete(ctx context.Context, bucket, key string) error {
 	return nil
 }
 
-func (c *Client) Head(ctx context.Context, bucket, key string) (int64, error) {
+func (c *Client) Head(ctx context.Context, key string) (int64, error) {
 	out, err := c.s3.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(bucket),
+		Bucket: aws.String(c.Bucket),
 		Key:    aws.String(key),
 	})
 	if err != nil {

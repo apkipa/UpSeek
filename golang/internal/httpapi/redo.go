@@ -1,48 +1,64 @@
 package httpapi
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
+	"upseek/internal/orchestrator"
 	"upseek/internal/tasks"
 )
 
-// redoScopes are the static closures of DESIGN_v2 §3.3.1, entry node first.
-// SUMMARY belongs to no other closure.
+// redoScopes are the static async compute closures of DESIGN_v2 §3.4.
+// "media" branches by ingest_mode via redoMediaScope; "index" runs synchronously
+// via Bleve IndexVideoSubtitles without creating an async video_task row.
 var redoScopes = map[string][]string{
-	"media":   {tasks.TypeMedia, tasks.TypeFrames, tasks.TypeASR, tasks.TypeVisual, tasks.TypeIndex},
-	"visual":  {tasks.TypeFrames, tasks.TypeVisual},
-	"asr":     {tasks.TypeASR, tasks.TypeIndex},
-	"index":   {tasks.TypeIndex},
+	"visual":  {tasks.TypeVisual},
+	"asr":     {tasks.TypeASR},
 	"summary": {tasks.TypeSummary},
+}
+
+func redoMediaScope(ingestMode string) []string {
+	if ingestMode == "FILE_UPLOAD" {
+		return []string{tasks.TypeDemux, tasks.TypeASR, tasks.TypeVisual}
+	}
+	return []string{tasks.TypeFetch, tasks.TypeASR, tasks.TypeVisual}
 }
 
 type redoRequest struct {
 	Target string `json:"target"`
 }
 
-// redoVideo appends a fresh dispatch group for one artefact entry point. The
-// video row lock serializes the slot check against concurrent dispatch.
 func (s *Server) redoVideo(c *gin.Context) {
 	videoID, ok := s.videoIDParam(c)
 	if !ok {
 		return
 	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxSmallJSONBody)
 	var req redoRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		fail(c, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	scope, ok := redoScopes[req.Target]
-	if !ok {
-		fail(c, http.StatusBadRequest, "invalid_target")
+
+	ctx := c.Request.Context()
+	if req.Target == "index" {
+		s.redoSubtitleIndex(c, videoID)
 		return
 	}
 
-	ctx := c.Request.Context()
+	scope, isStatic := redoScopes[req.Target]
+	if req.Target != "media" && !isStatic {
+		fail(c, http.StatusBadRequest, "invalid_target")
+		return
+	}
+	if req.Target == "summary" && !s.checkRateLimit(c, "summary") {
+		return
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
@@ -51,11 +67,22 @@ func (s *Server) redoVideo(c *gin.Context) {
 	defer func() { _ = tx.Rollback() }()
 
 	var (
-		sourceURL  string
-		ingestMode string
+		sourceURL   string
+		ingestMode  string
+		externalID  string
+		partID      string
+		pageNo      int
+		mediaStatus string
+		ccStatus    string
+		asrStatus   string
+		videoHash   []byte
+		platform    string
 	)
 	err = tx.QueryRowContext(ctx,
-		"SELECT source_url, ingest_mode FROM video_item WHERE id = ? FOR UPDATE", videoID).Scan(&sourceURL, &ingestMode)
+		"SELECT v.source_url, v.ingest_mode, v.external_id, v.part_id, v.page_no, "+
+			"v.media_status, v.cc_status, v.asr_status, v.video_hash, COALESCE(c.platform, 'other') "+
+			"FROM video_item v LEFT JOIN creator c ON c.id = v.creator_id WHERE v.id = ? FOR UPDATE",
+		videoID).Scan(&sourceURL, &ingestMode, &externalID, &partID, &pageNo, &mediaStatus, &ccStatus, &asrStatus, &videoHash, &platform)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "video_not_found")
 		return
@@ -65,34 +92,74 @@ func (s *Server) redoVideo(c *gin.Context) {
 		return
 	}
 
-	var mediaPayload any
-	if req.Target == "media" {
-		// Re-fetching needs a platform source. Local uploads have none and 补传
-		// is out of scope (§3.2), so this entry point stays closed for them.
-		if ingestMode != "URL_FETCH" || sourceURL == "" {
+	var fetchPayload any
+	slotCheck := scope
+	switch req.Target {
+	case "media":
+		slotCheck = []string{tasks.TypeFetch, tasks.TypeDemux, tasks.TypeASR, tasks.TypeVisual}
+		switch ingestMode {
+		case "FILE_UPLOAD":
+			if len(videoHash) != 32 {
+				fail(c, http.StatusConflict, "media_source_unavailable")
+				return
+			}
+			scope = redoMediaScope("FILE_UPLOAD")
+		case "URL_FETCH":
+			if externalID != "" && platform != "" && platform != "other" {
+				if pageNo < 1 {
+					pageNo = 1
+				}
+				fetchPayload = map[string]any{
+					"platform": platform,
+					"bvid":     externalID,
+					"cid":      partID,
+					"page_no":  pageNo,
+				}
+			} else {
+				if sourceURL == "" {
+					fail(c, http.StatusConflict, "media_source_unavailable")
+					return
+				}
+				ext := s.extractors.For(sourceURL)
+				if ext == nil || ext.Platform() == "other" {
+					fail(c, http.StatusConflict, "media_source_unavailable")
+					return
+				}
+				ids, aerr := ext.Analyze(sourceURL)
+				if aerr != nil {
+					fail(c, http.StatusConflict, "media_source_unavailable")
+					return
+				}
+				fetchPayload = map[string]any{
+					"platform": ext.Platform(),
+					"bvid":     ids.ExternalID,
+					"cid":      ids.PartID,
+					"page_no":  ids.PageNo,
+				}
+			}
+			scope = redoMediaScope("URL_FETCH")
+		default:
 			fail(c, http.StatusConflict, "media_source_unavailable")
 			return
 		}
-		ext := s.extractors.For(sourceURL)
-		if ext == nil || ext.Platform() == "other" {
-			fail(c, http.StatusConflict, "media_source_unavailable")
+	case "asr":
+		if mediaStatus != tasks.TrackReady {
+			fail(c, http.StatusConflict, "media_not_ready")
 			return
 		}
-		ids, aerr := ext.Analyze(sourceURL)
-		if aerr != nil {
-			fail(c, http.StatusConflict, "media_source_unavailable")
+	case "visual":
+		if len(videoHash) != 32 {
+			fail(c, http.StatusConflict, "media_not_ready")
 			return
 		}
-		mediaPayload = map[string]any{
-			"driver":   "fetch",
-			"platform": ext.Platform(),
-			"bvid":     ids.ExternalID,
-			"cid":      ids.PartID,
-			"page_no":  ids.PageNo,
+	case "summary":
+		if ccStatus != tasks.TrackReady && asrStatus != tasks.TrackReady {
+			fail(c, http.StatusConflict, "no_subtitles")
+			return
 		}
 	}
 
-	if busy, cerr := tasks.SlotConflict(ctx, tx, videoID, scope); cerr != nil {
+	if busy, cerr := tasks.SlotConflict(ctx, tx, videoID, slotCheck); cerr != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	} else if busy != "" {
@@ -100,8 +167,7 @@ func (s *Server) redoVideo(c *gin.Context) {
 		return
 	}
 
-	nodes := redoNodes(scope, mediaPayload)
-
+	nodes := redoNodes(scope, fetchPayload)
 	groupID, taskIDs, err := tasks.CreateGroup(ctx, tx, videoID, nodes)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
@@ -112,15 +178,45 @@ func (s *Server) redoVideo(c *gin.Context) {
 		return
 	}
 
-	s.dispatchGroup(ctx, groupID)
-	s.hub.Publish(videoID)
+	s.dispatchGroup(context.WithoutCancel(ctx), groupID)
+	if s.hub != nil {
+		s.hub.Publish(videoID)
+	}
 	c.JSON(http.StatusCreated, gin.H{"group_id": groupID, "tasks": taskIDs})
 }
 
-// redoNodes materializes one closure. In-scope inputs have no verdict yet at
-// creation time, so only nodes whose inputs all live outside the set start
-// PENDING; the rest wait for their in-scope parents (§3.1.3①).
-func redoNodes(scope []string, mediaPayload any) []tasks.Node {
+func (s *Server) redoSubtitleIndex(c *gin.Context, videoID uint64) {
+	ctx := c.Request.Context()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if !s.lockVideoOrFail(c, tx, videoID) {
+		return
+	}
+	if busy, cerr := tasks.SlotConflict(ctx, tx, videoID, []string{tasks.TypeFetch, tasks.TypeDemux, tasks.TypeASR}); cerr != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	} else if busy != "" {
+		c.JSON(http.StatusConflict, gin.H{"error": "slot_busy", "task_type": busy})
+		return
+	}
+	_ = tx.Rollback()
+
+	if err := s.search.IndexVideoSubtitles(ctx, videoID, orchestrator.CurrentNormVersion); err != nil {
+		fail(c, http.StatusBadGateway, "index_error")
+		return
+	}
+	if s.hub != nil {
+		s.hub.Publish(videoID)
+	}
+	c.JSON(http.StatusOK, gin.H{"reindexed": videoID, "norm_version": orchestrator.CurrentNormVersion})
+}
+
+func redoNodes(scope []string, fetchPayload any) []tasks.Node {
 	inScope := make(map[string]bool, len(scope))
 	for _, t := range scope {
 		inScope[t] = true
@@ -135,8 +231,8 @@ func redoNodes(scope []string, mediaPayload any) []tasks.Node {
 			}
 		}
 		node := tasks.Node{Type: t, Status: status}
-		if t == tasks.TypeMedia {
-			node.Payload = mediaPayload
+		if t == tasks.TypeFetch {
+			node.Payload = fetchPayload
 		}
 		nodes = append(nodes, node)
 	}

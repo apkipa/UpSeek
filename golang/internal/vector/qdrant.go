@@ -70,7 +70,7 @@ func Between(key string, gte, lte *int64) Condition {
 	return Condition{Key: key, Range: &Range{Gte: gte, Lte: lte}}
 }
 
-// EnsureCollection creates the collection plus the five payload indexes from
+// EnsureCollection creates the collection plus the four payload indexes from
 // DESIGN_v2 §6.2 when it does not exist yet.
 func (c *Client) EnsureCollection(ctx context.Context, name string, dim int) error {
 	code, raw, err := c.do(ctx, http.MethodGet, "/collections/"+name, nil)
@@ -114,7 +114,6 @@ func (c *Client) EnsureCollection(ctx context.Context, name string, dim int) err
 		schema string
 	}{
 		{"video_item_id", "integer"},
-		{"visual_ver", "integer"},
 		{"creator_id", "integer"},
 		{"platform", "keyword"},
 		{"pub_ts", "integer"},

@@ -1,43 +1,65 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api, fmtSeconds, type PreviewItem } from '../api'
+import {
+  ApiError,
+  api,
+  fmtSeconds,
+  type CreateCreatorPayload,
+  type ExistingVideoHint,
+  type PreviewItem,
+  type UploadCompletePayload,
+} from '../api'
 import { sha256File } from '../fileHash'
 import { friendlyError } from '../errors'
 import AlertBanner from '../components/AlertBanner.vue'
 import CreatorPicker from '../components/CreatorPicker.vue'
 import PageHeader from '../components/PageHeader.vue'
 import SegmentedBar from '../components/SegmentedBar.vue'
+import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { Card } from '../components/ui/card'
 import { Checkbox } from '../components/ui/checkbox'
 import { Input } from '../components/ui/input'
+import { NativeSelect } from '../components/ui/native-select'
 import { toast } from '../toast'
 import { beginUpload, endUpload, updateUpload } from '../uploadState'
 import { confirmDialog } from '../dialog'
-import { UploadCloud, Link2, ArrowLeft, Video, LoaderCircle, ListChecks } from '@lucide/vue'
+import { UploadCloud, Link2, ArrowLeft, Video, LoaderCircle, ListChecks, UserPlus } from '@lucide/vue'
 
 // `active` mirrors the /new route. The component stays mounted while the route
 // is elsewhere so an in-flight upload is not aborted by navigation.
 const props = defineProps<{ active: boolean }>()
-// background marks an upload that finished after the user left the page. The
-// shell still has to refresh the library, but must not open the detail view
-// behind their back.
-type UploadDone = { id: number; count: number; background?: boolean }
+// background marks an upload that finished after the user left the page;
+// existing opens an already-archived item without firing a "created" toast.
+type UploadDone = { id: number; count: number; background?: boolean; existing?: boolean }
 const emit = defineEmits<{ close: []; done: [result: UploadDone] }>()
 
 const PREVIEW_LIMIT = 20
 // Kept out of template prop literals: @vue/language-core 3.3.14 rewrites "//"
 // inside component attributes into block comments (vuejs/language-tools#6240).
 const urlPlaceholder = 'https://www.bilibili.com/video/BV... 或 https://space.bilibili.com/...'
+const creatorUrlPlaceholder = '粘贴 B 站 / YouTube 视频或创作者主页链接'
 
-type ResumeRecord = { videoId: number; title: string; creatorId: number; size: number; name: string; lastModified: number }
-const RESUME_KEY = 'upseek.upload.resume'
+type ResumeRecord = {
+  sessionId: string
+  sha256: string
+  size: number
+  name: string
+  lastModified: number
+  savedAt?: number
+}
+const RESUME_KEY = 'upseek.upload.resume.v2'
+const RESUME_MAX_AGE_MS = 12 * 3600 * 1000
+const RESUME_MAX_ENTRIES = 30
 
 const mode = ref<'file' | 'url'>('file')
 const creatorId = ref<number>(0)
-const creatorPicker = ref<{ reload: () => Promise<void> } | null>(null)
+const creatorPicker = ref<{ reload: () => Promise<void>; selectCreator: (c: { id: number; platform: string; platform_uid: string; name: string; avatar_hash: string; space_url: string; video_count: number }) => void } | null>(null)
+const newCreatorKind = ref<'other' | 'url' | 'bilibili' | 'youtube'>('other')
 const newName = ref('')
 const newUID = ref('')
+const newCreatorUrl = ref('')
+const creatingCreator = ref(false)
 const title = ref('')
 // URL_FETCH and FILE_UPLOAD each own their source field. Sharing one ref let a
 // URL typed in one mode silently become the external link of the other.
@@ -57,7 +79,7 @@ const pageEl = ref<HTMLElement | null>(null)
 const dragActive = ref(false)
 const closedWhileBusy = ref(false)
 const coverPreview = ref('')
-const createdGroupId = ref(0)
+const activeSessionId = ref('')
 const cancelRequested = ref(false)
 const titleEdited = ref(false)
 const previewUrl = ref('')
@@ -65,6 +87,16 @@ let previewSeq = 0
 let abort: AbortController | null = null
 
 const selectedSize = computed(() => (file.value ? formatSize(file.value.size) : ''))
+const selectablePreviewIndexes = computed(() =>
+  previewItems.value
+    .map((item, idx) => (item.archived_video_id ? -1 : idx))
+    .filter((idx) => idx >= 0),
+)
+const allSelectablePicked = computed(
+  () =>
+    selectablePreviewIndexes.value.length > 0 &&
+    selectablePreviewIndexes.value.every((idx) => picked.value.includes(idx)),
+)
 
 onMounted(() => {
   window.addEventListener('beforeunload', onBeforeUnload)
@@ -80,8 +112,6 @@ watch(
   () => props.active,
   async (active) => {
     if (!active) return
-    // Entering the page starts a new archive. Keep the live upload state when
-    // it is still running so the progress view remains meaningful.
     if (!busy.value) resetForm()
     void creatorPicker.value?.reload()
     closedWhileBusy.value = false
@@ -93,13 +123,9 @@ watch(
 
 watch(file, (f) => {
   revokeCover()
-  // The picker shows a thumbnail only for images; a video object URL in an
-  // <img> would render as a broken-image icon.
   if (f && f.type.startsWith('image/')) coverPreview.value = URL.createObjectURL(f)
 })
 
-// A preview is bound to the URL that produced it. Editing the URL invalidates
-// the list so a later submit cannot archive the previous link's items.
 watch(urlSource, (value) => {
   if (value.trim() === previewUrl.value) return
   previewSeq++
@@ -113,6 +139,7 @@ function revokeCover() {
   if (coverPreview.value) URL.revokeObjectURL(coverPreview.value)
   coverPreview.value = ''
 }
+
 function formatSize(n: number): string {
   if (n < 1024) return n + ' B'
   if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB'
@@ -127,8 +154,6 @@ function onBeforeUnload(ev: BeforeUnloadEvent) {
 }
 
 async function requestClose() {
-  // A preview is a request, not a reason to hold the user on the page. Drop
-  // its result (the sequence guard ignores the response) and leave normally.
   if (previewing.value) {
     previewSeq++
     previewing.value = false
@@ -152,10 +177,12 @@ function setPhase(text: string) {
   phase.value = text
   updateUpload(text, progress.value)
 }
+
 function setProgress(n: number) {
   progress.value = Math.max(0, Math.min(100, Math.round(n)))
   updateUpload(phase.value, progress.value)
 }
+
 function startBusy(name: string) {
   busy.value = true
   cancelRequested.value = false
@@ -163,18 +190,19 @@ function startBusy(name: string) {
   abort = new AbortController()
   beginUpload(name || '本地文件', cancelUpload)
 }
+
 function finishBusy() {
   busy.value = false
   abort = null
   endUpload()
 }
 
-// Drop everything that belongs to one page session. Called before a fresh
-// archive so a previous file/URL/title cannot be submitted by accident.
 function resetForm() {
   mode.value = 'file'
+  newCreatorKind.value = 'other'
   newName.value = ''
   newUID.value = ''
+  newCreatorUrl.value = ''
   title.value = ''
   urlSource.value = ''
   fileSourceUrl.value = ''
@@ -188,7 +216,7 @@ function resetForm() {
   previewUrl.value = ''
   previewSeq++
   resumeHint.value = ''
-  createdGroupId.value = 0
+  activeSessionId.value = ''
   cancelRequested.value = false
   titleEdited.value = false
   dragActive.value = false
@@ -196,9 +224,6 @@ function resetForm() {
   updateUpload('', 0)
 }
 
-// A cancelled upload is over: clear the payload so switching modes or
-// returning cannot resubmit the abandoned file/URL. Keep the current tab and a
-// short outcome notice so the page still says why it is empty.
 function resetAfterCancel(message: string) {
   const keepMode = mode.value
   resetForm()
@@ -211,8 +236,6 @@ async function cancelUpload() {
   if (!busy.value) return
   if (mode.value === 'url') {
     cancelRequested.value = true
-    // The URL branch has no local chunks to stop; abort the createVideo call
-    // so the server's request context cancels the platform metadata fetch.
     abort?.abort()
     setPhase('正在取消')
     return
@@ -220,15 +243,11 @@ async function cancelUpload() {
   cancelRequested.value = true
   abort?.abort()
   setPhase('正在取消')
-  if (createdGroupId.value) {
-    try {
-      await api.cancelTask(createdGroupId.value)
-    } catch {
-      // The group may already be terminal; the aborted request is the main stop.
-    }
+  const sid = activeSessionId.value
+  activeSessionId.value = ''
+  if (sid) {
+    await api.uploadAbort(sid).catch(() => undefined)
   }
-  // submitUpload owns finishBusy: clearing busy here would let the request that
-  // is still in flight create and initialise the upload after this handler ran.
   setPhase('已取消')
   error.value = '上传已取消'
   if (file.value) dropResume(file.value)
@@ -239,9 +258,20 @@ function fileKey(f: File): string {
   return f.name + ':' + f.size + ':' + f.lastModified
 }
 
+function pruneResume(raw: Record<string, ResumeRecord>): Record<string, ResumeRecord> {
+  const now = Date.now()
+  const entries = Object.entries(raw).filter(([, rec]) => {
+    if (!rec || typeof rec.sessionId !== 'string') return false
+    if (rec.savedAt && now - rec.savedAt > RESUME_MAX_AGE_MS) return false
+    return true
+  })
+  entries.sort((a, b) => (b[1].savedAt ?? 0) - (a[1].savedAt ?? 0))
+  return Object.fromEntries(entries.slice(0, RESUME_MAX_ENTRIES))
+}
+
 function readResume(): Record<string, ResumeRecord> {
   try {
-    return JSON.parse(localStorage.getItem(RESUME_KEY) || '{}') as Record<string, ResumeRecord>
+    return pruneResume(JSON.parse(localStorage.getItem(RESUME_KEY) || '{}') as Record<string, ResumeRecord>)
   } catch {
     return {}
   }
@@ -249,7 +279,7 @@ function readResume(): Record<string, ResumeRecord> {
 
 function writeResume(all: Record<string, ResumeRecord>) {
   try {
-    localStorage.setItem(RESUME_KEY, JSON.stringify(all))
+    localStorage.setItem(RESUME_KEY, JSON.stringify(pruneResume(all)))
   } catch {
     // Storage can be unavailable; the upload still works without resume hints.
   }
@@ -257,7 +287,7 @@ function writeResume(all: Record<string, ResumeRecord>) {
 
 function saveResume(f: File, rec: ResumeRecord) {
   const all = readResume()
-  all[fileKey(f)] = rec
+  all[fileKey(f)] = { ...rec, savedAt: Date.now() }
   writeResume(all)
 }
 
@@ -275,11 +305,9 @@ function pickFile(ev: Event) {
 
 function acceptFile(f: File | null) {
   file.value = f
-  // Replacing the file should update a title that is still the previous
-  // filename, but never overwrite a title the user typed.
   if (f && !titleEdited.value) title.value = f.name.replace(/\.[^.]+$/, '')
   const rec = f ? readResume()[fileKey(f)] : undefined
-  resumeHint.value = rec ? '检测到未完成的上传会话，将续传 #' + rec.videoId : ''
+  resumeHint.value = rec ? '检测到未完成的上传分片，开始后将自动断点续传' : ''
 }
 
 function onDrop(ev: DragEvent) {
@@ -292,6 +320,80 @@ function clearFile() {
   file.value = null
   resumeHint.value = ''
   if (fileInput.value) fileInput.value.value = ''
+}
+
+function buildNewCreatorPayload(): CreateCreatorPayload | null {
+  if (newCreatorKind.value === 'url') {
+    const u = newCreatorUrl.value.trim()
+    if (!u) return null
+    return { url: u, name: newName.value.trim() || undefined }
+  }
+  if (newCreatorKind.value === 'other') {
+    const name = newName.value.trim()
+    if (!name) return null
+    return { platform: 'other', name }
+  }
+  const name = newName.value.trim()
+  const uid = newUID.value.trim()
+  if (!name || !uid) return null
+  return { platform: newCreatorKind.value, platform_uid: uid, name }
+}
+
+async function createCreatorNow(): Promise<number> {
+  error.value = ''
+  const payload = buildNewCreatorPayload()
+  if (!payload) {
+    if (newCreatorKind.value === 'url') error.value = '请粘贴平台视频或主页链接'
+    else if (newCreatorKind.value === 'other') error.value = '请填写自定义分类 / 创作者名称'
+    else error.value = '请填写平台创作者名称与 UID'
+    return 0
+  }
+  creatingCreator.value = true
+  try {
+    const created = await api.createCreator(payload)
+    creatorId.value = created.id
+    creatorPicker.value?.selectCreator(created)
+    newName.value = ''
+    newUID.value = ''
+    newCreatorUrl.value = ''
+    toast(
+      created.existing
+        ? '该平台创作者已存在，已自动选中：' + created.name
+        : '已创建创作者：' + created.name,
+      'ok',
+    )
+    return created.id
+  } catch (e) {
+    error.value = friendlyError(e)
+    toast(error.value, 'error')
+    return 0
+  } finally {
+    creatingCreator.value = false
+  }
+}
+
+function promptDuplicateVideo(existing: ExistingVideoHint): Promise<boolean> {
+  const who = existing.creator_name ? '（创作者：' + existing.creator_name + '）' : ''
+  return confirmDialog({
+    title: '检测到相同视频内容（CAS 秒传）',
+    message:
+      '归档库中已存在相同内容的视频《' +
+      existing.title +
+      '》' +
+      who +
+      '。点击「继续秒传新建」将 0 字节秒传创建新条目；点击「查看已有归档」直接打开该视频。',
+    confirmText: '继续秒传新建',
+    cancelText: '查看已有归档',
+  })
+}
+
+function promptExistingSource(existingId: number): Promise<boolean> {
+  return confirmDialog({
+    title: '该原片链接已归档',
+    message: '所选创作者下已存在同一原片归档（#' + existingId + '），是否直接打开已有视频？',
+    confirmText: '查看已有归档',
+    cancelText: '留在当前页',
+  })
 }
 
 async function submitUpload() {
@@ -308,109 +410,212 @@ async function submitUpload() {
     error.value = '请填写标题'
     return
   }
+
+  let resolvedCreatorId = creatorId.value
+  if (!resolvedCreatorId) {
+    if (buildNewCreatorPayload()) {
+      resolvedCreatorId = await createCreatorNow()
+      if (!resolvedCreatorId) return
+    } else {
+      error.value = '请先选择或创建创作者'
+      return
+    }
+  }
+
   const pickedFile = file.value
   startBusy(pickedFile.name)
-  createdGroupId.value = 0
-  let videoId = 0
+  activeSessionId.value = ''
+  let forceDuplicate = false
+
   try {
     setPhase('计算文件摘要')
     const digest = await sha256File(pickedFile, { signal: abort?.signal, onProgress: setProgress })
 
-    let init: Awaited<ReturnType<typeof api.uploadInit>> | null = null
     const saved = readResume()[fileKey(pickedFile)]
-    if (saved) {
-      setPhase('续传归档 #' + saved.videoId)
-      try {
-        init = await api.uploadInit(saved.videoId, digest, pickedFile.size, abort?.signal)
-        videoId = saved.videoId
-      } catch (e) {
-        if ((e as Error).name === 'AbortError') throw e
-        // The archive was deleted or its session no longer matches: start over.
-        dropResume(pickedFile)
-      }
+    const resumeSessionId =
+      saved && saved.sha256 === digest && saved.size === pickedFile.size ? saved.sessionId : undefined
+    if (saved && !resumeSessionId) {
+      dropResume(pickedFile)
     }
 
-    if (!init) {
-      setPhase('创建归档条目')
-      const payload: Record<string, unknown> = { title: title.value, source_url: fileSourceUrl.value.trim() }
-      if (creatorId.value) payload.creator_id = creatorId.value
-      else {
-        let uid = newUID.value.trim()
-        // A blank account is the same local identity for one signed-in user, so
-        // repeated uploads aggregate instead of creating one creator per file.
-        if (!uid) {
-          try {
-            uid = 'local:' + (await api.me()).id
-          } catch {
-            uid = 'local:' + Date.now().toString(36)
-          }
-        }
-        payload.creator = { platform: 'other', platform_uid: uid, name: newName.value || '本地上传' }
-      }
-      const created = await api.createVideo(payload)
-      videoId = created.id
-      createdGroupId.value = created.group_id
-      if (cancelRequested.value) {
-        // The cancel handler ran while the create request was in flight and had
-        // no group id yet; cancel the row now before any upload session starts.
-        await api.cancelTask(created.group_id).catch(() => undefined)
+    setPhase(resumeSessionId ? '恢复上传会话' : '初始化上传会话')
+    const init = await api.uploadInit(
+      {
+        creator_id: resolvedCreatorId,
+        source_url: fileSourceUrl.value.trim() || undefined,
+        file_sha256: digest,
+        total_size: pickedFile.size,
+        resume_session_id: resumeSessionId,
+      },
+      abort?.signal,
+    )
+    activeSessionId.value = init.session_id
+    if (cancelRequested.value) {
+      await api.uploadAbort(init.session_id).catch(() => undefined)
+      activeSessionId.value = ''
+      dropResume(pickedFile)
+      throw new DOMException('aborted', 'AbortError')
+    }
+
+    if (init.instant && init.existing_video) {
+      setPhase('检测到相同视频内容，等待确认')
+      const createNew = await promptDuplicateVideo(init.existing_video)
+      if (cancelRequested.value || abort?.signal.aborted) {
+        await api.uploadAbort(init.session_id).catch(() => undefined)
+        activeSessionId.value = ''
         dropResume(pickedFile)
         throw new DOMException('aborted', 'AbortError')
       }
-      saveResume(pickedFile, {
-        videoId,
-        title: title.value,
-        creatorId: creatorId.value,
-        size: pickedFile.size,
-        name: pickedFile.name,
-        lastModified: pickedFile.lastModified,
-      })
-      setPhase('初始化上传会话')
-      init = await api.uploadInit(videoId, digest, pickedFile.size, abort?.signal)
-      if (cancelRequested.value) {
-        await api.cancelTask(createdGroupId.value).catch(() => undefined)
+      if (!createNew) {
+        const targetId = init.existing_video.id
+        await api.uploadAbort(init.session_id).catch(() => undefined)
+        activeSessionId.value = ''
         dropResume(pickedFile)
-        throw new DOMException('aborted', 'AbortError')
+        resetForm()
+        emit('done', { id: targetId, count: 1, existing: true })
+        return
       }
+      forceDuplicate = true
     }
 
     const missing = init.missing_parts
     const total = init.total_parts
-    if (missing.length === 0) setProgress(100)
-    for (let i = 0; i < missing.length; i++) {
-      if (abort?.signal.aborted) throw new DOMException('aborted', 'AbortError')
-      const partNumber = missing[i]
-      const start = (partNumber - 1) * init.part_size
-      const end = Math.min(start + init.part_size, pickedFile.size)
-      setPhase('上传分片 ' + partNumber + '/' + total)
-      await api.uploadChunk(videoId, partNumber, pickedFile.slice(start, end), abort?.signal)
-      setProgress(((i + 1) / missing.length) * 100)
+    if (init.instant || missing.length === 0) {
+      setPhase(init.instant ? 'CAS 秒传命中，正在创建归档' : '分片已齐备，正在校验归档')
+      setProgress(100)
+    } else {
+      saveResume(pickedFile, {
+        sessionId: init.session_id,
+        sha256: digest,
+        size: pickedFile.size,
+        name: pickedFile.name,
+        lastModified: pickedFile.lastModified,
+      })
+      const partBytes = (partNumber: number) => {
+        const start = (partNumber - 1) * init.part_size
+        const end = Math.min(start + init.part_size, pickedFile.size)
+        return Math.max(0, end - start)
+      }
+      const missingBytes = missing.reduce((acc, partNumber) => acc + partBytes(partNumber), 0)
+      let uploadedBytes = Math.max(0, pickedFile.size - missingBytes)
+      let finishedParts = Math.max(0, total - missing.length)
+      let cursor = 0
+      let firstError: unknown = null
+      const concurrency = Math.min(4, missing.length)
+
+      const worker = async () => {
+        while (firstError === null) {
+          if (abort?.signal.aborted) throw new DOMException('aborted', 'AbortError')
+          const idx = cursor++
+          if (idx >= missing.length) return
+          const partNumber = missing[idx]
+          const start = (partNumber - 1) * init.part_size
+          const end = Math.min(start + init.part_size, pickedFile.size)
+          try {
+            await api.uploadChunk(init.session_id, partNumber, pickedFile.slice(start, end), abort?.signal)
+            uploadedBytes += Math.max(0, end - start)
+            finishedParts++
+            setPhase('并发上传分片 (' + finishedParts + '/' + total + ')')
+            setProgress((uploadedBytes / Math.max(1, pickedFile.size)) * 100)
+          } catch (err) {
+            if (firstError === null) {
+              firstError = err
+              abort?.abort()
+            }
+            return
+          }
+        }
+      }
+
+      setPhase('并发上传分片 (' + finishedParts + '/' + total + ')')
+      setProgress((uploadedBytes / Math.max(1, pickedFile.size)) * 100)
+      await Promise.all(Array.from({ length: concurrency }, () => worker()))
+      if (firstError !== null) throw firstError
     }
 
-    setPhase('合并并校验')
-    await api.uploadComplete(videoId, abort?.signal)
+    setPhase('校验 SHA-256 并创建归档')
+    const completeBody: UploadCompletePayload = {
+      creator_id: resolvedCreatorId,
+      title: title.value.trim(),
+      source_url: fileSourceUrl.value.trim(),
+      force_duplicate: forceDuplicate,
+    }
+    let completed: Awaited<ReturnType<typeof api.uploadComplete>>
+    try {
+      completed = await api.uploadComplete(init.session_id, completeBody, abort?.signal)
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'duplicate_content' && e.existingVideo) {
+        setPhase('检测到相同视频内容，等待确认')
+        const createNew = await promptDuplicateVideo(e.existingVideo)
+        if (cancelRequested.value || abort?.signal.aborted) {
+          throw new DOMException('aborted', 'AbortError')
+        }
+        if (!createNew) {
+          const targetId = e.existingVideo.id
+          await api.uploadAbort(init.session_id).catch(() => undefined)
+          activeSessionId.value = ''
+          dropResume(pickedFile)
+          resetForm()
+          emit('done', { id: targetId, count: 1, existing: true })
+          return
+        }
+        setPhase('正在秒传创建归档')
+        completed = await api.uploadComplete(
+          init.session_id,
+          { ...completeBody, force_duplicate: true },
+          abort?.signal,
+        )
+      } else {
+        throw e
+      }
+    }
+
+    activeSessionId.value = ''
     dropResume(pickedFile)
     resumeHint.value = ''
     setPhase('完成')
     setProgress(100)
+    const doneId = completed.id
     if (!props.active || closedWhileBusy.value) {
-      // The shell still owns the library refresh; a local toast here left the
-      // newly archived row invisible until a full page reload.
-      const doneId = videoId
       resetForm()
       emit('done', { id: doneId, count: 1, background: true })
     } else {
-      const doneId = videoId
       resetForm()
       emit('done', { id: doneId, count: 1 })
     }
   } catch (e) {
     if (cancelRequested.value || (e as Error).name === 'AbortError' || abort?.signal.aborted) {
       resetAfterCancel('上传已取消')
-    } else {
-      error.value = friendlyError(e)
-      toast(error.value, 'error')
+      return
     }
+    if (e instanceof ApiError && e.code === 'already_exists' && e.existingVideoId) {
+      const existingId = e.existingVideoId
+      const openIt = await promptExistingSource(existingId)
+      if (openIt) {
+        if (activeSessionId.value) {
+          void api.uploadAbort(activeSessionId.value).catch(() => undefined)
+          activeSessionId.value = ''
+        }
+        dropResume(pickedFile)
+        resetForm()
+        emit('done', { id: existingId, count: 1, existing: true })
+        return
+      }
+      activeSessionId.value = ''
+      setPhase('等待修改原片链接后重试')
+      error.value = friendlyError(e) + '（已上传分片保留，修改或清空原片链接后可免重传继续）'
+      toast(error.value, 'error')
+      return
+    }
+    if (
+      e instanceof ApiError &&
+      ['sha256_mismatch', 'upload_session_not_found', 'upload_session_lost', 'instant_blob_missing', 'size_mismatch'].includes(e.code)
+    ) {
+      dropResume(pickedFile)
+      resumeHint.value = ''
+    }
+    error.value = friendlyError(e)
+    toast(error.value, 'error')
   } finally {
     finishBusy()
   }
@@ -433,8 +638,6 @@ async function preview() {
     if (seq !== previewSeq || urlSource.value.trim() !== url) return
     previewItems.value = res.items
     previewUrl.value = url
-    // DESIGN_v2 §1.3: the preview is a picker, not a batch import. Nothing is
-    // selected until the user ticks the items to archive.
     picked.value = []
     if (!res.items.length) error.value = '没有解析到可归档的视频'
   } catch (e) {
@@ -445,16 +648,20 @@ async function preview() {
 }
 
 function togglePick(i: number) {
+  if (previewItems.value[i]?.archived_video_id) return
   picked.value = picked.value.includes(i) ? picked.value.filter((x) => x !== i) : [...picked.value, i]
 }
 
 function toggleAll() {
-  picked.value = picked.value.length === previewItems.value.length ? [] : previewItems.value.map((_, i) => i)
+  picked.value = allSelectablePicked.value ? [] : [...selectablePreviewIndexes.value]
 }
 
-// DESIGN_v2 §1.3: a pasted link is previewed first, then the user ticks the
-// videos/parts to archive. Submitting the raw link used to skip that picker and
-// silently create only the first part of a multi-part video.
+function openExistingPreview(videoId?: number) {
+  if (!videoId) return
+  resetForm()
+  emit('done', { id: videoId, count: 1, existing: true })
+}
+
 async function submitURL() {
   error.value = ''
   const url = urlSource.value.trim()
@@ -468,7 +675,6 @@ async function submitURL() {
     return
   }
   if (previewUrl.value !== url) {
-    // A stale picker must never submit the previous URL's items.
     previewItems.value = []
     picked.value = []
     previewUrl.value = ''
@@ -481,7 +687,7 @@ async function submitURL() {
 async function submitPicked() {
   error.value = ''
   if (!picked.value.length) {
-    error.value = '请至少勾选一条'
+    error.value = '请至少勾选一条未归档条目'
     return
   }
   if (picked.value.length > PREVIEW_LIMIT) {
@@ -493,6 +699,7 @@ async function submitPicked() {
   const failed: string[] = []
   const groups: number[] = []
   const succeeded = new Set<number>()
+  let lastCreatedId = 0
   let ok = 0
   try {
     for (let n = 0; n < pickedIndexes.length; n++) {
@@ -504,6 +711,7 @@ async function submitPicked() {
       try {
         const created = await api.createVideo({ mode: 'url', source_url: item.source_url }, abort?.signal)
         groups.push(created.group_id)
+        lastCreatedId = created.id
         succeeded.add(index)
         ok++
       } catch (e) {
@@ -521,18 +729,17 @@ async function submitPicked() {
 
     if (!failed.length) {
       setPhase('已归档 ' + ok + ' 条')
+      const jumpId = ok === 1 ? lastCreatedId : 0
       if (!props.active || closedWhileBusy.value) {
         resetForm()
-        emit('done', { id: 0, count: ok, background: true })
+        emit('done', { id: jumpId, count: ok, background: true })
       } else {
         resetForm()
-        emit('done', { id: 0, count: ok })
+        emit('done', { id: jumpId, count: ok })
       }
       return
     }
 
-    // Keep the page and the failed rows selected: leaving on a failed submit
-    // used to show a success toast while the error disappeared with it.
     if (ok > 0) {
       picked.value = pickedIndexes.filter((index) => !succeeded.has(index))
       error.value = '已归档 ' + ok + ' 条，' + failed.length + ' 条失败：' + failed.join('；')
@@ -552,7 +759,7 @@ async function submitPicked() {
   <div v-if="props.active" class="grid gap-4">
     <PageHeader
       title="新建归档"
-      subtitle="本地文件或链接抓取；上传中断后重新选择同一文件即可续传"
+      subtitle="本地文件或链接抓取；上传中断后重新选择同一文件即可断点续传"
       title-id="upload-title"
     >
       <template #icon><UploadCloud :size="19" /></template>
@@ -588,7 +795,7 @@ async function submitPicked() {
           <Link2 :size="15" />链接抓取
         </button>
       </SegmentedBar>
-      <span class="ml-auto text-xs text-muted-foreground">上传期间可切换页面，传输不中断</span>
+      <span class="ml-auto text-xs text-muted-foreground">上传期间可切换页面，未完成传输不产生脏记录</span>
     </div>
 
     <form
@@ -604,7 +811,7 @@ async function submitPicked() {
             <component :is="mode === 'file' ? Video : Link2" :size="16" class="text-brand" />
             <h3 class="m-0 text-[15px] font-semibold">{{ mode === "file" ? "视频信息" : "视频链接" }}</h3>
           </div>
-          <span class="text-xs text-muted-foreground">{{ mode === "file" ? "创作者、标题与原片链接" : "粘贴后先预览，再勾选" }}</span>
+          <span class="text-xs text-muted-foreground">{{ mode === "file" ? "先选定创作者，再填写标题" : "粘贴后先预览，再勾选" }}</span>
         </header>
 
         <template v-if="mode === 'file'">
@@ -613,32 +820,93 @@ async function submitPicked() {
             <CreatorPicker
               ref="creatorPicker"
               v-model="creatorId"
-              create-label="＋ 新建创作者"
+              create-label="＋ 新建创作者 / 自定义分类"
               auto-select-first
-              :disabled="busy"
+              :disabled="busy || creatingCreator"
               placeholder="搜索创作者"
             />
           </div>
-          <div v-if="!creatorId" class="grid grid-cols-2 gap-2.5 max-[560px]:grid-cols-1">
-            <label class="grid gap-1.5 text-xs text-muted-foreground">
-              <span>创作者名称</span>
-              <Input v-model="newName" :disabled="busy" placeholder="例如 某UP主" />
-            </label>
-            <label class="grid gap-1.5 text-xs text-muted-foreground">
-              <span>平台账号</span>
-              <Input v-model="newUID" :disabled="busy" placeholder="可留空" />
-            </label>
+
+          <div
+            v-if="!creatorId"
+            class="grid gap-2.5 rounded-[10px] border border-dashed border-border-strong bg-surface-subtle p-3"
+          >
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <span class="inline-flex items-center gap-1 font-medium text-foreground">
+                <UserPlus :size="14" class="text-brand" />新建创作者
+              </span>
+              <NativeSelect
+                v-model="newCreatorKind"
+                aria-label="创作者来源"
+                class="h-7 w-auto min-w-[140px] text-xs"
+                :disabled="busy || creatingCreator"
+              >
+                <option value="other">本地 / 自定义分类</option>
+                <option value="url">粘贴平台链接解析</option>
+                <option value="bilibili">Bilibili（手动 UID）</option>
+                <option value="youtube">YouTube（手动 UID）</option>
+              </NativeSelect>
+            </div>
+
+            <template v-if="newCreatorKind === 'url'">
+              <label class="grid gap-1 text-xs text-muted-foreground">
+                <span>平台视频或主页链接</span>
+                <Input
+                  v-model="newCreatorUrl"
+                  :disabled="busy || creatingCreator"
+                  :placeholder="creatorUrlPlaceholder"
+                />
+              </label>
+              <label class="grid gap-1 text-xs text-muted-foreground">
+                <span>备注名称（可选，留空自动读取平台昵称）</span>
+                <Input v-model="newName" :disabled="busy || creatingCreator" placeholder="留空则使用平台昵称" />
+              </label>
+            </template>
+
+            <template v-else-if="newCreatorKind === 'other'">
+              <label class="grid gap-1 text-xs text-muted-foreground">
+                <span>自定义分类 / 创作者名称</span>
+                <Input v-model="newName" :disabled="busy || creatingCreator" placeholder="例如 公开课录屏 / 团队分享" />
+              </label>
+            </template>
+
+            <template v-else>
+              <div class="grid grid-cols-2 gap-2 max-[560px]:grid-cols-1">
+                <label class="grid gap-1 text-xs text-muted-foreground">
+                  <span>创作者名称</span>
+                  <Input v-model="newName" :disabled="busy || creatingCreator" placeholder="例如 某UP主" />
+                </label>
+                <label class="grid gap-1 text-xs text-muted-foreground">
+                  <span>平台 UID</span>
+                  <Input v-model="newUID" :disabled="busy || creatingCreator" placeholder="例如 163637592 / UC..." />
+                </label>
+              </div>
+            </template>
+
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11.5px] text-muted-foreground">创建后自动选中，平台身份不可变</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                :disabled="busy || creatingCreator"
+                @click="createCreatorNow"
+              >
+                {{ creatingCreator ? "创建中…" : "创建并选中" }}
+              </Button>
+            </div>
           </div>
+
           <label class="grid gap-1.5 text-xs text-muted-foreground">
             <span>标题</span>
             <Input v-model="title" :disabled="busy" placeholder="视频标题" @input="titleEdited = true" />
           </label>
           <label class="grid gap-1.5 text-xs text-muted-foreground">
-            <span>外部链接</span>
+            <span>外部原片链接</span>
             <Input
               v-model="fileSourceUrl"
               :disabled="busy"
-              placeholder="可选，用于原片跳转"
+              placeholder="可选，用于命中时间点跳转原片"
               @blur="fileSourceUrl = fileSourceUrl.trim()"
             />
           </label>
@@ -668,7 +936,7 @@ async function submitPicked() {
             <h3 class="m-0 text-[15px] font-semibold">{{ mode === "file" ? "本地文件" : "选择条目" }}</h3>
           </div>
           <span class="text-xs text-muted-foreground">
-            {{ mode === "file" ? "8 MB 分片 · 断点续传" : (previewItems.length ? previewItems.length + " 条可选" : "预览后勾选") }}
+            {{ mode === "file" ? "SHA-256 秒传 · 4 路无锁并发续传" : (previewItems.length ? selectablePreviewIndexes.length + " 条可归档" : "预览后勾选") }}
           </span>
         </header>
 
@@ -731,21 +999,52 @@ async function submitPicked() {
               v-for="(item, i) in previewItems"
               :key="item.part_id + '-' + item.page_no"
               class="rounded-[9px] border px-2.5 py-2 transition-colors"
-              :class="picked.includes(i) ? 'border-brand/50 bg-brand/8' : 'border-border bg-surface-empty'"
+              :class="item.archived_video_id
+                ? 'border-border bg-surface-subtle opacity-75'
+                : picked.includes(i)
+                  ? 'border-brand/50 bg-brand/8'
+                  : 'border-border bg-surface-empty'"
             >
-              <label class="flex cursor-pointer items-center gap-2 text-[13px] text-foreground">
-                <Checkbox :model-value="picked.includes(i)" :disabled="busy" @update:model-value="togglePick(i)" />
+              <label
+                class="flex items-center gap-2 text-[13px] text-foreground"
+                :class="item.archived_video_id ? 'cursor-default' : 'cursor-pointer'"
+              >
+                <Checkbox
+                  :model-value="picked.includes(i)"
+                  :disabled="busy || Boolean(item.archived_video_id)"
+                  @update:model-value="togglePick(i)"
+                />
                 <img v-if="item.cover_url" :src="item.cover_url" alt="" loading="lazy" referrerpolicy="no-referrer" class="h-8 w-14 flex-none rounded-[5px] object-cover">
                 <span class="flex-1 truncate">{{ item.title }}<span v-if="item.part_title"> · {{ item.part_title }}</span></span>
-                <span class="text-xs text-muted-foreground tabular-nums">{{ fmtSeconds(item.duration_sec) }}</span>
+                <template v-if="item.archived_video_id">
+                  <Badge variant="ok" class="flex-none text-[11px]">已归档</Badge>
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="inline"
+                    class="flex-none text-xs"
+                    @click.stop.prevent="openExistingPreview(item.archived_video_id)"
+                  >
+                    查看
+                  </Button>
+                </template>
+                <span class="flex-none text-xs text-muted-foreground tabular-nums">{{ fmtSeconds(item.duration_sec) }}</span>
               </label>
             </li>
           </ul>
           <p v-else class="m-0 text-xs text-muted-foreground">
             粘贴链接并预览后，在这里勾选要归档的条目（单次最多 {{ PREVIEW_LIMIT }} 条）。
           </p>
-          <Button v-if="previewItems.length" type="button" variant="ghost" size="sm" class="justify-self-start" :disabled="busy" @click="toggleAll">
-            {{ picked.length === previewItems.length ? "取消全选" : "全选" }}
+          <Button
+            v-if="selectablePreviewIndexes.length"
+            type="button"
+            variant="ghost"
+            size="sm"
+            class="justify-self-start"
+            :disabled="busy"
+            @click="toggleAll"
+          >
+            {{ allSelectablePicked ? "取消全选" : "全选未归档" }}
           </Button>
           <p class="m-0 text-xs text-muted-foreground">创作者主页需要先配置 extractor.bilibili.sessdata；单视频会展开全部分 P。</p>
         </template>
@@ -767,7 +1066,7 @@ async function submitPicked() {
           <Button v-if="busy" type="button" variant="danger-outline" @click="cancelUpload">取消上传</Button>
           <Button
             type="submit"
-            :disabled="busy || previewing || (mode === 'url' && previewItems.length > 0 && !picked.length)"
+            :disabled="busy || creatingCreator || previewing || (mode === 'url' && previewItems.length > 0 && !picked.length)"
           >
             {{ busy ? "处理中…" : mode === "file" ? "开始上传" : previewItems.length ? "归档选中（" + picked.length + "）" : "预览并勾选" }}
           </Button>

@@ -2,6 +2,8 @@ package extractor
 
 import (
 	"context"
+	"net/url"
+	"strings"
 	"time"
 
 	"upseek/internal/subtitle"
@@ -31,8 +33,8 @@ type Meta struct {
 	OwnerUID      string
 	OwnerName     string
 	OwnerSpaceURL string
-	// OwnerAvatarURL lets MEDIA store the creator avatar, which the design only
-	// fetches while creator.avatar_key is still empty.
+	// OwnerAvatarURL lets MEDIA stage the creator avatar into CAS, updating
+	// creator.avatar_hash when settled by Master.
 	OwnerAvatarURL string
 }
 
@@ -99,11 +101,26 @@ type Extractor interface {
 	Renderer
 }
 
+// IsHTTPURL reports whether raw is an absolute http:// or https:// URL with a
+// non-empty host, blocking javascript:/data:/file: URIs and CLI flag strings.
+func IsHTTPURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return u.Scheme == "http" || u.Scheme == "https"
+}
+
 // otherRenderer is the fallback Renderer for unknown platforms ("other") or
-// local uploads without a registered Extractor: it returns RawURL verbatim.
+// local uploads without a registered Extractor: it returns RawURL when safe.
 type otherRenderer struct{}
 
-func (otherRenderer) Render(ids IDs, _ int) string { return ids.RawURL }
+func (otherRenderer) Render(ids IDs, _ int) string {
+	if !IsHTTPURL(ids.RawURL) {
+		return ""
+	}
+	return ids.RawURL
+}
 
 // Registry resolves URLs and platform names to their extractor; unknown hosts
 // fall back to Other.

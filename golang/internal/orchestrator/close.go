@@ -7,70 +7,210 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
-	"strings"
+	"math"
+	"unicode/utf8"
 
+	"github.com/blevesearch/bleve/v2"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
 	"upseek/internal/blob"
+	"upseek/internal/cas"
+	"upseek/internal/db"
+	"upseek/internal/extractor"
+	"upseek/internal/progress"
+	"upseek/internal/providers"
 	"upseek/internal/queue"
+	"upseek/internal/search"
+	"upseek/internal/tasklive"
 	"upseek/internal/tasks"
+	"upseek/internal/vector"
 )
 
-// Result carries the only field that cannot be derived from object keys:
-// FRAMES reports the probed duration (DESIGN_v2 §6.3).
-type Result struct {
-	DurationSec *float64
-}
+// CurrentNormVersion is the subtitle normalization rule version; bumping it
+// triggers an inline/startup Bleve subtitle re-sync.
+const CurrentNormVersion = 1
 
-// taskPayload reads the task's claim-time payload; workers add facts that the
-// DoneMessage deliberately does not carry (§6.3: result is duration only).
-func taskPayload(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, taskID uint64) map[string]any {
-	var raw []byte
-	if err := q.QueryRowContext(ctx, "SELECT payload_json FROM video_task WHERE id = ?", taskID).Scan(&raw); err != nil {
-		return map[string]any{}
-	}
-	m := map[string]any{}
-	_ = json.Unmarshal(raw, &m)
-	return m
-}
-
-// Service applies TASK_DONE events. All state changes happen under the
-// video_item row lock so dispatch decisions stay serialized.
+// Service is the Master orchestrator: it owns MySQL state transitions, CAS
+// promotion + GC enqueueing, inline Bleve subtitle indexing, Qdrant point
+// commits, and downstream DAG dispatch (DESIGN_v2 §2.1, §3.1, §3.4).
 type Service struct {
-	db    *sql.DB
-	blob  *blob.Client
-	pub   queue.Publisher
-	cache *redis.Client
+	db      *sql.DB
+	blob    *blob.Client
+	pub     queue.Publisher
+	cache   *redis.Client
+	idx     bleve.Index
+	vectors *vector.Client
+	cfg     *db.SysConfig
+	hub     *progress.Hub
+	live    *tasklive.Store
 }
 
-func New(db *sql.DB, bl *blob.Client) *Service {
-	return &Service{db: db, blob: bl, pub: queue.NoopPublisher{}}
+func New(database *sql.DB, bl *blob.Client) *Service {
+	return &Service{db: database, blob: bl, pub: queue.NoopPublisher{}}
 }
 
-// WithPublisher enables out-of-band dispatch: promoted rows are announced on
-// the queue instead of being discovered by an in-process poller.
 func (s *Service) WithPublisher(p queue.Publisher) *Service {
-	s.pub = p
+	if p != nil {
+		s.pub = p
+	}
 	return s
 }
 
-// WithDocCache lets INDEX settlement drop the cached SubtitleDoc copies (§3.1 ④).
 func (s *Service) WithDocCache(c *redis.Client) *Service {
 	s.cache = c
 	return s
 }
 
-// Close finalizes a task. It is idempotent: a row that is no longer RUNNING is
-// ignored, which makes duplicate TASK_DONE deliveries harmless.
-func (s *Service) Close(ctx context.Context, taskID uint64, taskErr error, res Result) error {
-	if taskErr != nil {
-		if err := s.settleFailure(ctx, taskID, taskErr.Error(), func(st string) bool { return st == tasks.StatusRunning }); err != nil {
+func (s *Service) WithSearchIndex(idx bleve.Index) *Service {
+	s.idx = idx
+	return s
+}
+
+func (s *Service) WithVectors(v *vector.Client) *Service {
+	s.vectors = v
+	return s
+}
+
+func (s *Service) WithSysConfig(cfg *db.SysConfig) *Service {
+	s.cfg = cfg
+	return s
+}
+
+func (s *Service) WithHub(hub *progress.Hub) *Service {
+	s.hub = hub
+	return s
+}
+
+func (s *Service) WithTaskLive(live *tasklive.Store) *Service {
+	s.live = live
+	return s
+}
+
+func (s *Service) notify(videoID uint64) {
+	if s.hub != nil && videoID != 0 {
+		s.hub.Publish(videoID)
+	}
+}
+
+func isSettleable(status string) bool {
+	return status == tasks.StatusPending || status == tasks.StatusRunning
+}
+
+// HandleEvent processes asynchronous start/progress/log/retry telemetry sent by
+// stateless Workers. Out-of-order arrival after TASK_DONE is harmless because
+// SQL guards check the row status.
+func (s *Service) HandleEvent(ctx context.Context, evt queue.EventMessage) error {
+	if evt.TaskID == 0 {
+		return nil
+	}
+	switch evt.Kind {
+	case "start":
+		if _, err := s.db.ExecContext(ctx,
+			"UPDATE video_task SET status = ?, updated_at = NOW(3) WHERE id = ? AND status IN (?, ?)",
+			tasks.StatusRunning, evt.TaskID, tasks.StatusPending, tasks.StatusRunning); err != nil {
+			return fmt.Errorf("HandleEvent(start): %w", err)
+		}
+		pct := evt.Pct
+		if pct <= 0 {
+			pct = 1
+		}
+		phase := evt.Phase
+		if phase == "" {
+			phase = "执行中"
+		}
+		s.live.Set(ctx, evt.TaskID, pct, phase)
+		if evt.Message != "" {
+			s.live.Log(ctx, evt.GroupID, evt.TaskID, evt.TaskType, evt.Level, evt.Message)
+		}
+		s.notify(evt.VideoItemID)
+
+	case "progress":
+		_, _ = s.db.ExecContext(ctx,
+			"UPDATE video_task SET updated_at = NOW(3) WHERE id = ? AND status = ?",
+			evt.TaskID, tasks.StatusRunning)
+		s.live.Set(ctx, evt.TaskID, evt.Pct, evt.Phase)
+		if evt.Message != "" {
+			s.live.Log(ctx, evt.GroupID, evt.TaskID, evt.TaskType, evt.Level, evt.Message)
+		}
+		s.notify(evt.VideoItemID)
+
+	case "heartbeat":
+		_, _ = s.db.ExecContext(ctx,
+			"UPDATE video_task SET updated_at = NOW(3) WHERE id = ? AND status = ?",
+			evt.TaskID, tasks.StatusRunning)
+
+	case "log":
+		if evt.Message != "" {
+			s.live.Log(ctx, evt.GroupID, evt.TaskID, evt.TaskType, evt.Level, evt.Message)
+		}
+		s.notify(evt.VideoItemID)
+
+	case "retry":
+		if _, err := s.db.ExecContext(ctx,
+			"UPDATE video_task SET status = ?, retry_count = ?, error_msg = ?, updated_at = NOW(3) WHERE id = ? AND status IN (?, ?)",
+			tasks.StatusRunning, evt.Attempt, trimReason(evt.Message), evt.TaskID, tasks.StatusPending, tasks.StatusRunning); err != nil {
+			return fmt.Errorf("HandleEvent(retry): %w", err)
+		}
+		s.live.Set(ctx, evt.TaskID, evt.Pct, evt.Phase)
+		if evt.Message != "" {
+			s.live.Log(ctx, evt.GroupID, evt.TaskID, evt.TaskType, "warn", evt.Message)
+		}
+		s.notify(evt.VideoItemID)
+	}
+	return nil
+}
+
+type promotedBlobs struct {
+	video   []byte
+	audio   []byte
+	cover   []byte
+	avatar  []byte
+	cc      []byte
+	asr     []byte
+	summary []byte
+
+	visualSpace  string
+	visualDim    int
+	visualPoints []queue.VisualClusterPoint
+}
+
+// Close settles one TASK_DONE event using dm.TaskID as a Fencing Token.
+// Staged S3 objects are promoted into CAS before acquiring the video_item row
+// lock so MySQL locks are never held across S3 CopyObject transfers.
+func (s *Service) Close(ctx context.Context, dm queue.DoneMessage) error {
+	if dm.TaskID == 0 {
+		return nil
+	}
+	if dm.Error != "" {
+		row, settled, err := s.settleFailure(ctx, dm.TaskID, dm.Error, isSettleable)
+		if err != nil {
 			return fmt.Errorf("Close: %w", err)
 		}
+		s.cleanupTaskTmp(ctx, dm.TaskID)
+		if settled && row != nil {
+			s.live.Set(ctx, row.ID, 0, "失败："+trimLive(dm.Error))
+			s.live.Log(ctx, row.GroupID, row.ID, row.Type, "error", "任务失败："+trimLive(dm.Error))
+			s.notify(row.VideoItemID)
+		}
 		return nil
+	}
+
+	preRow, err := tasks.GetByID(ctx, s.db, dm.TaskID, false)
+	if err != nil {
+		return fmt.Errorf("Close: %w", err)
+	}
+	if preRow == nil || !isSettleable(preRow.Status) {
+		s.cleanupTaskTmp(ctx, dm.TaskID)
+		if preRow != nil && preRow.Status == tasks.StatusCancelled {
+			s.live.Set(ctx, preRow.ID, 0, "已取消")
+		}
+		return nil
+	}
+
+	promoted, err := s.prepareOutputs(ctx, preRow, dm.Result)
+	if err != nil {
+		return fmt.Errorf("Close: %w", err)
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -79,35 +219,30 @@ func (s *Service) Close(ctx context.Context, taskID uint64, taskErr error, res R
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// The video_item lock serializes every dispatch decision; take it before
-	// locking the task row so close cannot deadlock against retry/cancel/upload
-	// paths that already hold the video lock and then lock group rows.
-	row, err := tasks.GetByID(ctx, tx, taskID, false)
+	if err := tasks.LockVideo(ctx, tx, preRow.VideoItemID); err != nil {
+		return fmt.Errorf("Close: %w", err)
+	}
+	row, err := tasks.GetByID(ctx, tx, dm.TaskID, true)
 	if err != nil {
 		return fmt.Errorf("Close: %w", err)
 	}
-	if row == nil || row.Status != tasks.StatusRunning {
-		return nil
-	}
-	if err := tasks.LockVideo(ctx, tx, row.VideoItemID); err != nil {
-		return fmt.Errorf("Close: %w", err)
-	}
-	row, err = tasks.GetByID(ctx, tx, taskID, true)
-	if err != nil {
-		return fmt.Errorf("Close: %w", err)
-	}
-	if row == nil || row.Status != tasks.StatusRunning {
+	if row == nil || !isSettleable(row.Status) {
+		// Fencing rejected a stale/cancelled worker; any newly promoted blobs carry
+		// DefaultPromoteGrace on cas_gc_queue so Online GC will reclaim unreferenced ones.
+		s.cleanupTaskTmp(ctx, dm.TaskID)
 		return nil
 	}
 
-	if err := s.applyFacts(ctx, tx, row, res); err != nil {
+	var staleVisualSpace string
+	if err := s.applyFacts(ctx, tx, row, dm.Result, promoted, &staleVisualSpace); err != nil {
 		return fmt.Errorf("Close: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx,
-		"UPDATE video_task SET status = ?, error_msg = NULL WHERE id = ?", tasks.StatusDone, row.ID); err != nil {
+		"UPDATE video_task SET status = ?, error_msg = NULL, updated_at = NOW(3) WHERE id = ?",
+		tasks.StatusDone, row.ID); err != nil {
 		return fmt.Errorf("Close: %w", err)
 	}
-	promoted, err := s.promote(ctx, tx, row)
+	nextIDs, err := s.promoteChildren(ctx, tx, row)
 	if err != nil {
 		return fmt.Errorf("Close: %w", err)
 	}
@@ -115,155 +250,397 @@ func (s *Service) Close(ctx context.Context, taskID uint64, taskErr error, res R
 		return fmt.Errorf("Close: %w", err)
 	}
 
-	// A settled INDEX points at freshly rebuilt docs; drop both cached tracks so
-	// the next read cannot reuse the previous norm generation (§3.1 ④).
-	if row.Type == tasks.TypeIndex && s.cache != nil {
-		for _, track := range []string{"cc", "asr"} {
-			_ = s.cache.Del(ctx, fmt.Sprintf("upseek:subdoc:%d:%s", row.VideoItemID, track)).Err()
+	if staleVisualSpace != "" && s.vectors != nil {
+		if derr := s.vectors.DeleteByFilter(ctx, "visual_frames_"+staleVisualSpace, vector.Filter{
+			Must: []vector.Condition{vector.Eq("video_item_id", row.VideoItemID)},
+		}); derr != nil {
+			slog.Warn("cleanup previous visual space points failed", "video_id", row.VideoItemID, "space", staleVisualSpace, "err", derr)
 		}
 	}
-	s.cleanupContent(ctx, row.VideoItemID, row.Type, row.ID)
-	for _, id := range promoted {
-		s.publishTask(ctx, id)
+
+	if (row.Type == tasks.TypeFetch || row.Type == tasks.TypeASR) && s.idx != nil && s.blob != nil {
+		if ierr := search.IndexSubtitles(ctx, s.idx, s.db, s.blob, s.cache, row.VideoItemID, CurrentNormVersion); ierr != nil {
+			slog.Warn("inline subtitle index failed", "video_id", row.VideoItemID, "task_id", row.ID, "err", ierr)
+		}
+	}
+
+	s.cleanupTaskTmp(ctx, row.ID)
+	s.live.Set(ctx, row.ID, 100, "完成")
+	s.live.Log(ctx, row.GroupID, row.ID, row.Type, "info", "任务完成")
+	s.notify(row.VideoItemID)
+
+	for _, id := range nextIDs {
+		s.DispatchTask(ctx, id)
 	}
 	return nil
 }
 
-// FailTask terminalizes a row that a dead-letter queue gave up on. It is a
-// no-op when the row already reached a terminal state (duplicate delivery).
+func (s *Service) promoteStaged(ctx context.Context, sb *queue.StagedBlob) ([]byte, error) {
+	if sb == nil || sb.TmpKey == "" {
+		return nil, nil
+	}
+	if s.blob == nil {
+		return cas.DecodeHex(sb.SHA256)
+	}
+	digest, _, err := cas.PromoteWithOptions(ctx, s.db, s.blob, sb.TmpKey, sb.SHA256, sb.Size, false, false, cas.DefaultPromoteGrace)
+	return digest, err
+}
+
+func (s *Service) prepareOutputs(ctx context.Context, row *tasks.Row, res queue.DoneResult) (promotedBlobs, error) {
+	var out promotedBlobs
+	var err error
+
+	switch row.Type {
+	case tasks.TypeFetch:
+		if res.CCState == "found" && res.CC == nil {
+			return out, errors.New("cc_state=found without staged cc blob")
+		}
+		if out.video, err = s.promoteStaged(ctx, res.Video); err != nil {
+			return out, fmt.Errorf("promote video: %w", err)
+		}
+		if out.audio, err = s.promoteStaged(ctx, res.Audio); err != nil {
+			return out, fmt.Errorf("promote audio: %w", err)
+		}
+		if out.cover, err = s.promoteStaged(ctx, res.Cover); err != nil {
+			return out, fmt.Errorf("promote cover: %w", err)
+		}
+		if out.avatar, err = s.promoteStaged(ctx, res.Avatar); err != nil {
+			return out, fmt.Errorf("promote avatar: %w", err)
+		}
+		if out.cc, err = s.promoteStaged(ctx, res.CC); err != nil {
+			return out, fmt.Errorf("promote cc: %w", err)
+		}
+
+	case tasks.TypeDemux:
+		if out.audio, err = s.promoteStaged(ctx, res.Audio); err != nil {
+			return out, fmt.Errorf("promote audio: %w", err)
+		}
+		if out.cover, err = s.promoteStaged(ctx, res.Cover); err != nil {
+			return out, fmt.Errorf("promote cover: %w", err)
+		}
+
+	case tasks.TypeASR:
+		if out.asr, err = s.promoteStaged(ctx, res.ASR); err != nil {
+			return out, fmt.Errorf("promote asr: %w", err)
+		}
+
+	case tasks.TypeSummary:
+		if res.Summary != nil {
+			if out.summary, err = s.promoteStaged(ctx, res.Summary); err != nil {
+				return out, fmt.Errorf("promote summary: %w", err)
+			}
+		}
+
+	case tasks.TypeVisual:
+		out.visualSpace = res.VisualSpace
+		if out.visualSpace == "" {
+			out.visualSpace = payloadString(row.Payload, "space")
+		}
+		out.visualDim = res.VisualDim
+		if res.VisualTmpKey != "" && s.blob != nil {
+			raw, gerr := s.blob.GetBytes(ctx, res.VisualTmpKey)
+			if gerr != nil {
+				return out, fmt.Errorf("read visual points %s: %w", res.VisualTmpKey, gerr)
+			}
+			if uerr := json.Unmarshal(raw, &out.visualPoints); uerr != nil {
+				return out, fmt.Errorf("decode visual points: %w", uerr)
+			}
+		}
+		if len(out.visualPoints) > 0 && s.vectors != nil && out.visualSpace != "" {
+			dim := out.visualDim
+			if dim <= 0 {
+				dim = len(out.visualPoints[0].Vector)
+			}
+			if eerr := s.vectors.EnsureCollection(ctx, "visual_frames_"+out.visualSpace, dim); eerr != nil {
+				return out, fmt.Errorf("ensure visual collection: %w", eerr)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) applyFacts(ctx context.Context, tx *sql.Tx, row *tasks.Row, res queue.DoneResult, p promotedBlobs, staleVisualSpace *string) error {
+	switch row.Type {
+	case tasks.TypeFetch, tasks.TypeDemux:
+		var (
+			creatorID   uint64
+			oldVideo    []byte
+			oldAudio    []byte
+			oldCover    []byte
+			oldCC       []byte
+			oldAvatar   []byte
+			curDuration uint32
+		)
+		if err := tx.QueryRowContext(ctx,
+			"SELECT v.creator_id, v.video_hash, v.audio_hash, v.cover_hash, v.cc_hash, v.duration_sec, c.avatar_hash "+
+				"FROM video_item v JOIN creator c ON c.id = v.creator_id WHERE v.id = ?",
+			row.VideoItemID).Scan(&creatorID, &oldVideo, &oldAudio, &oldCover, &oldCC, &curDuration, &oldAvatar); err != nil {
+			return fmt.Errorf("applyFacts(%s): %w", row.Type, err)
+		}
+
+		finalVideo := p.video
+		if len(finalVideo) == 0 {
+			finalVideo = oldVideo
+		}
+		if len(finalVideo) == 0 {
+			return fmt.Errorf("applyFacts(%s): missing video_hash", row.Type)
+		}
+		if err := cas.EnqueueReplaced(ctx, tx, cas.DefaultReplaceGrace, oldVideo, finalVideo); err != nil {
+			return err
+		}
+
+		finalAudio := p.audio
+		if err := cas.EnqueueReplaced(ctx, tx, cas.DefaultReplaceGrace, oldAudio, finalAudio); err != nil {
+			return err
+		}
+
+		finalCover := oldCover
+		if len(p.cover) == 32 {
+			finalCover = p.cover
+			if err := cas.EnqueueReplaced(ctx, tx, cas.DefaultReplaceGrace, oldCover, finalCover); err != nil {
+				return err
+			}
+		}
+
+		finalDuration := curDuration
+		if res.DurationSec != nil && *res.DurationSec > 0 {
+			finalDuration = uint32(math.Round(*res.DurationSec))
+		}
+
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE video_item SET media_status = ?, video_hash = ?, audio_hash = ?, cover_hash = ?, duration_sec = ? WHERE id = ?",
+			tasks.TrackReady, nullableBytes(finalVideo), nullableBytes(finalAudio), nullableBytes(finalCover), finalDuration, row.VideoItemID); err != nil {
+			return fmt.Errorf("applyFacts(%s): %w", row.Type, err)
+		}
+
+		if len(p.avatar) == 32 && !cas.EqualHash(oldAvatar, p.avatar) {
+			if _, err := tx.ExecContext(ctx,
+				"UPDATE creator SET avatar_hash = ? WHERE id = ?", p.avatar, creatorID); err != nil {
+				return fmt.Errorf("applyFacts(%s) avatar: %w", row.Type, err)
+			}
+			if err := cas.EnqueueReplaced(ctx, tx, cas.DefaultReplaceGrace, oldAvatar, p.avatar); err != nil {
+				return err
+			}
+		}
+		if extractor.IsHTTPURL(res.OwnerSpace) {
+			if _, err := tx.ExecContext(ctx,
+				"UPDATE creator SET space_url = ? WHERE id = ? AND space_url = ''",
+				res.OwnerSpace, creatorID); err != nil {
+				return fmt.Errorf("applyFacts(%s) space_url: %w", row.Type, err)
+			}
+		}
+
+		switch res.CCState {
+		case "found":
+			if _, err := tx.ExecContext(ctx,
+				"UPDATE video_item SET cc_status = ?, cc_hash = ?, norm_version = 0 WHERE id = ?",
+				tasks.TrackReady, p.cc, row.VideoItemID); err != nil {
+				return fmt.Errorf("applyFacts(%s) cc found: %w", row.Type, err)
+			}
+			if err := cas.EnqueueReplaced(ctx, tx, cas.DefaultReplaceGrace, oldCC, p.cc); err != nil {
+				return err
+			}
+		case "absent":
+			if _, err := tx.ExecContext(ctx,
+				"UPDATE video_item SET cc_status = ?, cc_hash = NULL, norm_version = 0 WHERE id = ?",
+				tasks.TrackEmpty, row.VideoItemID); err != nil {
+				return fmt.Errorf("applyFacts(%s) cc absent: %w", row.Type, err)
+			}
+			if err := cas.EnqueueReplaced(ctx, tx, cas.DefaultReplaceGrace, oldCC, nil); err != nil {
+				return err
+			}
+		case "unknown", "":
+			// Preserve existing cc_status/cc_hash (e.g. FILE_UPLOAD DEMUX stays EMPTY,
+			// FETCH redo without credentials does not wipe an already READY CC track).
+		}
+
+	case tasks.TypeASR:
+		var oldASR []byte
+		if err := tx.QueryRowContext(ctx,
+			"SELECT asr_hash FROM video_item WHERE id = ?", row.VideoItemID).Scan(&oldASR); err != nil {
+			return fmt.Errorf("applyFacts(ASR): %w", err)
+		}
+		status := tasks.TrackEmpty
+		if len(p.asr) == 32 {
+			status = tasks.TrackReady
+		}
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE video_item SET asr_status = ?, asr_hash = ?, norm_version = 0 WHERE id = ?",
+			status, nullableBytes(p.asr), row.VideoItemID); err != nil {
+			return fmt.Errorf("applyFacts(ASR): %w", err)
+		}
+		if err := cas.EnqueueReplaced(ctx, tx, cas.DefaultReplaceGrace, oldASR, p.asr); err != nil {
+			return err
+		}
+
+	case tasks.TypeVisual:
+		var (
+			creatorID      uint64
+			pubTime        sql.NullTime
+			oldVisualModel string
+			platform       string
+		)
+		if err := tx.QueryRowContext(ctx,
+			"SELECT v.creator_id, v.pub_time, v.visual_model, c.platform FROM video_item v JOIN creator c ON c.id = v.creator_id WHERE v.id = ?",
+			row.VideoItemID).Scan(&creatorID, &pubTime, &oldVisualModel, &platform); err != nil {
+			return fmt.Errorf("applyFacts(VISUAL): %w", err)
+		}
+		if staleVisualSpace != nil && oldVisualModel != "" && oldVisualModel != p.visualSpace {
+			*staleVisualSpace = oldVisualModel
+		}
+		var pubTS int64
+		if pubTime.Valid {
+			pubTS = pubTime.Time.Unix()
+		}
+
+		if s.vectors != nil && p.visualSpace != "" {
+			collection := "visual_frames_" + p.visualSpace
+			if err := s.vectors.DeleteByFilter(ctx, collection, vector.Filter{
+				Must: []vector.Condition{vector.Eq("video_item_id", row.VideoItemID)},
+			}); err != nil {
+				return fmt.Errorf("applyFacts(VISUAL) delete old points: %w", err)
+			}
+			if len(p.visualPoints) > 0 {
+				points := make([]vector.Point, 0, len(p.visualPoints))
+				for _, cp := range p.visualPoints {
+					id := cp.ID
+					if id == "" {
+						id = uuid.NewString()
+					}
+					intervals := make([]search.Interval, len(cp.Intervals))
+					for i, iv := range cp.Intervals {
+						intervals[i] = search.Interval{StartSec: iv.StartSec, EndSec: iv.EndSec}
+					}
+					points = append(points, vector.Point{
+						ID:     id,
+						Vector: cp.Vector,
+						Payload: search.VisualFramePayload{
+							VideoItemID: row.VideoItemID,
+							CreatorID:   creatorID,
+							Platform:    platform,
+							PubTS:       pubTS,
+							FrameCount:  cp.FrameCount,
+							RepSec:      cp.RepSec,
+							Intervals:   intervals,
+						},
+					})
+				}
+				if err := s.vectors.Upsert(ctx, collection, points); err != nil {
+					return fmt.Errorf("applyFacts(VISUAL) upsert points: %w", err)
+				}
+			}
+		}
+
+		vStatus := tasks.TrackEmpty
+		if len(p.visualPoints) > 0 {
+			vStatus = tasks.TrackReady
+		}
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE video_item SET visual_status = ?, visual_model = ? WHERE id = ?",
+			vStatus, p.visualSpace, row.VideoItemID); err != nil {
+			return fmt.Errorf("applyFacts(VISUAL): %w", err)
+		}
+
+	case tasks.TypeSummary:
+		var oldSummary []byte
+		if err := tx.QueryRowContext(ctx,
+			"SELECT summary_hash FROM video_item WHERE id = ?", row.VideoItemID).Scan(&oldSummary); err != nil {
+			return fmt.Errorf("applyFacts(SUMMARY): %w", err)
+		}
+		status := tasks.TrackEmpty
+		if len(p.summary) == 32 {
+			status = tasks.TrackReady
+		}
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE video_item SET summary_status = ?, summary_hash = ? WHERE id = ?",
+			status, nullableBytes(p.summary), row.VideoItemID); err != nil {
+			return fmt.Errorf("applyFacts(SUMMARY): %w", err)
+		}
+		if err := cas.EnqueueReplaced(ctx, tx, cas.DefaultReplaceGrace, oldSummary, p.summary); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) cleanupTaskTmp(ctx context.Context, taskID uint64) {
+	if s.blob == nil || taskID == 0 {
+		return
+	}
+	_ = s.blob.DeletePrefix(ctx, blob.TmpPrefix(taskID))
+}
+
+// FailTask terminalizes a row (e.g. from DLQ or 24h stale sweep). Idempotent
+// when the row is already terminal.
 func (s *Service) FailTask(ctx context.Context, taskID uint64, reason string) error {
-	if err := s.settleFailure(ctx, taskID, reason, func(st string) bool { return !tasks.IsTerminal(st) }); err != nil {
+	row, settled, err := s.settleFailure(ctx, taskID, reason, func(st string) bool { return !tasks.IsTerminal(st) })
+	if err != nil {
 		return fmt.Errorf("FailTask: %w", err)
+	}
+	if settled && row != nil {
+		s.cleanupTaskTmp(ctx, taskID)
+		s.live.Set(ctx, row.ID, 0, "失败："+trimLive(reason))
+		s.live.Log(ctx, row.GroupID, row.ID, row.Type, "error", "任务失败："+trimLive(reason))
+		s.notify(row.VideoItemID)
 	}
 	return nil
 }
 
 // FailPendingTask records a dispatch failure only while the row is still
-// PENDING, and propagates the failure to descendants under the video lock. A
-// message that already reached a consumer must not be killed (§3.1.4).
+// PENDING, propagating the failure to WAITING descendants under LockVideo.
 func (s *Service) FailPendingTask(ctx context.Context, taskID uint64, reason string) error {
-	if err := s.settleFailure(ctx, taskID, reason, func(st string) bool { return st == tasks.StatusPending }); err != nil {
+	row, settled, err := s.settleFailure(ctx, taskID, reason, func(st string) bool { return st == tasks.StatusPending })
+	if err != nil {
 		return fmt.Errorf("FailPendingTask: %w", err)
+	}
+	if settled && row != nil {
+		s.live.Set(ctx, row.ID, 0, "派发失败："+trimLive(reason))
+		s.live.Log(ctx, row.GroupID, row.ID, row.Type, "error", "派发失败："+trimLive(reason))
+		s.notify(row.VideoItemID)
 	}
 	return nil
 }
 
-func (s *Service) settleFailure(ctx context.Context, taskID uint64, reason string, allow func(status string) bool) error {
+func (s *Service) settleFailure(ctx context.Context, taskID uint64, reason string, allow func(status string) bool) (*tasks.Row, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	row, err := tasks.GetByID(ctx, tx, taskID, false)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	if row == nil || !allow(row.Status) {
-		return nil
+		return row, false, nil
 	}
 	if err := tasks.LockVideo(ctx, tx, row.VideoItemID); err != nil {
-		return err
+		return nil, false, err
 	}
 	row, err = tasks.GetByID(ctx, tx, taskID, true)
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	if row == nil || !allow(row.Status) {
-		return nil
+		return row, false, nil
 	}
 	if _, err := tx.ExecContext(ctx,
-		"UPDATE video_task SET status = ?, error_msg = ? WHERE id = ?",
+		"UPDATE video_task SET status = ?, error_msg = ?, updated_at = NOW(3) WHERE id = ?",
 		tasks.StatusFailed, trimReason(reason), row.ID); err != nil {
-		return err
+		return nil, false, err
 	}
 	if err := s.failDescendants(ctx, tx, row); err != nil {
-		return err
+		return nil, false, err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return row, true, nil
 }
 
-// headFact reports whether an immutable object exists. Only a definite 404 is
-// "absent"; transport/ambiguous errors are returned so the close is retried.
-func (s *Service) headFact(ctx context.Context, key string) (bool, error) {
-	if _, err := s.blob.Head(ctx, s.blob.Perm, key); err == nil {
-		return true, nil
-	} else if blob.IsNotFound(err) {
-		return false, nil
-	} else {
-		return false, err
-	}
-}
-
-// cleanupContent best-effort removes obsolete immutable objects after a flip
-// (DESIGN_v2 §3.1④). Only generations older than the stamped one are removed:
-// a concurrent redo may already have written a newer object while its task is
-// still RUNNING, and deleting that object would turn a successful worker into
-// a TASK_DONE whose artefact vanished. When the stamped version is 0 (an empty
-// ASR track, a missing CC track), only the closing node's own older objects are
-// removed, never a sibling's in-flight generation.
-func (s *Service) cleanupContent(ctx context.Context, videoID uint64, closingType string, closingID uint64) {
-	var cc, asr, summary sql.NullInt64
-	if err := s.db.QueryRowContext(ctx,
-		"SELECT cc_ver, asr_ver, summary_ver FROM video_item WHERE id = ?", videoID).
-		Scan(&cc, &asr, &summary); err != nil {
-		return
-	}
-	closingKind := contentKindForTask(closingType)
-	for kind, ver := range map[string]sql.NullInt64{"cc": cc, "asr": asr, "summary": summary} {
-		prefix := fmt.Sprintf("content/%d/%s.", videoID, kind)
-		keys, err := s.blob.ListKeys(ctx, s.blob.Perm, prefix)
-		if err != nil {
-			continue
-		}
-		for _, key := range keys {
-			keyVer, ok := contentKeyVersion(key, prefix)
-			if !ok {
-				continue
-			}
-			switch {
-			case ver.Valid && ver.Int64 > 0:
-				if keyVer >= uint64(ver.Int64) {
-					continue
-				}
-			case kind == closingKind:
-				if keyVer >= closingID {
-					continue
-				}
-			default:
-				continue
-			}
-			_ = s.blob.Delete(ctx, s.blob.Perm, key)
-		}
-	}
-}
-
-func contentKindForTask(taskType string) string {
-	switch taskType {
-	case tasks.TypeMedia:
-		return "cc"
-	case tasks.TypeASR:
-		return "asr"
-	case tasks.TypeSummary:
-		return "summary"
-	}
-	return ""
-}
-
-func contentKeyVersion(key, prefix string) (uint64, bool) {
-	if !strings.HasPrefix(key, prefix) || !strings.HasSuffix(key, ".json") {
-		return 0, false
-	}
-	raw := strings.TrimSuffix(strings.TrimPrefix(key, prefix), ".json")
-	ver, err := strconv.ParseUint(raw, 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return ver, true
-}
-
-// PublishPending sends one work notification and, if the broker rejects it,
-// settles the still-PENDING row (plus descendants) to FAILED (§3.1.4).
+// PublishPending sends one self-contained WorkMessage and, if the broker rejects
+// it, settles the still-PENDING row (plus descendants) to FAILED.
 func PublishPending(ctx context.Context, pub queue.Publisher, orch *Service, fallback tasks.Execer, msg queue.WorkMessage) bool {
 	if msg.TraceID == "" {
 		msg.TraceID = queue.NewTraceID()
@@ -296,202 +673,198 @@ func publishFailureReason(err error) string {
 	return msg
 }
 
-// publishTask announces a newly promoted child; a publish failure flips the
-// still-PENDING row to FAILED instead of leaving it invisible (§3.1③).
-func (s *Service) publishTask(ctx context.Context, taskID uint64) {
+// BuildHotwords extracts the creator name plus short tags (<= 15 runes) for ASR
+// context biasing (DESIGN_v2 §4.2).
+func BuildHotwords(creatorName string, tagsJSON []byte) []string {
+	out := make([]string, 0, 8)
+	if creatorName != "" {
+		out = append(out, creatorName)
+	}
+	var tags []string
+	if len(tagsJSON) > 0 && json.Unmarshal(tagsJSON, &tags) == nil {
+		for _, tag := range tags {
+			if tag != "" && utf8.RuneCountInString(tag) <= 15 {
+				out = append(out, tag)
+			}
+		}
+	}
+	return out
+}
+
+// BuildWorkMessage constructs a self-contained WorkMessage from MySQL + sys_config
+// so stateless Workers require zero DB or Redis connections. Returns (nil, nil)
+// when the row does not exist or is not PENDING.
+func (s *Service) BuildWorkMessage(ctx context.Context, taskID uint64) (*queue.WorkMessage, error) {
 	row, err := tasks.GetByID(ctx, s.db, taskID, false)
-	if err != nil || row == nil || tasks.IsUploadMedia(row.Type, row.Payload) {
-		return
+	if err != nil {
+		return nil, err
 	}
+	if row == nil || row.Status != tasks.StatusPending {
+		return nil, nil
+	}
+
 	var (
-		creatorID  uint64
-		externalID string
-		partID     string
+		creatorID   uint64
+		externalID  string
+		partID      string
+		pageNo      int
+		sourceURL   string
+		title       string
+		partTitle   string
+		description string
+		durationSec uint32
+		pubTime     sql.NullTime
+		tagsJSON    []byte
+		videoHash   []byte
+		audioHash   []byte
+		coverHash   []byte
+		ccHash      []byte
+		asrHash     []byte
+		platform    string
+		creatorName string
 	)
-	if err := s.db.QueryRowContext(ctx,
-		"SELECT creator_id, external_id, part_id FROM video_item WHERE id = ?", row.VideoItemID).
-		Scan(&creatorID, &externalID, &partID); err != nil {
-		return
+	err = s.db.QueryRowContext(ctx,
+		"SELECT v.creator_id, v.external_id, v.part_id, v.page_no, v.source_url, v.title, v.part_title, "+
+			"COALESCE(v.description, ''), v.duration_sec, v.pub_time, v.tags_json, "+
+			"v.video_hash, v.audio_hash, v.cover_hash, v.cc_hash, v.asr_hash, "+
+			"c.platform, c.name "+
+			"FROM video_item v JOIN creator c ON c.id = v.creator_id WHERE v.id = ?",
+		row.VideoItemID).Scan(
+		&creatorID, &externalID, &partID, &pageNo, &sourceURL, &title, &partTitle,
+		&description, &durationSec, &pubTime, &tagsJSON,
+		&videoHash, &audioHash, &coverHash, &ccHash, &asrHash,
+		&platform, &creatorName,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("BuildWorkMessage video %d: %w", row.VideoItemID, err)
 	}
-	PublishPending(ctx, s.pub, s, s.db, queue.WorkMessage{
+
+	payloadMap := map[string]any{}
+	if len(row.Payload) > 0 {
+		_ = json.Unmarshal(row.Payload, &payloadMap)
+	}
+
+	wm := &queue.WorkMessage{
+		TraceID:     queue.NewTraceID(),
 		VideoItemID: row.VideoItemID,
+		GroupID:     row.GroupID,
 		TaskType:    row.Type,
 		TaskID:      row.ID,
 		CreatorID:   creatorID,
 		ExternalID:  externalID,
 		PartID:      partID,
+		PageNo:      pageNo,
+		Stage:       queue.TagForType(row.Type),
 		Attempt:     row.RetryCount,
-	})
-}
+		SourceURL:   sourceURL,
+		Platform:    platform,
+		VideoHash:   cas.EncodeHex(videoHash),
+		AudioHash:   cas.EncodeHex(audioHash),
+		CoverHash:   cas.EncodeHex(coverHash),
+		CCHash:      cas.EncodeHex(ccHash),
+		ASRHash:     cas.EncodeHex(asrHash),
+		CreatorName: creatorName,
+		Title:       title,
+		PartTitle:   partTitle,
+		Description: description,
+		DurationSec: int(durationSec),
+	}
+	if pubTime.Valid {
+		wm.PubTS = pubTime.Time.Unix()
+	}
 
-func (s *Service) applyFacts(ctx context.Context, tx *sql.Tx, row *tasks.Row, res Result) error {
-	payload := taskPayload(ctx, tx, row.ID)
 	switch row.Type {
-	case tasks.TypeMedia:
-		mediaKey := fmt.Sprintf("media/%d/video.m4s", row.VideoItemID)
-		exists, err := s.headFact(ctx, mediaKey)
-		if err != nil {
-			return fmt.Errorf("applyFacts: %w", err)
+	case tasks.TypeFetch:
+		if p, ok := payloadMap["platform"].(string); ok && p != "" {
+			wm.Platform = p
 		}
-		mediaVer := uint64(0)
-		if exists {
-			mediaVer = row.ID
+		if bvid, ok := payloadMap["bvid"].(string); ok && bvid != "" {
+			wm.ExternalID = bvid
 		}
-		if _, err := tx.ExecContext(ctx,
-			"UPDATE video_item SET media_ver = ? WHERE id = ?", mediaVer, row.VideoItemID); err != nil {
-			return fmt.Errorf("applyFacts: %w", err)
+		if cid, ok := payloadMap["cid"].(string); ok && cid != "" {
+			wm.PartID = cid
 		}
-		// The platform cover/avatar are archived with the media package; MEDIA
-		// settles them before FRAMES, whose fallback only fills an empty cover_key
-		// (§3.1 ④). ASR/SUMMARY repeat the same idempotent backfill below because
-		// the design names all three settling nodes.
-		if err := s.backfillCoverAvatar(ctx, tx, row.VideoItemID); err != nil {
-			return fmt.Errorf("applyFacts: %w", err)
+		if pageNo, ok := payloadMap["page_no"].(float64); ok {
+			wm.PageNo = int(pageNo)
 		}
-		if space, _ := payload["owner_space"].(string); space != "" {
-			if _, err := tx.ExecContext(ctx,
-				"UPDATE creator c JOIN video_item v ON v.creator_id = c.id SET c.space_url = ? WHERE v.id = ? AND c.space_url = ''",
-				space, row.VideoItemID); err != nil {
-				return fmt.Errorf("applyFacts: %w", err)
-			}
+		if wm.Platform == "bilibili" && s.cfg != nil {
+			wm.BiliSessdata = s.cfg.String(ctx, "extractor.bilibili", "sessdata", "")
 		}
-		ccState, _ := payload["cc_state"].(string)
-		switch ccState {
-		case "found":
-			ccKey := fmt.Sprintf("content/%d/cc.%d.json", row.VideoItemID, row.ID)
-			ccExists, cerr := s.headFact(ctx, ccKey)
-			if cerr != nil {
-				return cerr
-			}
-			if !ccExists {
-				// A "found" verdict without its object is an internal inconsistency,
-				// not a platform that definitely has no CC. Fail the close so the
-				// task is redelivered instead of flattening the track to 0 (§3.3).
-				return fmt.Errorf("cc object %s missing for found verdict", ccKey)
-			}
-			if _, err := tx.ExecContext(ctx,
-				"UPDATE video_item SET cc_ver = ? WHERE id = ?", row.ID, row.VideoItemID); err != nil {
-				return fmt.Errorf("applyFacts: %w", err)
-			}
-		case "absent":
-			if _, err := tx.ExecContext(ctx,
-				"UPDATE video_item SET cc_ver = 0 WHERE id = ?", row.VideoItemID); err != nil {
-				return fmt.Errorf("applyFacts: %w", err)
-			}
-		case "unknown":
-			// No credentials / no interface / suspected stale: only a first-time
-			// verdict may leave the track NULL. A redo must not clear an already
-			// READY cc_ver (DESIGN_v2 §3.3): unknown means "this attempt could not
-			// observe CC", not "the platform definitely has none".
-		}
-	case tasks.TypeFrames:
-		if res.DurationSec != nil {
-			if _, err := tx.ExecContext(ctx,
-				"UPDATE video_item SET duration_sec = ? WHERE id = ?", uint32(*res.DurationSec), row.VideoItemID); err != nil {
-				return fmt.Errorf("applyFacts: %w", err)
-			}
-		}
-		coverKey := fmt.Sprintf("covers/%d.webp", row.VideoItemID)
-		if ok, err := s.headFact(ctx, coverKey); err != nil {
-			return fmt.Errorf("applyFacts: %w", err)
-		} else if ok {
-			if _, err := tx.ExecContext(ctx,
-				"UPDATE video_item SET cover_key = ? WHERE id = ? AND cover_key = ''", coverKey, row.VideoItemID); err != nil {
-				return fmt.Errorf("applyFacts: %w", err)
-			}
-		}
-	case tasks.TypeASR, tasks.TypeSummary:
-		// The object key derives from the task id; only a definite 404 means "no
-		// asset". An ambiguous S3 error aborts the close so the message is
-		// redelivered instead of flattening the fact to 0 (DESIGN_v2 §3.1④).
-		key := fmt.Sprintf("content/%d/%s.%d.json", row.VideoItemID, objectNoun(row.Type), row.ID)
-		exists, err := s.headFact(ctx, key)
-		if err != nil {
-			return fmt.Errorf("applyFacts: %w", err)
-		}
-		ver := uint64(0)
-		if exists {
-			ver = row.ID
-		}
-		column := "asr_ver"
-		if row.Type == tasks.TypeSummary {
-			column = "summary_ver"
-		}
-		if _, err := tx.ExecContext(ctx,
-			"UPDATE video_item SET "+column+" = ? WHERE id = ?", ver, row.VideoItemID); err != nil {
-			return fmt.Errorf("applyFacts: %w", err)
-		}
-		if err := s.backfillCoverAvatar(ctx, tx, row.VideoItemID); err != nil {
-			return fmt.Errorf("applyFacts: %w", err)
-		}
-	case tasks.TypeVisual:
-		// The generation is stamped from the claim-time payload space (§3.1 ④).
-		space, _ := payload["space"].(string)
-		points, _ := payload["points"].(float64)
-		ver := uint64(0)
-		if points > 0 {
-			ver = row.ID
-		}
-		if _, err := tx.ExecContext(ctx,
-			"UPDATE video_item SET visual_ver = ?, visual_model = ? WHERE id = ?",
-			ver, space, row.VideoItemID); err != nil {
-			return fmt.Errorf("applyFacts: %w", err)
-		}
-	case tasks.TypeIndex:
-		if _, err := tx.ExecContext(ctx,
-			"UPDATE video_item SET norm_version = ? WHERE id = ?", CurrentNormVersion, row.VideoItemID); err != nil {
-			return fmt.Errorf("applyFacts: %w", err)
-		}
-	}
-	return nil
-}
 
-// backfillCoverAvatar fills empty cover/avatar pointers from objects already in
-// the permanent bucket. It is idempotent and only fills blanks, so every
-// settling node can call it without overriding a newer fact (§3.1 ④).
-func (s *Service) backfillCoverAvatar(ctx context.Context, tx *sql.Tx, videoID uint64) error {
-	coverKey := fmt.Sprintf("covers/%d.webp", videoID)
-	if ok, err := s.headFact(ctx, coverKey); err != nil {
-		return fmt.Errorf("backfillCoverAvatar: %w", err)
-	} else if ok {
-		if _, err := tx.ExecContext(ctx,
-			"UPDATE video_item SET cover_key = ? WHERE id = ? AND cover_key = ''", coverKey, videoID); err != nil {
-			return fmt.Errorf("backfillCoverAvatar: %w", err)
+	case tasks.TypeDemux:
+		if wm.VideoHash == "" {
+			return nil, errors.New("DEMUX task missing video_item.video_hash")
 		}
-	}
-	var creatorID uint64
-	if err := tx.QueryRowContext(ctx,
-		"SELECT creator_id FROM video_item WHERE id = ?", videoID).Scan(&creatorID); err != nil {
-		return fmt.Errorf("backfillCoverAvatar: %w", err)
-	}
-	avatarKey := fmt.Sprintf("avatars/%d.webp", creatorID)
-	if ok, err := s.headFact(ctx, avatarKey); err != nil {
-		return fmt.Errorf("backfillCoverAvatar: %w", err)
-	} else if ok {
-		if _, err := tx.ExecContext(ctx,
-			"UPDATE creator SET avatar_key = ? WHERE id = ? AND avatar_key = ''", avatarKey, creatorID); err != nil {
-			return fmt.Errorf("backfillCoverAvatar: %w", err)
-		}
-	}
-	return nil
-}
 
-func objectNoun(taskType string) string {
-	switch taskType {
 	case tasks.TypeASR:
-		return "asr"
+		wm.Hotwords = BuildHotwords(creatorName, tagsJSON)
+		if s.cfg != nil {
+			spec, serr := providers.ASRSpec(ctx, s.cfg)
+			if serr != nil {
+				return nil, serr
+			}
+			wm.ModelSpec = spec
+		}
+
+	case tasks.TypeVisual:
+		pinnedSpace, _ := payloadMap["space"].(string)
+		if s.cfg != nil {
+			spec, serr := providers.VisualSpec(ctx, s.cfg, pinnedSpace)
+			if serr != nil {
+				return nil, serr
+			}
+			wm.ModelSpec = spec
+			if pinnedSpace == "" && spec.Space != "" {
+				s.pinPayloadField(ctx, row.ID, payloadMap, "space", spec.Space)
+			}
+		}
+
 	case tasks.TypeSummary:
-		return "summary"
-	case tasks.TypeMedia:
-		return "media"
+		if s.cfg != nil {
+			spec, serr := providers.LLMSpec(ctx, s.cfg)
+			if serr != nil {
+				return nil, serr
+			}
+			wm.ModelSpec = spec
+			if _, has := payloadMap["model"]; !has && spec.Model != "" {
+				s.pinPayloadField(ctx, row.ID, payloadMap, "model", spec.Model)
+			}
+		}
 	}
-	return "unknown"
+
+	return wm, nil
 }
 
-// promote moves WAITING children of this group to PENDING once every input is
-// settled. A FAILED/CANCELLED input fails the child instead of leaving it
-// waiting forever.
-func (s *Service) promote(ctx context.Context, tx *sql.Tx, parent *tasks.Row) ([]uint64, error) {
+func (s *Service) pinPayloadField(ctx context.Context, taskID uint64, existing map[string]any, key string, val any) {
+	if existing == nil {
+		existing = map[string]any{}
+	}
+	existing[key] = val
+	raw, err := json.Marshal(existing)
+	if err != nil {
+		return
+	}
+	_, _ = s.db.ExecContext(ctx,
+		"UPDATE video_task SET payload_json = ? WHERE id = ?", string(raw), taskID)
+}
+
+// DispatchTask builds a self-contained WorkMessage for a PENDING row and
+// publishes it to the transport; on config or broker failure the row (and its
+// WAITING descendants) are settled to FAILED.
+func (s *Service) DispatchTask(ctx context.Context, taskID uint64) bool {
+	wm, err := s.BuildWorkMessage(ctx, taskID)
+	if err != nil {
+		slog.Error("prepare work message failed", "task_id", taskID, "err", err)
+		_ = s.FailPendingTask(ctx, taskID, "dispatch_prepare_failed: "+err.Error())
+		return false
+	}
+	if wm == nil {
+		return false
+	}
+	return PublishPending(ctx, s.pub, s, s.db, *wm)
+}
+
+func (s *Service) promoteChildren(ctx context.Context, tx *sql.Tx, parent *tasks.Row) ([]uint64, error) {
 	promoted := make([]uint64, 0, 2)
 	for _, child := range tasks.ChildrenOf(parent.Type) {
 		var (
@@ -520,8 +893,7 @@ func (s *Service) promote(ctx context.Context, tx *sql.Tx, parent *tasks.Row) ([
 			}
 			switch st {
 			case "":
-				// No member in this group: the input is absent, which counts as
-				// settled (DESIGN_v2 §3.1④ "缺席 ≠ 失败").
+				// Absent member in group counts as settled ("缺席 ≠ 失败").
 			case tasks.StatusDone:
 			case tasks.StatusFailed, tasks.StatusCancelled:
 				busted = true
@@ -531,7 +903,7 @@ func (s *Service) promote(ctx context.Context, tx *sql.Tx, parent *tasks.Row) ([
 		}
 		if busted {
 			if _, err := tx.ExecContext(ctx,
-				"UPDATE video_task SET status = ?, error_msg = ? WHERE id = ?",
+				"UPDATE video_task SET status = ?, error_msg = ?, updated_at = NOW(3) WHERE id = ?",
 				tasks.StatusFailed, "upstream_failed", childID); err != nil {
 				return promoted, err
 			}
@@ -539,7 +911,8 @@ func (s *Service) promote(ctx context.Context, tx *sql.Tx, parent *tasks.Row) ([
 		}
 		if ready {
 			if _, err := tx.ExecContext(ctx,
-				"UPDATE video_task SET status = ? WHERE id = ?", tasks.StatusPending, childID); err != nil {
+				"UPDATE video_task SET status = ?, updated_at = NOW(3) WHERE id = ?",
+				tasks.StatusPending, childID); err != nil {
 				return promoted, err
 			}
 			promoted = append(promoted, childID)
@@ -565,7 +938,7 @@ func (s *Service) failDescendants(ctx context.Context, tx *sql.Tx, parent *tasks
 			continue
 		}
 		if _, err := tx.ExecContext(ctx,
-			"UPDATE video_task SET status = ?, error_msg = ? WHERE id = ?",
+			"UPDATE video_task SET status = ?, error_msg = ?, updated_at = NOW(3) WHERE id = ?",
 			tasks.StatusFailed, "upstream_failed", childID); err != nil {
 			return fmt.Errorf("failDescendants: %w", err)
 		}
@@ -587,13 +960,35 @@ func memberStatus(ctx context.Context, tx *sql.Tx, groupID uint64, taskType stri
 	return status, err
 }
 
-// CurrentNormVersion is the subtitle normalization rule version; bumping it
-// forces a rebuild of every Bleve document.
-const CurrentNormVersion = 1
+func payloadString(raw []byte, key string) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return ""
+	}
+	v, _ := m[key].(string)
+	return v
+}
+
+func nullableBytes(b []byte) any {
+	if len(b) == 0 {
+		return nil
+	}
+	return b
+}
 
 func trimReason(msg string) string {
 	if len(msg) > 1000 {
 		return msg[:1000]
+	}
+	return msg
+}
+
+func trimLive(msg string) string {
+	if len(msg) > 200 {
+		return msg[:200]
 	}
 	return msg
 }

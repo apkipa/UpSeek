@@ -6,15 +6,27 @@ import (
 	"upseek/internal/tasks"
 )
 
-// dagNodes materializes the ingest graph. With summary.auto enabled the SUMMARY
-// node is baked into the same record and waits for VISUAL and INDEX.
-func (s *Server) dagNodes(ctx context.Context, mediaPayload any) []tasks.Node {
+// fetchDAGNodes materializes the URL_FETCH compute graph: FETCH -> {ASR, VISUAL},
+// plus SUMMARY when summary.auto is enabled (DESIGN_v2 §3.2).
+func (s *Server) fetchDAGNodes(ctx context.Context, fetchPayload any) []tasks.Node {
 	nodes := []tasks.Node{
-		{Type: tasks.TypeMedia, Payload: mediaPayload},
-		{Type: tasks.TypeFrames},
+		{Type: tasks.TypeFetch, Payload: fetchPayload},
 		{Type: tasks.TypeASR},
 		{Type: tasks.TypeVisual},
-		{Type: tasks.TypeIndex},
+	}
+	if s.summaryAuto(ctx) {
+		nodes = append(nodes, tasks.Node{Type: tasks.TypeSummary})
+	}
+	return nodes
+}
+
+// demuxDAGNodes materializes the FILE_UPLOAD compute graph: DEMUX -> {ASR, VISUAL},
+// plus SUMMARY when summary.auto is enabled (DESIGN_v2 §3.2).
+func (s *Server) demuxDAGNodes(ctx context.Context) []tasks.Node {
+	nodes := []tasks.Node{
+		{Type: tasks.TypeDemux},
+		{Type: tasks.TypeASR},
+		{Type: tasks.TypeVisual},
 	}
 	if s.summaryAuto(ctx) {
 		nodes = append(nodes, tasks.Node{Type: tasks.TypeSummary})
@@ -23,5 +35,8 @@ func (s *Server) dagNodes(ctx context.Context, mediaPayload any) []tasks.Node {
 }
 
 func (s *Server) summaryAuto(ctx context.Context) bool {
+	if s.cfg == nil {
+		return false
+	}
 	return s.cfg.Bool(ctx, "summary.auto", "enabled", false)
 }

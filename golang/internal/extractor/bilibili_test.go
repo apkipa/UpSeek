@@ -82,3 +82,32 @@ func TestRegistryRenderPolymorphicDispatch(t *testing.T) {
 		t.Fatalf("nil registry fallback = %q", got)
 	}
 }
+
+func TestBilibiliSecurityAndRenderFallbacks(t *testing.T) {
+	b := NewBilibili("")
+	unsafe := []string{
+		"javascript:alert(1)",
+		"http://127.0.0.1/video/BV1GJ411x7h7",
+		"https://evilbilibili.com/video/BV1GJ411x7h7",
+		"https://bilibili.com.evil.example/video/BV1GJ411x7h7",
+	}
+	for _, raw := range unsafe {
+		if b.Match(raw) {
+			t.Fatalf("Match(%q) = true, want false", raw)
+		}
+		if _, err := b.Analyze(raw); err == nil {
+			t.Fatalf("Analyze(%q) succeeded, want error", raw)
+		}
+	}
+
+	if got := b.Render(IDs{Platform: "bilibili", ExternalID: "up_550e8400"}, 15); got != "" {
+		t.Fatalf("Render(up_*) = %q, want empty", got)
+	}
+	if got := b.Render(IDs{Platform: "bilibili", ExternalID: "url_abcd", RawURL: "javascript:alert(1)"}, 15); got != "" {
+		t.Fatalf("Render(javascript:) = %q, want empty", got)
+	}
+	reg := NewRegistry([]Extractor{b}, nil)
+	if got := reg.Render(IDs{Platform: "other", RawURL: "javascript:alert(1)"}, 10); got != "" {
+		t.Fatalf("otherRenderer Render(javascript:) = %q, want empty", got)
+	}
+}

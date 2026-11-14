@@ -9,6 +9,7 @@ import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
 import SegmentedBar from '../components/SegmentedBar.vue'
 import ToggleSwitch from '../components/ToggleSwitch.vue'
+import VideoCover from '../components/VideoCover.vue'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { Card } from '../components/ui/card'
@@ -141,9 +142,8 @@ const hasFilters = computed(() =>
     (mode.value === 'subtitle' && filters.track)),
 )
 
-// A stale cover_key would otherwise render a broken image icon in the results.
-function hasCover(id: number, key: string | null) {
-  return Boolean(key) && !failedCovers.has(id)
+function hasCover(id: number, hash: string | null | undefined) {
+  return Boolean(hash) && !failedCovers.has(id)
 }
 
 function coverFailed(id: number) {
@@ -635,18 +635,16 @@ function trackIcon(track: string) {
           :key="v.video_item_id"
           as="li"
           class="px-[18px] py-4"
-          :class="hasCover(v.video_item_id, v.cover_key)
+          :class="hasCover(v.video_item_id, v.cover_hash)
             ? 'relative min-h-20 pl-[126px] max-[760px]:pt-[88px] max-[760px]:pl-4'
             : ''"
         >
-          <img
-            v-if="hasCover(v.video_item_id, v.cover_key)"
-            :src="api.cover(v.video_item_id, v.media_ver ?? 0)"
-            alt=""
-            loading="lazy"
-            class="absolute top-3.5 left-3.5 h-[54px] w-24 rounded-[7px] border border-border object-cover max-[760px]:h-[66px] max-[760px]:w-[calc(100%-32px)]"
-            @error="coverFailed(v.video_item_id)"
+          <div
+            v-if="hasCover(v.video_item_id, v.cover_hash)"
+            class="absolute top-3.5 left-3.5 h-[54px] w-24 overflow-hidden rounded-[7px] border border-border max-[760px]:h-[66px] max-[760px]:w-[calc(100%-32px)]"
           >
+            <VideoCover :id="v.video_item_id" :hash="v.cover_hash" :alt="v.title" @error="coverFailed(v.video_item_id)" />
+          </div>
           <header class="flex flex-wrap items-baseline gap-1">
             <a href="#" class="text-[14px] text-foreground hover:text-brand hover:underline" @click.prevent="openVideo(v.video_item_id)">
               <strong>{{ v.title }}</strong>
@@ -682,18 +680,16 @@ function trackIcon(track: string) {
           :key="v.video_item_id"
           as="li"
           class="px-[18px] py-4"
-          :class="hasCover(v.video_item_id, v.cover_key)
+          :class="hasCover(v.video_item_id, v.cover_hash)
             ? 'relative min-h-20 pl-[126px] max-[760px]:pt-[88px] max-[760px]:pl-4'
             : ''"
         >
-          <img
-            v-if="hasCover(v.video_item_id, v.cover_key)"
-            :src="api.cover(v.video_item_id, v.media_ver ?? 0)"
-            alt=""
-            loading="lazy"
-            class="absolute top-3.5 left-3.5 h-[54px] w-24 rounded-[7px] border border-border object-cover max-[760px]:h-[66px] max-[760px]:w-[calc(100%-32px)]"
-            @error="coverFailed(v.video_item_id)"
+          <div
+            v-if="hasCover(v.video_item_id, v.cover_hash)"
+            class="absolute top-3.5 left-3.5 h-[54px] w-24 overflow-hidden rounded-[7px] border border-border max-[760px]:h-[66px] max-[760px]:w-[calc(100%-32px)]"
           >
+            <VideoCover :id="v.video_item_id" :hash="v.cover_hash" :alt="v.title" @error="coverFailed(v.video_item_id)" />
+          </div>
           <header class="flex flex-wrap items-baseline gap-1">
             <a href="#" class="text-[14px] text-foreground hover:text-brand hover:underline" @click.prevent="openVideo(v.video_item_id)">
               <strong>{{ v.title }}</strong>

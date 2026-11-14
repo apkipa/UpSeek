@@ -32,7 +32,10 @@ let timer: number | undefined
 let autoPicked = false
 
 const extraSelected = computed(() =>
-  props.modelValue > 0 && selected.value && !items.value.some((c) => c.id === props.modelValue)
+  props.modelValue > 0 &&
+  selected.value &&
+  selected.value.id === props.modelValue &&
+  !items.value.some((c) => c.id === props.modelValue)
     ? selected.value
     : null,
 )
@@ -42,6 +45,22 @@ const moreLabel = computed(() =>
     ? "加载中…"
     : "加载更多（剩余 " + Math.max(0, total.value - items.value.length) + "）",
 )
+
+async function ensureSelected(id: number) {
+  if (id <= 0) return
+  const hit = items.value.find((c) => c.id === id)
+  if (hit) {
+    selected.value = hit
+    return
+  }
+  if (selected.value?.id === id) return
+  try {
+    const profile = await api.creator(id)
+    if (props.modelValue === id) selected.value = profile
+  } catch {
+    // Best-effort hydrate for deep-linked or paginated creator IDs.
+  }
+}
 
 async function load(reset = true) {
   const cur = ++seq
@@ -60,8 +79,7 @@ async function load(reset = true) {
     total.value = res.total
     nextPage.value = res.page + 1
     if (props.modelValue > 0) {
-      const hit = items.value.find((c) => c.id === props.modelValue)
-      if (hit) selected.value = hit
+      void ensureSelected(props.modelValue)
     } else if (!autoPicked && props.autoSelectFirst && reset && res.items[0]) {
       autoPicked = true
       selected.value = res.items[0]
@@ -95,7 +113,7 @@ function schedule() {
 
 function onSelect(val: string | number) {
   const id = Number(val)
-  selected.value = id > 0 ? items.value.find((c) => c.id === id) ?? selected.value : null
+  selected.value = id > 0 ? items.value.find((c) => c.id === id) ?? (selected.value?.id === id ? selected.value : null) : null
   emit("update:modelValue", id)
 }
 
@@ -106,13 +124,25 @@ watch(
       selected.value = null
       return
     }
-    const hit = items.value.find((c) => c.id === id)
-    if (hit) selected.value = hit
+    void ensureSelected(id)
   },
 )
 
+function selectCreator(c: Creator) {
+  autoPicked = true
+  selected.value = c
+  q.value = ""
+  emit("update:modelValue", c.id)
+  void load(true)
+}
+
+function reload() {
+  if (props.modelValue <= 0 && !q.value.trim()) autoPicked = false
+  return load(true)
+}
+
 onMounted(() => void load(true))
-defineExpose({ reload: () => load(true) })
+defineExpose({ reload, selectCreator })
 onBeforeUnmount(() => {
   if (timer) window.clearTimeout(timer)
 })

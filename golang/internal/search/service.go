@@ -3,7 +3,6 @@ package search
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -63,9 +62,9 @@ type VideoResult struct {
 	Title       string    `json:"title"`
 	CreatorName string    `json:"creator_name"`
 	Platform    string    `json:"platform"`
-	CoverKey    string    `json:"cover_key"`
+	CoverHash   string    `json:"cover_hash"`
 	SourceURL   string    `json:"source_url"`
-	MediaVer    *uint64   `json:"media_ver"`
+	MediaStatus string    `json:"media_status"`
 	Score       float64   `json:"score"`
 	Hits        []HitView `json:"hits"`
 }
@@ -100,18 +99,19 @@ func (s *Service) maxHits(ctx context.Context) int {
 }
 
 type videoRow struct {
-	id         uint64
-	title      string
-	coverKey   string
-	creator    string
-	platform   string
-	externalID string
-	pageNo     int
-	sourceURL  string
-	ccVer      sql.NullInt64
-	asrVer     sql.NullInt64
-	mediaVer   sql.NullInt64
-	visualVer  sql.NullInt64
+	id          uint64
+	title       string
+	coverHash   string
+	creator     string
+	platform    string
+	externalID  string
+	pageNo      int
+	sourceURL   string
+	ccStatus    string
+	ccHash      string
+	asrStatus   string
+	asrHash     string
+	mediaStatus string
 }
 
 const (
@@ -178,7 +178,7 @@ func (s *Service) groups(ctx context.Context, terms []string, f Filters) ([]subt
 func (s *Service) attachMeta(ctx context.Context, groups []subtitleGroup) ([]VideoResult, error) {
 	return attachVideoMeta(ctx, s.db, groups,
 		func(g subtitleGroup) uint64 { return g.VideoItemID },
-		func(g subtitleGroup, v videoRow, mediaVer *uint64) VideoResult {
+		func(g subtitleGroup, v videoRow) VideoResult {
 			hits := make([]HitView, len(g.Hits))
 			copy(hits, g.Hits)
 			r := s.extractors.RendererFor(v.platform)
@@ -191,9 +191,9 @@ func (s *Service) attachMeta(ctx context.Context, groups []subtitleGroup) ([]Vid
 				Title:       v.title,
 				CreatorName: v.creator,
 				Platform:    v.platform,
-				CoverKey:    v.coverKey,
+				CoverHash:   v.coverHash,
 				SourceURL:   v.sourceURL,
-				MediaVer:    mediaVer,
+				MediaStatus: v.mediaStatus,
 				Score:       g.Score,
 				Hits:        hits,
 			}
@@ -333,14 +333,14 @@ func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]sub
 		if !ok {
 			continue
 		}
-		ver := v.ccVer
+		status, hashHex := v.ccStatus, v.ccHash
 		if ref.track == "asr" {
-			ver = v.asrVer
+			status, hashHex = v.asrStatus, v.asrHash
 		}
-		if !ver.Valid || ver.Int64 <= 0 {
+		if status != "READY" || hashHex == "" {
 			continue
 		}
-		doc, err := s.loadDoc(ctx, ref.videoID, ref.track, ver.Int64)
+		doc, err := s.loadDoc(ctx, ref.videoID, ref.track, hashHex)
 		if err != nil {
 			continue
 		}
@@ -623,19 +623,18 @@ func (s *Service) idfFunc(ctx context.Context, reader index.IndexReader) IDFFunc
 	}
 }
 
-// loadDoc reads the subtitle object, caching the parsed doc in redis-cache.
-func (s *Service) loadDoc(ctx context.Context, videoID uint64, track string, ver int64) (Doc, error) {
+// loadDoc reads the CAS subtitle object, caching the parsed doc in redis-cache.
+func (s *Service) loadDoc(ctx context.Context, videoID uint64, track, hashHex string) (Doc, error) {
 	key := fmt.Sprintf("upseek:subdoc:%d:%s", videoID, track)
 	if s.cache != nil {
 		if raw, err := s.cache.Get(ctx, key).Bytes(); err == nil {
 			var d Doc
-			if json.Unmarshal(raw, &d) == nil {
+			if json.Unmarshal(raw, &d) == nil && (d.Hash == "" || d.Hash == hashHex) {
 				return d, nil
 			}
 		}
 	}
-	objKey := fmt.Sprintf("content/%d/%s.%d.json", videoID, track, ver)
-	raw, err := s.blob.GetBytes(ctx, s.blob.Perm, objKey)
+	raw, err := s.blob.GetBytes(ctx, blob.CASKey(hashHex))
 	if err != nil {
 		return Doc{}, err
 	}
@@ -644,6 +643,7 @@ func (s *Service) loadDoc(ctx context.Context, videoID uint64, track string, ver
 		return Doc{}, err
 	}
 	d := BuildDoc(videoID, track, segs)
+	d.Hash = hashHex
 	if s.cache != nil {
 		if enc, err := json.Marshal(d); err == nil {
 			_ = s.cache.Set(ctx, key, enc, 24*time.Hour).Err()

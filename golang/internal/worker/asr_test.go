@@ -1,4 +1,4 @@
-package pipeline
+package worker
 
 import (
 	"testing"
@@ -16,8 +16,6 @@ func TestMergeSeamPicksNearestBoundary(t *testing.T) {
 		{StartMs: 2000, EndMs: 3000, Text: "c"},
 		{StartMs: 3000, EndMs: 4000, Text: "d"},
 	}
-	// Overlap window [2000, 2100]; midpoint 2050. The seam must stay monotonic
-	// and must not repeat the same sentence from both sides.
 	got := mergeSeam(left, right, 2000, 2100)
 	if len(got) != 4 {
 		t.Fatalf("expected 4 segments, got %d: %+v", len(got), got)
@@ -42,9 +40,6 @@ func TestDedupeTextDropsRepeatedPrefix(t *testing.T) {
 	if got := dedupeText("abc", "xyz"); got != "xyz" {
 		t.Fatalf("got %q", got)
 	}
-	// The aligned span is longer than the suffix/prefix overlap: the seam
-	// repeats a whole clause that starts at the right side. A suffix-only
-	// matcher would keep "机器学习" duplicated.
 	if got := dedupeText("我们先说机器学习很有意思", "机器学习很有意思，但也很难"); got != "，但也很难" {
 		t.Fatalf("LCS alignment got %q", got)
 	}

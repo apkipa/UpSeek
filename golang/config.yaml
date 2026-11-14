@@ -7,6 +7,9 @@
 # This checked-in file contains local development defaults only. For a real
 # deployment point UPSEEK_CONFIG at a deployment-owned file (outside the repo)
 # or override secrets with environment variables; do not commit real credentials.
+# Process role: "all" (Master + stateless Worker in one binary), "master", or "worker".
+role: "all"
+
 http:
   addr: ":8090"
   cookie_secure: false
@@ -28,8 +31,7 @@ s3:
   access_key: "upseek"
   secret_key: "upseeksecret"
   region: "us-east-1"
-  perm_bucket: "upseek-perm"
-  tmp_bucket: "upseek-tmp"
+  bucket: "upseek"
 
 qdrant:
   url: "http://127.0.0.1:6333"

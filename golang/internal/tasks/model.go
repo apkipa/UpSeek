@@ -11,10 +11,9 @@ import (
 )
 
 const (
-	TypeMedia   = "MEDIA"
-	TypeFrames  = "FRAMES"
+	TypeFetch   = "FETCH"
+	TypeDemux   = "DEMUX"
 	TypeASR     = "ASR"
-	TypeIndex   = "INDEX"
 	TypeVisual  = "VISUAL"
 	TypeSummary = "SUMMARY"
 
@@ -26,21 +25,27 @@ const (
 	StatusCancelled = "CANCELLED"
 )
 
-// DAG edges shared by the orchestrator and the task-ops endpoints.
+// Track asset statuses stored in video_item.*_status (DESIGN_v2 §3.2, §6.1).
+const (
+	TrackPending = "PENDING"
+	TrackReady   = "READY"
+	TrackEmpty   = "EMPTY"
+)
+
+// Y-shaped pure server-side compute DAG:
+// URL_FETCH:   FETCH -> {ASR, VISUAL} (-> SUMMARY)
+// FILE_UPLOAD: DEMUX -> {ASR, VISUAL} (-> SUMMARY)
 var dagChildren = map[string][]string{
-	TypeMedia:  {TypeFrames, TypeASR},
-	TypeFrames: {TypeVisual},
-	TypeASR:    {TypeIndex},
+	TypeFetch:  {TypeASR, TypeVisual},
+	TypeDemux:  {TypeASR, TypeVisual},
+	TypeASR:    {TypeSummary},
 	TypeVisual: {TypeSummary},
-	TypeIndex:  {TypeSummary},
 }
 
 var dagInputs = map[string][]string{
-	TypeFrames:  {TypeMedia},
-	TypeASR:     {TypeMedia},
-	TypeVisual:  {TypeFrames},
-	TypeIndex:   {TypeASR},
-	TypeSummary: {TypeVisual, TypeIndex},
+	TypeASR:     {TypeFetch, TypeDemux},
+	TypeVisual:  {TypeFetch, TypeDemux},
+	TypeSummary: {TypeASR, TypeVisual},
 }
 
 func ChildrenOf(t string) []string { return dagChildren[t] }
@@ -124,7 +129,7 @@ func GetByID(ctx context.Context, q Queryer, id uint64, forUpdate bool) (*Row, e
 	return &r, nil
 }
 
-// SlotConflict reports the first task type whose slot head is still running.
+// SlotConflict reports the first task type whose slot head is still non-terminal.
 func SlotConflict(ctx context.Context, q Queryer, videoID uint64, types []string) (string, error) {
 	for _, t := range types {
 		row, err := CurrentRow(ctx, q, videoID, t, true)
@@ -143,20 +148,7 @@ type Execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
-// IsUploadMedia reports whether a task row is a client-driven upload MEDIA slot
-// that workers and startup reconciliation must skip (§3.1.4①).
-func IsUploadMedia(taskType string, payload []byte) bool {
-	if taskType != TypeMedia || len(payload) == 0 {
-		return false
-	}
-	var p struct {
-		Driver string `json:"driver"`
-	}
-	return json.Unmarshal(payload, &p) == nil && p.Driver == "upload"
-}
-
-// FailIfPending records a dispatch failure only while the row is still PENDING:
-// a message that already reached a consumer must not be killed (§3.1.4).
+// FailIfPending records a dispatch failure only while the row is still PENDING.
 func FailIfPending(ctx context.Context, q Execer, taskID uint64, reason string) error {
 	_, err := q.ExecContext(ctx,
 		"UPDATE video_task SET status = ?, error_msg = ? WHERE id = ? AND status = ?",
@@ -176,8 +168,7 @@ type Node struct {
 }
 
 // CreateGroup inserts one dispatch group inside tx. The first row is the group
-// anchor: its id becomes group_id for every member. MEDIA is driven by a worker
-// or the upload API and therefore starts PENDING; downstream nodes wait.
+// anchor: its id becomes group_id for every member.
 func CreateGroup(ctx context.Context, tx *sql.Tx, videoID uint64, nodes []Node) (uint64, map[string]uint64, error) {
 	ids := make(map[string]uint64, len(nodes))
 	var order []uint64

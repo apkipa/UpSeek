@@ -17,9 +17,13 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
-// maxQueryImageSide caps the long edge of a query image before encoding; the
-// JS/graphics path already caps frames the same way.
-const maxQueryImageSide = 640
+const (
+	// maxQueryImageSide caps the long edge of a query image before encoding; the
+	// JS/graphics path already caps frames the same way.
+	maxQueryImageSide   = 640
+	maxQueryDecodeSide  = 12000
+	maxQueryTotalPixels = 48_000_000
+)
 
 // ErrBadImage reports a query image the server could not decode.
 var ErrBadImage = errors.New("invalid query image")
@@ -55,6 +59,13 @@ func decodeQueryImage(value string) ([]byte, error) {
 // prepareQueryImage decodes the image, scales the long edge down to 640 and
 // re-encodes it as a JPEG data URI for the inference service.
 func prepareQueryImage(raw []byte) (string, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return "", ErrBadImage
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxQueryDecodeSide || cfg.Height > maxQueryDecodeSide || int64(cfg.Width)*int64(cfg.Height) > maxQueryTotalPixels {
+		return "", ErrBadImage
+	}
 	src, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return "", ErrBadImage

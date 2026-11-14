@@ -13,10 +13,22 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
+const (
+	maxDecodeSide   = 12000
+	maxDecodePixels = 48_000_000
+)
+
 // Thumbnail decodes any image the browsers or CDNs hand us and returns WebP
 // bytes whose long edge is capped at maxSide. Images below the cap are not
 // upscaled, only re-encoded.
 func Thumbnail(raw []byte, maxSide int, quality float32) ([]byte, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, errors.New("imageio: unsupported image")
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxDecodeSide || cfg.Height > maxDecodeSide || int64(cfg.Width)*int64(cfg.Height) > maxDecodePixels {
+		return nil, errors.New("imageio: image dimensions out of bounds")
+	}
 	src, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return nil, errors.New("imageio: unsupported image")

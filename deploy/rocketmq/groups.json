@@ -1,6 +1,24 @@
 [
   {
-    "groupName": "CG_GO_MEDIA",
+    "groupName": "CG_GO_FETCH",
+    "consumeEnable": true,
+    "consumeFromMinEnable": false,
+    "consumeBroadcastEnable": false,
+    "consumeMessageOrderly": false,
+    "retryQueueNums": 1,
+    "retryMaxTimes": 16,
+    "groupRetryPolicy": {
+      "type": "CUSTOMIZED"
+    },
+    "brokerId": 0,
+    "whichBrokerWhenConsumeSlowly": 1,
+    "notifyConsumerIdsChangedEnable": true,
+    "groupSysFlag": 0,
+    "consumeTimeoutMinute": 15,
+    "attributes": {}
+  },
+  {
+    "groupName": "CG_GO_DEMUX",
     "consumeEnable": true,
     "consumeFromMinEnable": false,
     "consumeBroadcastEnable": false,
@@ -19,24 +37,6 @@
   },
   {
     "groupName": "CG_GO_ASR",
-    "consumeEnable": true,
-    "consumeFromMinEnable": false,
-    "consumeBroadcastEnable": false,
-    "consumeMessageOrderly": false,
-    "retryQueueNums": 1,
-    "retryMaxTimes": 16,
-    "groupRetryPolicy": {
-      "type": "CUSTOMIZED"
-    },
-    "brokerId": 0,
-    "whichBrokerWhenConsumeSlowly": 1,
-    "notifyConsumerIdsChangedEnable": true,
-    "groupSysFlag": 0,
-    "consumeTimeoutMinute": 15,
-    "attributes": {}
-  },
-  {
-    "groupName": "CG_GO_INDEX",
     "consumeEnable": true,
     "consumeFromMinEnable": false,
     "consumeBroadcastEnable": false,

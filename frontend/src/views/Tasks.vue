@@ -91,16 +91,14 @@ function statusText(status: string): string {
 
 function typeText(type: string): string {
   switch (type) {
-    case 'MEDIA':
-      return '媒体'
-    case 'FRAMES':
-      return '抽帧'
+    case 'FETCH':
+      return '媒体抓取'
+    case 'DEMUX':
+      return '媒体解复用'
     case 'ASR':
       return '语音识别'
     case 'VISUAL':
       return '画面索引'
-    case 'INDEX':
-      return '台词索引'
     case 'SUMMARY':
       return 'AI 导读'
     default:
@@ -133,16 +131,14 @@ function entryText(value: string): string {
       return '本地上传'
     case 'URL_FETCH':
       return '链接抓取'
-    case 'MEDIA':
-      return '媒体处理'
-    case 'FRAMES':
-      return '抽帧'
+    case 'FETCH':
+      return '媒体抓取'
+    case 'DEMUX':
+      return '媒体解复用'
     case 'ASR':
       return '语音识别'
     case 'VISUAL':
       return '画面索引'
-    case 'INDEX':
-      return '台词索引'
     case 'SUMMARY':
       return 'AI 导读'
     default:

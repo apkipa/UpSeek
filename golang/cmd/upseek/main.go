@@ -11,18 +11,17 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/blevesearch/bleve/v2"
 	"github.com/redis/go-redis/v9"
 
 	"upseek/internal/auth"
 	"upseek/internal/blob"
+	"upseek/internal/cas"
 	"upseek/internal/config"
 	"upseek/internal/db"
 	"upseek/internal/extractor"
 	"upseek/internal/httpapi"
 	"upseek/internal/logging"
 	"upseek/internal/orchestrator"
-	"upseek/internal/pipeline"
 	"upseek/internal/progress"
 	"upseek/internal/providers"
 	"upseek/internal/queue"
@@ -31,19 +30,9 @@ import (
 	"upseek/internal/search"
 	"upseek/internal/tasklive"
 	"upseek/internal/vector"
+	"upseek/internal/worker"
 )
 
-// recoverAndRebuild runs the startup repairs before any fresh dispatch: stale
-// RUNNING rows fail first so the conflict gate stays truthful, then items whose
-// subtitle index predates CurrentNormVersion get a new INDEX record.
-func recoverAndRebuild(ctx context.Context, database *db.DB, orch *orchestrator.Service, publisher queue.Publisher, idx bleve.Index) {
-	pipeline.RecoverStale(ctx, database, orch)
-	count, err := idx.DocCount()
-	pipeline.RebuildIndexes(ctx, database, publisher, orch, err == nil && count == 0)
-}
-
-// fail reports a startup error and exits: main cannot unwind, and a
-// half-initialized process must not keep serving.
 func fail(msg string, args ...any) {
 	slog.Error(msg, args...)
 	os.Exit(1)
@@ -60,9 +49,31 @@ func openRedis(addrOrURL string) (*redis.Client, error) {
 	return redis.NewClient(&redis.Options{Addr: addrOrURL}), nil
 }
 
+func runWorkerOnly(ctx context.Context, cfg config.Config) {
+	if cfg.MQEndpoint == "" {
+		fail("mq.endpoint (or UPSEEK_MQ_ENDPOINT) is required when role=worker")
+	}
+	storage, err := blob.New(cfg.S3Endpoint, cfg.S3Region, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Bucket)
+	if err != nil {
+		fail("s3", "err", err)
+	}
+	rp, err := queue.NewRocketPublisher(cfg.MQEndpoint, cfg.MQAccessKey, cfg.MQSecretKey)
+	if err != nil {
+		fail("rocketmq", "err", err)
+	}
+	defer func() { _ = rp.Close() }()
+
+	extractors := extractor.NewRegistry([]extractor.Extractor{
+		extractor.NewBilibili(""),
+		extractor.NewYouTube(cfg.YtDLP),
+	}, nil)
+
+	worker.New(storage, rp, extractors).RunMQ(ctx, cfg.MQEndpoint, cfg.MQAccessKey, cfg.MQSecretKey)
+	slog.Info("stateless worker running", "mq", cfg.MQEndpoint, "bucket", cfg.S3Bucket)
+	<-ctx.Done()
+}
+
 func main() {
-	// Install an env-seeded logger first so config load errors still format cleanly,
-	// then re-install once config.yaml + UPSEEK_LOG_* are merged.
 	logging.New(logging.FromEnv())
 
 	cfg, err := config.Load()
@@ -71,13 +82,25 @@ func main() {
 	}
 	logging.New(logging.Config{Level: cfg.LogLevel, Format: cfg.LogFormat})
 	if cfg.Source != "" {
-		slog.Info("config loaded", "source", cfg.Source)
+		slog.Info("config loaded", "source", cfg.Source, "role", cfg.Role)
 	} else {
-		slog.Warn("config.yaml missing, using built-in defaults and environment")
+		slog.Warn("config.yaml missing, using built-in defaults and environment", "role", cfg.Role)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if cfg.Role == "worker" {
+		runWorkerOnly(ctx, cfg)
+		return
+	}
+
+	if cfg.Role == "master" && cfg.InProcessDispatch {
+		fail("dispatch.in_process requires role=all because role=master runs no local workers")
+	}
+	if !cfg.InProcessDispatch && cfg.MQEndpoint == "" {
+		fail("mq.endpoint (or UPSEEK_MQ_ENDPOINT) is required; set dispatch.in_process (or UPSEEK_DISPATCH_IN_PROCESS=1) with role=all only for single-process development")
+	}
 
 	database, err := db.Open(cfg.MySQLDSN)
 	if err != nil {
@@ -104,7 +127,19 @@ func main() {
 	}
 	cancelCore()
 
-	storage, err := blob.New(cfg.S3Endpoint, cfg.S3Region, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3PermBucket, cfg.S3TmpBucket)
+	cache, err := openRedis(cfg.RedisCacheAddr)
+	if err != nil {
+		fail("redis-cache url", "err", err)
+	}
+	defer func() { _ = cache.Close() }()
+	cachePingCtx, cancelCache := context.WithTimeout(ctx, 5*time.Second)
+	if err := cache.Ping(cachePingCtx).Err(); err != nil {
+		cancelCache()
+		fail("redis-cache", "err", err)
+	}
+	cancelCache()
+
+	storage, err := blob.New(cfg.S3Endpoint, cfg.S3Region, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Bucket)
 	if err != nil {
 		fail("s3", "err", err)
 	}
@@ -116,10 +151,11 @@ func main() {
 	defer func() { _ = idx.Close() }()
 
 	vectors := vector.New(cfg.QdrantURL, cfg.QdrantAPIKey)
-
 	hub := progress.NewHub()
+	live := tasklive.New(core)
 
 	cfgStore := db.NewSysConfig(database, 30*time.Second)
+	cfgStore.WithRedis(cache)
 
 	if seeded, err := providers.SeedDefaults(ctx, cfgStore); err != nil {
 		fail("sys_config seed", "err", err)
@@ -133,83 +169,11 @@ func main() {
 	}
 	slog.Info("summary model", "name", providers.LLMName(ctx, cfgStore))
 
-	// Platform credentials live in sys_config and are read through its 30s cache,
-	// so editing extractor.bilibili takes effect without a restart (§2.3).
 	bilibili := extractor.NewBilibiliDynamic(func() string {
 		return cfgStore.String(ctx, "extractor.bilibili", "sessdata", "")
 	})
 	youtube := extractor.NewYouTube(cfg.YtDLP)
 	extractors := extractor.NewRegistry([]extractor.Extractor{bilibili, youtube}, nil)
-
-	orch := orchestrator.New(database.DB, storage)
-	dispatcher := pipeline.New(database, storage, orch, idx, vectors, cfgStore, hub, extractors).WithTaskLive(tasklive.New(core))
-
-	go func() {
-		t := time.NewTicker(5 * time.Minute)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				if videos, err := orch.FailStalledMedia(ctx); err != nil {
-					slog.Error("sweep stalled media", "err", err)
-				} else {
-					for _, videoID := range videos {
-						hub.Publish(videoID)
-					}
-				}
-			}
-		}
-	}()
-
-	// Transport switch: explicit dispatch.in_process wins even when config.yaml
-	// carries a default mq.endpoint so `UPSEEK_DISPATCH_IN_PROCESS=1 ./upseek`
-	// works out of the box. When in_process is false, mq.endpoint is mandatory.
-	var publisher queue.Publisher = queue.NoopPublisher{}
-	if cfg.InProcessDispatch {
-		go func() {
-			recoverAndRebuild(ctx, database, orch, publisher, idx)
-			go dispatcher.Run(ctx)
-		}()
-		slog.Info("dispatch mode", "mode", "in-process")
-	} else if cfg.MQEndpoint != "" {
-		rp, err := queue.NewRocketPublisher(cfg.MQEndpoint, cfg.MQAccessKey, cfg.MQSecretKey)
-		if err != nil {
-			fail("rocketmq", "err", err)
-		}
-		defer func() { _ = rp.Close() }()
-		publisher = rp
-		orch.WithPublisher(publisher)
-		dispatcher.WithPublisher(publisher)
-		go dispatcher.RunMQ(ctx, cfg.MQEndpoint, cfg.MQAccessKey, cfg.MQSecretKey)
-		go func() {
-			time.Sleep(2 * time.Second)
-			recoverAndRebuild(ctx, database, orch, publisher, idx)
-			pipeline.ReconcilePending(ctx, database, publisher, orch)
-		}()
-		slog.Info("dispatch mode", "mq", cfg.MQEndpoint)
-	} else {
-		fail("mq.endpoint (or UPSEEK_MQ_ENDPOINT) is required; set dispatch.in_process (or UPSEEK_DISPATCH_IN_PROCESS=1) only for single-process development")
-	}
-	go retention.Run(ctx, database, cfgStore, 24*time.Hour)
-
-	cache, err := openRedis(cfg.RedisCacheAddr)
-	if err != nil {
-		fail("redis-cache url", "err", err)
-	}
-	cfgStore.WithRedis(cache)
-	orch.WithDocCache(cache)
-	defer func() { _ = cache.Close() }()
-	// Startup work above (migrations, S3/Bleve/provider init) can easily exceed
-	// five seconds; a shared deadline would turn a healthy cache into a fatal
-	// startup error. Probe the cache with a fresh deadline at the point of use.
-	cachePingCtx, cancelCache := context.WithTimeout(ctx, 5*time.Second)
-	if err := cache.Ping(cachePingCtx).Err(); err != nil {
-		cancelCache()
-		fail("redis-cache", "err", err)
-	}
-	cancelCache()
 
 	searchSvc := search.NewService(idx, database, storage, cache, cfgStore, extractors)
 	if n, err := searchSvc.SyncMeta(ctx); err != nil {
@@ -218,6 +182,69 @@ func main() {
 		slog.Info("meta index rebuilt", "docs", n)
 	}
 	visualSvc := search.NewVisualService(vectors, database, cache, cfgStore, extractors, search.DefaultVisualK)
+
+	orch := orchestrator.New(database.DB, storage).
+		WithDocCache(cache).
+		WithSearchIndex(idx).
+		WithVectors(vectors).
+		WithSysConfig(cfgStore).
+		WithHub(hub).
+		WithTaskLive(live)
+
+	workerExtractors := extractor.NewRegistry([]extractor.Extractor{
+		extractor.NewBilibili(""),
+		extractor.NewYouTube(cfg.YtDLP),
+	}, nil)
+
+	startupRepair := func() {
+		orch.RecoverStale(ctx)
+		if n, err := searchSvc.SyncSubtitles(ctx, orchestrator.CurrentNormVersion); err != nil {
+			slog.Error("subtitle index sync", "err", err)
+		} else if n > 0 {
+			slog.Info("subtitle index synced", "videos", n)
+		}
+		orch.ReconcilePending(ctx)
+	}
+
+	var publisher queue.Publisher
+	if cfg.InProcessDispatch {
+		mem := queue.NewMemoryTransport(64)
+		defer mem.Close()
+		publisher = mem
+		orch.WithPublisher(mem)
+		orch.RunMemory(ctx, mem)
+		worker.New(storage, mem, workerExtractors).RunMemory(ctx, mem)
+		go func() {
+			orch.ResetInProcessRunning(ctx)
+			startupRepair()
+		}()
+		slog.Info("dispatch mode", "mode", "in-process", "role", cfg.Role)
+	} else {
+		rp, err := queue.NewRocketPublisher(cfg.MQEndpoint, cfg.MQAccessKey, cfg.MQSecretKey)
+		if err != nil {
+			fail("rocketmq", "err", err)
+		}
+		defer func() { _ = rp.Close() }()
+		publisher = rp
+		orch.WithPublisher(rp)
+		orch.RunMQ(ctx, cfg.MQEndpoint, cfg.MQAccessKey, cfg.MQSecretKey)
+		if cfg.Role == "all" {
+			worker.New(storage, rp, workerExtractors).RunMQ(ctx, cfg.MQEndpoint, cfg.MQAccessKey, cfg.MQSecretKey)
+		}
+		go func() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+			startupRepair()
+		}()
+		slog.Info("dispatch mode", "mq", cfg.MQEndpoint, "role", cfg.Role)
+	}
+
+	go orch.RunRecoverStale(ctx, 5*time.Minute)
+	go cas.RunGC(ctx, database.DB, storage, 5*time.Minute)
+	go retention.Run(ctx, database, cfgStore, 24*time.Hour)
 
 	sessions := auth.NewSessions(core, cfg.SessionTTL)
 	limiter := ratelimit.New(core, cfgStore)

@@ -11,7 +11,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"upseek/internal/cas"
 	"upseek/internal/orchestrator"
+	"upseek/internal/providers"
+	"upseek/internal/tasks"
 )
 
 type taskSnapshot struct {
@@ -26,28 +29,24 @@ type taskSnapshot struct {
 }
 
 type videoSnapshot struct {
-	VideoItemID uint64          `json:"video_item_id"`
-	MediaVer    *uint64         `json:"media_ver"`
-	CCVer       *uint64         `json:"cc_ver"`
-	ASRVer      *uint64         `json:"asr_ver"`
-	VisualVer   *uint64         `json:"visual_ver"`
-	SummaryVer  *uint64         `json:"summary_ver"`
-	NormVersion uint32          `json:"norm_version"`
-	Tracks      map[string]bool `json:"tracks"`
-	Tasks       []taskSnapshot  `json:"tasks"`
-	GroupID     uint64          `json:"group_id"`
-	// FailedGroupID is the newest group that still has a FAILED member. Retrying
-	// the newest group overall can miss the failure when a later manual SUMMARY
-	// run sits in a different group (§3.1⑥).
-	FailedGroupID uint64 `json:"failed_group_id"`
-	// FailedGroups lists every group with a FAILED member, so the UI can retry
-	// all of them instead of only the newest one (§3.1⑥).
-	FailedGroups []uint64 `json:"failed_groups"`
+	VideoItemID   uint64          `json:"video_item_id"`
+	DurationSec   uint32          `json:"duration_sec"`
+	CoverHash     string          `json:"cover_hash"`
+	MediaStatus   string          `json:"media_status"`
+	CCStatus      string          `json:"cc_status"`
+	ASRStatus     string          `json:"asr_status"`
+	VisualStatus  string          `json:"visual_status"`
+	VisualState   string          `json:"visual_state"`
+	VisualModel   string          `json:"visual_model"`
+	SummaryStatus string          `json:"summary_status"`
+	NormVersion   uint32          `json:"norm_version"`
+	Tracks        map[string]bool `json:"tracks"`
+	Tasks         []taskSnapshot  `json:"tasks"`
+	GroupID       uint64          `json:"group_id"`
+	FailedGroupID uint64          `json:"failed_group_id"`
+	FailedGroups  []uint64        `json:"failed_groups"`
 }
 
-// videoSnapshot serves the same aggregate state as the SSE snapshot. Clients
-// that cannot keep an EventSource open use it as a bounded REST fallback
-// instead of walking every page of the task history.
 func (s *Server) videoSnapshot(c *gin.Context) {
 	videoID, ok := s.videoIDParam(c)
 	if !ok {
@@ -65,9 +64,6 @@ func (s *Server) videoSnapshot(c *gin.Context) {
 	c.JSON(http.StatusOK, snap)
 }
 
-// videoEvents streams the aggregate state of one video. The initial snapshot is
-// sent immediately, then one refresh per state change, plus a heartbeat so
-// proxies keep the connection open.
 func (s *Server) videoEvents(c *gin.Context) {
 	videoID, ok := s.videoIDParam(c)
 	if !ok {
@@ -124,35 +120,35 @@ const currentTasksSQL = "SELECT t.id, t.group_id, t.task_type, t.status, t.retry
 	"WHERE video_item_id = ? GROUP BY task_type) m ON m.max_id = t.id"
 
 func (s *Server) readSnapshot(c *gin.Context, videoID uint64) (videoSnapshot, error) {
+	ctx := c.Request.Context()
 	var (
-		snap     videoSnapshot
-		mediaVer sql.NullInt64
-		ccVer    sql.NullInt64
-		asrVer   sql.NullInt64
-		visVer   sql.NullInt64
-		sumVer   sql.NullInt64
+		snap      videoSnapshot
+		coverHash []byte
 	)
-	err := s.db.QueryRowContext(c.Request.Context(),
-		"SELECT id, media_ver, cc_ver, asr_ver, visual_ver, summary_ver, norm_version FROM video_item WHERE id = ?",
-		videoID).Scan(&snap.VideoItemID, &mediaVer, &ccVer, &asrVer, &visVer, &sumVer, &snap.NormVersion)
+	err := s.db.QueryRowContext(ctx,
+		"SELECT id, duration_sec, cover_hash, media_status, cc_status, asr_status, visual_status, visual_model, summary_status, norm_version "+
+			"FROM video_item WHERE id = ?",
+		videoID).Scan(
+		&snap.VideoItemID, &snap.DurationSec, &coverHash,
+		&snap.MediaStatus, &snap.CCStatus, &snap.ASRStatus,
+		&snap.VisualStatus, &snap.VisualModel, &snap.SummaryStatus, &snap.NormVersion,
+	)
 	if err != nil {
 		return snap, err
 	}
-	snap.MediaVer = nullU64(mediaVer)
-	snap.CCVer = nullU64(ccVer)
-	snap.ASRVer = nullU64(asrVer)
-	snap.VisualVer = nullU64(visVer)
-	snap.SummaryVer = nullU64(sumVer)
+	snap.CoverHash = cas.EncodeHex(coverHash)
 
-	rows, err := s.db.QueryContext(c.Request.Context(), currentTasksSQL, videoID)
+	active, aerr := providers.LoadVisual(ctx, s.cfg)
+	snap.VisualState = computeVisualState(ctx, s.cfg, snap.VisualStatus, snap.VisualModel, active.Space, aerr == nil)
+
+	rows, err := s.db.QueryContext(ctx, currentTasksSQL, videoID)
 	if err != nil {
 		return snap, err
 	}
 	defer func() { _ = rows.Close() }()
 
-	snap.Tasks = make([]taskSnapshot, 0, 6)
+	snap.Tasks = make([]taskSnapshot, 0, 4)
 	failedGroups := map[uint64]bool{}
-	indexDone := false
 	for rows.Next() {
 		var (
 			t      taskSnapshot
@@ -164,7 +160,7 @@ func (s *Server) readSnapshot(c *gin.Context, videoID uint64) (videoSnapshot, er
 		if t.GroupID > snap.GroupID {
 			snap.GroupID = t.GroupID
 		}
-		if t.Status == "FAILED" {
+		if t.Status == tasks.StatusFailed {
 			failedGroups[t.GroupID] = true
 			if t.GroupID > snap.FailedGroupID {
 				snap.FailedGroupID = t.GroupID
@@ -173,9 +169,6 @@ func (s *Server) readSnapshot(c *gin.Context, videoID uint64) (videoSnapshot, er
 		if errMsg.Valid {
 			t.ErrorMsg = &errMsg.String
 		}
-		if t.Type == "INDEX" && t.Status == "DONE" {
-			indexDone = true
-		}
 		snap.Tasks = append(snap.Tasks, t)
 	}
 
@@ -183,7 +176,7 @@ func (s *Server) readSnapshot(c *gin.Context, videoID uint64) (videoSnapshot, er
 	for _, t := range snap.Tasks {
 		ids = append(ids, t.ID)
 	}
-	liveProgress := s.live.ProgressFor(c.Request.Context(), ids)
+	liveProgress := s.live.ProgressFor(ctx, ids)
 	for i := range snap.Tasks {
 		if p, ok := liveProgress[snap.Tasks[i].ID]; ok {
 			snap.Tasks[i].Progress = p.Percent
@@ -199,13 +192,10 @@ func (s *Server) readSnapshot(c *gin.Context, videoID uint64) (videoSnapshot, er
 		sort.Slice(snap.FailedGroups, func(i, j int) bool { return snap.FailedGroups[i] < snap.FailedGroups[j] })
 	}
 
-	// The subtitle track opens only once INDEX settled and both source verdicts
-	// are final (§1.2 SSE). A NULL cc_ver/asr_ver is undecided, not absent: an
-	// absent track settles to 0, while an unreadable CC leaves NULL.
+	hasSubtitle := snap.CCStatus == tasks.TrackReady || snap.ASRStatus == tasks.TrackReady
 	snap.Tracks = map[string]bool{
-		"subtitle": indexDone && snap.CCVer != nil && snap.ASRVer != nil &&
-			snap.NormVersion == uint32(orchestrator.CurrentNormVersion),
-		"visual": snap.VisualVer != nil && *snap.VisualVer > 0,
+		"subtitle": hasSubtitle && snap.NormVersion == uint32(orchestrator.CurrentNormVersion),
+		"visual":   snap.VisualStatus == tasks.TrackReady && snap.VisualState != "OUTDATED",
 	}
 	return snap, rows.Err()
 }

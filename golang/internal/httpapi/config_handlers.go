@@ -34,13 +34,15 @@ func (s *Server) listSysConfig(c *gin.Context) {
 // keys it changed, and resetting drops the row so the key falls back to the
 // default declared by the schema.
 func (s *Server) patchSysConfig(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, (64<<10)+1)
 	body, err := c.GetRawData()
-	if err != nil || len(body) == 0 {
-		fail(c, http.StatusBadRequest, "invalid_request")
+	var mbe *http.MaxBytesError
+	if errors.As(err, &mbe) || len(body) > 64<<10 {
+		fail(c, http.StatusRequestEntityTooLarge, "config_too_large")
 		return
 	}
-	if len(body) > 64<<10 {
-		fail(c, http.StatusRequestEntityTooLarge, "config_too_large")
+	if err != nil || len(body) == 0 {
+		fail(c, http.StatusBadRequest, "invalid_request")
 		return
 	}
 	upserts, resets, fieldErrs, perr := planSysPatch(body)
@@ -121,13 +123,15 @@ func (s *Server) prepareAIConfig(c *gin.Context) (string, json.RawMessage, bool)
 		fail(c, http.StatusBadRequest, "unknown_config")
 		return "", nil, false
 	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, (64<<10)+1)
 	body, err := c.GetRawData()
-	if err != nil || len(body) == 0 {
-		fail(c, http.StatusBadRequest, "invalid_request")
+	var mbe *http.MaxBytesError
+	if errors.As(err, &mbe) || len(body) > 64<<10 {
+		fail(c, http.StatusRequestEntityTooLarge, "config_too_large")
 		return "", nil, false
 	}
-	if len(body) > 64<<10 {
-		fail(c, http.StatusRequestEntityTooLarge, "config_too_large")
+	if err != nil || len(body) == 0 {
+		fail(c, http.StatusBadRequest, "invalid_request")
 		return "", nil, false
 	}
 	ctx := c.Request.Context()

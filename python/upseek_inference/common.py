@@ -160,7 +160,7 @@ def decode_audio_16k(source, max_sec=None):
     t0 = time.time()
     if isinstance(source, (bytes, bytearray)):
         source = io.BytesIO(source)
-    c = av.open(source)
+    c = av.open(source, mode="r")
     if not c.streams.audio:
         c.close()
         return np.zeros(0, dtype=np.float32), 0.0, time.time() - t0

@@ -41,13 +41,12 @@ type Interval struct {
 	EndSec   float64 `json:"end_sec"`
 }
 
-// VisualFramePayload is what pipeline/visual_worker.go writes for every point in
-// visual_frames_<space>, and the only shape the searcher accepts. Both sides use
-// this type, so a renamed or retyped field is a compile error or an unmarshal
-// error instead of a silent zero that empties a result page.
+// VisualFramePayload is the Qdrant point payload schema from DESIGN_v2 §6.2.
+// Master ensures at most one active point set per video_item_id via
+// DeleteByFilter + Upsert on settlement, so no visual_ver field or SQL
+// generation filter is needed on the query path.
 type VisualFramePayload struct {
 	VideoItemID uint64     `json:"video_item_id"`
-	VisualVer   uint64     `json:"visual_ver"`
 	CreatorID   uint64     `json:"creator_id"`
 	Platform    string     `json:"platform"`
 	PubTS       int64      `json:"pub_ts"`
@@ -91,9 +90,9 @@ type VisualVideo struct {
 	Title       string      `json:"title"`
 	CreatorName string      `json:"creator_name"`
 	Platform    string      `json:"platform"`
-	CoverKey    string      `json:"cover_key"`
+	CoverHash   string      `json:"cover_hash"`
 	SourceURL   string      `json:"source_url"`
-	MediaVer    *uint64     `json:"media_ver"`
+	MediaStatus string      `json:"media_status"`
 	Score       float64     `json:"score"`
 	Hits        []VisualHit `json:"hits"`
 }
@@ -283,32 +282,12 @@ func (s *VisualService) groups(ctx context.Context, key, space string, vec []flo
 		return []visualGroup{}, nil
 	}
 
-	// The generation filter needs the current visual_ver of every candidate
-	// video, so one batched MySQL read covers dedupe and filtering together.
-	ids := make([]uint64, 0, len(candidates))
-	seen := make(map[uint64]struct{}, len(candidates))
+	byVideo := make(map[uint64]*visualGroup, len(candidates))
 	for _, c := range candidates {
-		vid := c.payload.VideoItemID
-		if _, ok := seen[vid]; !ok {
-			seen[vid] = struct{}{}
-			ids = append(ids, vid)
-		}
-	}
-	rows, err := s.loadVideoRows(ctx, ids)
-	if err != nil {
-		return nil, err
-	}
-
-	byVideo := make(map[uint64]*visualGroup, len(ids))
-	for _, c := range candidates {
-		vid, gen := c.payload.VideoItemID, c.payload.VisualVer
-		row, ok := rows[vid]
-		if !ok || !row.visualVer.Valid || uint64(row.visualVer.Int64) != gen || gen == 0 {
-			continue
-		}
 		if c.score < minScore {
 			continue
 		}
+		vid := c.payload.VideoItemID
 		g, ok := byVideo[vid]
 		if !ok {
 			g = &visualGroup{VideoItemID: vid}
@@ -354,7 +333,7 @@ func (s *VisualService) groups(ctx context.Context, key, space string, vec []flo
 func (s *VisualService) attachMeta(ctx context.Context, groups []visualGroup) ([]VisualVideo, error) {
 	return attachVideoMeta(ctx, s.db, groups,
 		func(g visualGroup) uint64 { return g.VideoItemID },
-		func(g visualGroup, row videoRow, mediaVer *uint64) VisualVideo {
+		func(g visualGroup, row videoRow) VisualVideo {
 			hits := make([]VisualHit, len(g.Hits))
 			copy(hits, g.Hits)
 			r := s.extractors.RendererFor(row.platform)
@@ -367,9 +346,9 @@ func (s *VisualService) attachMeta(ctx context.Context, groups []visualGroup) ([
 				Title:       row.title,
 				CreatorName: row.creator,
 				Platform:    row.platform,
-				CoverKey:    row.coverKey,
+				CoverHash:   row.coverHash,
 				SourceURL:   row.sourceURL,
-				MediaVer:    mediaVer,
+				MediaStatus: row.mediaStatus,
 				Score:       g.Score,
 				Hits:        hits,
 			}
@@ -454,11 +433,33 @@ func visualFiltersDigest(f Filters) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// RemoveVideo drops every point of the video from every registered space. An
+// RemoveVideo drops every point of the video from every registered space plus
+// any explicitly supplied historical space (e.g. a deleted model entry). An
 // error on one collection does not hide the others' results.
-func (s *VisualService) RemoveVideo(ctx context.Context, videoID uint64) error {
-	spaces := providers.VisualSpaces(ctx, s.cfg)
+func (s *VisualService) RemoveVideo(ctx context.Context, videoID uint64, extraSpaces ...string) error {
+	if s.vectors == nil {
+		return nil
+	}
 	var firstErr error
+	seen := map[string]bool{}
+	var spaces []string
+	if s.cfg != nil {
+		if _, err := s.cfg.Get(ctx, providers.KeyVisual); err != nil && err != db.ErrConfigNotFound {
+			firstErr = err
+		}
+		for _, sp := range providers.VisualSpaces(ctx, s.cfg) {
+			if sp != "" && !seen[sp] {
+				seen[sp] = true
+				spaces = append(spaces, sp)
+			}
+		}
+	}
+	for _, sp := range extraSpaces {
+		if sp != "" && !seen[sp] {
+			seen[sp] = true
+			spaces = append(spaces, sp)
+		}
+	}
 	for _, sp := range spaces {
 		err := s.vectors.DeleteByFilter(ctx, "visual_frames_"+sp, vector.Filter{
 			Must: []vector.Condition{vector.Eq("video_item_id", videoID)},
@@ -488,10 +489,4 @@ func buildVisualFilter(f Filters) *vector.Filter {
 		return nil
 	}
 	return &vector.Filter{Must: must}
-}
-
-// loadVideoRows serves the visual path, which filters candidates after the
-// vector query rather than in SQL.
-func (s *VisualService) loadVideoRows(ctx context.Context, ids []uint64) (map[uint64]videoRow, error) {
-	return loadVideoRows(ctx, s.db, ids, nil)
 }

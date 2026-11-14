@@ -151,6 +151,7 @@ func (s *Server) Router() *gin.Engine {
 	authed.POST("/auth/password", s.changePassword)
 	authed.POST("/auth/sessions/revoke-others", s.revokeOtherSessions)
 	authed.GET("/creators", s.requireRole("VIEWER"), s.listCreators)
+	authed.POST("/creators", s.requireRole("MEMBER"), s.createCreator)
 	authed.GET("/creators/:id", s.requireRole("VIEWER"), s.getCreator)
 	authed.GET("/creators/:id/avatar", s.requireRole("VIEWER"), s.getCreatorAvatar)
 	authed.GET("/videos", s.requireRole("VIEWER"), s.listVideos)
@@ -159,9 +160,10 @@ func (s *Server) Router() *gin.Engine {
 	authed.POST("/videos", s.requireRole("MEMBER"), s.rateLimit("ingest"), s.createVideo)
 	authed.DELETE("/videos/:id", s.requireRole("ADMIN"), s.deleteVideo)
 
-	authed.POST("/videos/:id/upload/init", s.requireRole("MEMBER"), s.rateLimit("ingest"), s.uploadInit)
-	authed.PUT("/videos/:id/upload/chunks/:idx", s.requireRole("MEMBER"), s.uploadChunk)
-	authed.POST("/videos/:id/upload/complete", s.requireRole("MEMBER"), s.uploadComplete)
+	authed.POST("/uploads/init", s.requireRole("MEMBER"), s.rateLimit("ingest"), s.uploadInit)
+	authed.PUT("/uploads/:session_id/chunks/:idx", s.requireRole("MEMBER"), s.uploadChunk)
+	authed.POST("/uploads/:session_id/complete", s.requireRole("MEMBER"), s.uploadComplete)
+	authed.DELETE("/uploads/:session_id", s.requireRole("MEMBER"), s.uploadAbort)
 
 	authed.GET("/tasks", s.requireRole("MEMBER"), s.listTasks)
 	authed.GET("/tasks/:group_id/logs", s.requireRole("MEMBER"), s.getTaskLogs)

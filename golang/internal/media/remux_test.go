@@ -3,6 +3,7 @@ package media
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -59,5 +60,41 @@ func TestRemuxSegmentNoAudio(t *testing.T) {
 	err := RemuxSegment(sample, filepath.Join(t.TempDir(), "seg.mp4"), 0, 1000)
 	if !errors.Is(err, ErrNoAudio) {
 		t.Fatalf("want ErrNoAudio, got %v", err)
+	}
+}
+
+func TestRemuxOpusWebMToMKAAndFallback(t *testing.T) {
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg CLI not installed")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "input.webm")
+	cmd := exec.Command(ffmpegBin,
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+		"-c:a", "libopus", src,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("ffmpeg synthetic opus generation unavailable: %v (%s)", err, out)
+	}
+
+	mka := filepath.Join(dir, "audio.mka")
+	if err := RemuxAudio(src, mka); err != nil {
+		t.Fatalf("RemuxAudio(.webm -> .mka): %v", err)
+	}
+	if info, err := Probe(mka); err != nil || info.DurationSec <= 0 {
+		t.Fatalf("Probe(.mka) = (%+v, %v)", info, err)
+	}
+
+	seg := filepath.Join(dir, "seg_0.mka")
+	if err := RemuxSegment(mka, seg, 0, 1000); err != nil {
+		t.Fatalf("RemuxSegment(.mka -> .mka): %v", err)
+	}
+
+	// Unknown container extension (.m4s) falls back to matroska instead of failing.
+	m4s := filepath.Join(dir, "audio.m4s")
+	if err := RemuxAudio(src, m4s); err != nil {
+		t.Fatalf("RemuxAudio(.webm -> .m4s fallback): %v", err)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -30,9 +31,74 @@ const (
 )
 
 var (
-	ytVideoRe   = regexp.MustCompile(`(?:v=|youtu\.be/|/shorts/|/embed/|/live/)([A-Za-z0-9_-]{11})`)
-	ytChannelRe = regexp.MustCompile(`youtube\.com/(?:@|channel/|c/|user/)`)
+	ytVideoIDRe     = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+	ytVideoRe       = regexp.MustCompile(`(?:v=|youtu\.be/|/shorts/|/embed/|/live/)([A-Za-z0-9_-]{11})`)
+	ytChannelPathRe = regexp.MustCompile(`^/(?:@[^/]+|(?:channel|c|user)/[^/]+)(?:/(?:videos|shorts|streams|featured))?/?$`)
 )
+
+func parseYouTubeURL(rawURL string) (*url.URL, bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "www.youtu.be":
+		return u, true
+	default:
+		return nil, false
+	}
+}
+
+func extractYtVideoID(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "youtu.be" || host == "www.youtu.be" {
+		seg := strings.TrimPrefix(u.Path, "/")
+		if i := strings.IndexByte(seg, '/'); i >= 0 {
+			seg = seg[:i]
+		}
+		if ytVideoIDRe.MatchString(seg) {
+			return seg
+		}
+		return ""
+	}
+	if v := u.Query().Get("v"); ytVideoIDRe.MatchString(v) {
+		return v
+	}
+	for _, prefix := range []string{"/shorts/", "/embed/", "/live/", "/v/"} {
+		if strings.HasPrefix(u.Path, prefix) {
+			seg := strings.TrimPrefix(u.Path, prefix)
+			if i := strings.IndexByte(seg, '/'); i >= 0 {
+				seg = seg[:i]
+			}
+			if ytVideoIDRe.MatchString(seg) {
+				return seg
+			}
+		}
+	}
+	return ""
+}
+
+func canonicalYtChannelURL(rawURL string) (string, bool) {
+	u, ok := parseYouTubeURL(rawURL)
+	if !ok {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "youtu.be" || host == "www.youtu.be" {
+		return "", false
+	}
+	if !ytChannelPathRe.MatchString(u.Path) {
+		return "", false
+	}
+	return (&url.URL{
+		Scheme: "https",
+		Host:   "www.youtube.com",
+		Path:   u.Path,
+	}).String(), true
+}
 
 type YouTube struct {
 	bin string
@@ -58,15 +124,27 @@ func NewYouTube(bin string) *YouTube {
 func (y *YouTube) Platform() string { return "youtube" }
 
 func (y *YouTube) Match(rawURL string) bool {
-	return ytVideoRe.MatchString(rawURL) || ytChannelRe.MatchString(rawURL)
+	u, ok := parseYouTubeURL(rawURL)
+	if !ok {
+		return false
+	}
+	if extractYtVideoID(u) != "" {
+		return true
+	}
+	_, chanOK := canonicalYtChannelURL(rawURL)
+	return chanOK
 }
 
 func (y *YouTube) Analyze(rawURL string) (IDs, error) {
-	m := ytVideoRe.FindStringSubmatch(rawURL)
-	if m == nil {
+	u, ok := parseYouTubeURL(rawURL)
+	if !ok {
+		return IDs{}, fmt.Errorf("not a valid youtube URL: %q", rawURL)
+	}
+	id := extractYtVideoID(u)
+	if id == "" {
 		return IDs{}, fmt.Errorf("no youtube video id in %q", rawURL)
 	}
-	return IDs{Platform: "youtube", ExternalID: m[1], PartID: m[1], PageNo: 1, RawURL: rawURL}, nil
+	return IDs{Platform: "youtube", ExternalID: id, PartID: id, PageNo: 1, RawURL: strings.TrimSpace(rawURL)}, nil
 }
 
 func (y *YouTube) Meta(ctx context.Context, ids IDs) (Meta, error) {
@@ -161,8 +239,11 @@ func (y *YouTube) Subtitles(ctx context.Context, ids IDs) ([]subtitle.Segment, C
 }
 
 func (y *YouTube) Render(ids IDs, sec int) string {
-	if ids.ExternalID == "" {
-		return ids.RawURL
+	if !ytVideoIDRe.MatchString(ids.ExternalID) {
+		if IsHTTPURL(ids.RawURL) {
+			return ids.RawURL
+		}
+		return ""
 	}
 	return fmt.Sprintf("https://www.youtube.com/watch?v=%s&t=%ds", ids.ExternalID, sec)
 }
@@ -172,8 +253,8 @@ func (y *YouTube) Preview(ctx context.Context, rawURL string, limit int) ([]Prev
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
-	if ytChannelRe.MatchString(rawURL) {
-		return y.previewChannel(ctx, rawURL, limit)
+	if chanURL, ok := canonicalYtChannelURL(rawURL); ok {
+		return y.previewChannel(ctx, chanURL, limit)
 	}
 	ids, err := y.Analyze(rawURL)
 	if err != nil {
@@ -194,8 +275,8 @@ func (y *YouTube) Preview(ctx context.Context, rawURL string, limit int) ([]Prev
 	}}, nil
 }
 
-func (y *YouTube) previewChannel(ctx context.Context, rawURL string, limit int) ([]PreviewItem, error) {
-	out, err := y.run(ctx, "-J", "--flat-playlist", "--playlist-end", strconv.Itoa(limit), rawURL)
+func (y *YouTube) previewChannel(ctx context.Context, chanURL string, limit int) ([]PreviewItem, error) {
+	out, err := y.run(ctx, "-J", "--flat-playlist", "--playlist-end", strconv.Itoa(limit), "--", chanURL)
 	if err != nil {
 		return nil, err
 	}
@@ -285,13 +366,16 @@ func (i ytInfo) durationSec() int {
 }
 
 func (y *YouTube) infoFor(ctx context.Context, videoID string) (ytInfo, error) {
+	if !ytVideoIDRe.MatchString(videoID) {
+		return ytInfo{}, fmt.Errorf("youtube: invalid video id %q", videoID)
+	}
 	y.mu.Lock()
 	e, ok := y.cache[videoID]
 	y.mu.Unlock()
 	if ok && time.Now().Before(e.exp) {
 		return e.info, nil
 	}
-	out, err := y.run(ctx, "-J", "--no-playlist", "--skip-download",
+	out, err := y.run(ctx, "-J", "--no-playlist", "--skip-download", "--",
 		"https://www.youtube.com/watch?v="+videoID)
 	if err != nil {
 		return ytInfo{}, err

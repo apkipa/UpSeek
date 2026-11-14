@@ -17,13 +17,18 @@ type Error struct {
 func (e *Error) Error() string { return e.Err.Error() }
 func (e *Error) Unwrap() error { return e.Err }
 
-// After marks err as retryable after d (30s when d <= 0).
+const maxRetryDelay = 15 * time.Minute
+
+// After marks err as retryable after d (30s when d <= 0, capped at 15m so
+// upstream Retry-After headers never exceed RocketMQ's maxDelayTime).
 func After(err error, d time.Duration) error {
 	if err == nil {
 		return nil
 	}
 	if d <= 0 {
 		d = 30 * time.Second
+	} else if d > maxRetryDelay {
+		d = maxRetryDelay
 	}
 	return &Error{Err: err, After: d}
 }

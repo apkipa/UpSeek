@@ -9,62 +9,53 @@ import (
 	"upseek/internal/tasks"
 )
 
-// dispatchGroup announces every PENDING member of a record on the queue. Upload
-// driven MEDIA rows are skipped: no worker produces them, the client does.
+// dispatchGroup announces every PENDING member of a dispatch group to the
+// worker transport.
 func (s *Server) dispatchGroup(ctx context.Context, groupID uint64) {
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT id, video_item_id, task_type, payload_json, retry_count FROM video_task WHERE group_id = ? AND status = ?",
+		"SELECT id, video_item_id, task_type, retry_count FROM video_task WHERE group_id = ? AND status = ? ORDER BY id ASC",
 		groupID, tasks.StatusPending)
 	if err != nil {
 		slog.Error("dispatch group query", "group_id", groupID, "err", err)
 		return
 	}
-	defer func() { _ = rows.Close() }()
-
 	type job struct {
 		id      uint64
 		videoID uint64
 		task    string
-		payload []byte
 		attempt int
 	}
 	var jobs []job
 	for rows.Next() {
 		var j job
-		if err := rows.Scan(&j.id, &j.videoID, &j.task, &j.payload, &j.attempt); err != nil {
+		if err := rows.Scan(&j.id, &j.videoID, &j.task, &j.attempt); err != nil {
+			_ = rows.Close()
 			return
 		}
 		jobs = append(jobs, j)
 	}
 	if err := rows.Err(); err != nil {
 		slog.Error("dispatch group scan", "group_id", groupID, "err", err)
+		_ = rows.Close()
 		return
 	}
-
-	var (
-		creatorID  uint64
-		externalID string
-		partID     string
-	)
-	if len(jobs) > 0 {
-		_ = s.db.QueryRowContext(ctx, "SELECT creator_id, external_id, part_id FROM video_item WHERE id = ?", jobs[0].videoID).
-			Scan(&creatorID, &externalID, &partID)
-	}
-	traceID := queue.NewTraceID()
+	_ = rows.Close()
 
 	for _, j := range jobs {
-		if tasks.IsUploadMedia(j.task, j.payload) {
-			continue
-		}
-		orchestrator.PublishPending(ctx, s.pub, s.orch, s.db, queue.WorkMessage{
-			TraceID:     traceID,
-			VideoItemID: j.videoID,
-			TaskType:    j.task,
-			TaskID:      j.id,
-			CreatorID:   creatorID,
-			ExternalID:  externalID,
-			PartID:      partID,
-			Attempt:     j.attempt,
-		})
+		s.dispatchSingle(ctx, groupID, j.id, j.videoID, j.task, j.attempt)
 	}
+}
+
+func (s *Server) dispatchSingle(ctx context.Context, groupID, taskID, videoID uint64, taskType string, attempt int) {
+	if s.orch != nil {
+		s.orch.DispatchTask(ctx, taskID)
+		return
+	}
+	orchestrator.PublishPending(ctx, s.pub, nil, s.db, queue.WorkMessage{
+		VideoItemID: videoID,
+		GroupID:     groupID,
+		TaskType:    taskType,
+		TaskID:      taskID,
+		Attempt:     attempt,
+	})
 }

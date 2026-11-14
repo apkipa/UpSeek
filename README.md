@@ -1,6 +1,6 @@
 # UpSeek
 
-视频归档、双路索引与多模态检索：Go 后端负责认证、建档、六阶段管线与检索，Vue 3 提供归档工作台，Python 提供无状态视觉/ASR 推理。
+视频归档、双路索引与多模态检索：Go 后端按 Master / 无状态 Worker 分离架构负责认证、建档、Y 字型算力管线、全局 CAS 存储与检索，Vue 3 提供归档工作台，Python 提供无状态视觉/ASR 推理。
 
 - 设计事实源：[docs/plans/DESIGN_v2.md](docs/plans/DESIGN_v2.md)
 - 部署与开发手册：[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
@@ -9,7 +9,7 @@
 
 | 路径 | 内容 |
 |---|---|
-| `golang/` | 后端：HTTP API、六阶段管线（MEDIA/FRAMES/ASR/INDEX/VISUAL/SUMMARY）、Bleve 字幕检索、Qdrant 画面检索 |
+| `golang/` | 后端：HTTP API、Master 编排与增量 Online GC、五类无状态 Worker（FETCH/DEMUX/ASR/VISUAL/SUMMARY）、Bleve 字幕检索、Qdrant 画面检索 |
 | `frontend/` | Vue 3 + Vite 工作台：归档库、创作者详情、视频详情、多模态检索、上传 |
 | `python/upseek_inference/` | 无状态推理服务：`/v1/embeddings`、`/v1/asr/transcriptions` |
 | `docker-compose.yml`、`deploy/` | MySQL / Redis / Qdrant / SeaweedFS S3 / RocketMQ 与它们的一次性初始化 |
