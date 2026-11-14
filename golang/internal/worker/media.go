@@ -35,12 +35,9 @@ func (r *Runner) runMediaFetch(ctx context.Context, wm queue.WorkMessage) (queue
 		ctx = extractor.WithBiliSessdata(ctx, wm.BiliSessdata)
 	}
 
-	ids := extractor.IDs{
-		Platform:   wm.Platform,
-		ExternalID: wm.ExternalID,
-		PartID:     wm.PartID,
-		PageNo:     wm.PageNo,
-		RawURL:     wm.SourceURL,
+	ids, err := r.extractors.ResolveFetchIDs(wm.Platform, wm.SourceURL, wm.FetchParams)
+	if err != nil {
+		return queue.DoneResult{}, fmt.Errorf("resolve fetch ids: %w", err)
 	}
 
 	r.emitProgress(ctx, wm, 5, "解析平台元数据")

@@ -62,9 +62,6 @@ export interface Video {
   creator_name: string
   creator_space_url: string
   platform: string
-  external_id: string
-  part_id?: string
-  page_no: number
   title: string
   part_title: string
   ingest_mode: string
@@ -90,9 +87,7 @@ export interface Video {
 
 export interface PreviewItem {
   source_url: string
-  external_id: string
-  part_id: string
-  page_no: number
+  source_key: string
   title: string
   part_title: string
   duration_sec: number
@@ -181,6 +176,7 @@ export interface SubtitleVideo {
   title: string
   creator_name: string
   platform: string
+  duration_sec: number
   cover_hash: string
   source_url: string
   media_status: TrackStatus
@@ -200,6 +196,7 @@ export interface VisualVideo {
   title: string
   creator_name: string
   platform: string
+  duration_sec: number
   cover_hash: string
   source_url: string
   media_status: TrackStatus
@@ -353,8 +350,6 @@ export interface SysConfigPatch {
 export interface UploadInitPayload {
   creator_id: number
   source_url?: string
-  part_id?: string
-  page_no?: number
   file_sha256: string
   total_size: number
   resume_session_id?: string
@@ -377,8 +372,6 @@ export interface UploadCompletePayload {
   description?: string
   tags?: string[]
   source_url?: string
-  part_id?: string
-  page_no?: number
   force_duplicate?: boolean
 }
 
@@ -511,7 +504,7 @@ export const api = {
 
   searchSubtitle: (query: string, page = 1, filters: Record<string, unknown> = {}) =>
     call<Paged<SubtitleVideo>>('/api/v1/search/subtitle', jsonInit({ query, filters, page })),
-  searchVisual: (body: { text?: string; image?: string; filters?: Record<string, unknown>; page?: number; min_score?: number }) =>
+  searchVisual: (body: { text?: string; image?: string; filters?: Record<string, unknown>; page?: number }) =>
     call<Paged<VisualVideo>>('/api/v1/search/visual', jsonInit(body)),
 }
 

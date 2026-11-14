@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
@@ -43,8 +42,6 @@ type uploadSession struct {
 	UserID           uint64            `json:"user_id"`
 	CreatorID        uint64            `json:"creator_id"`
 	SourceURL        string            `json:"source_url,omitempty"`
-	PartID           string            `json:"part_id,omitempty"`
-	PageNo           int               `json:"page_no,omitempty"`
 	FileSHA256       string            `json:"file_sha256"`
 	TotalSize        int64             `json:"total_size"`
 	PartSize         int64             `json:"part_size"`
@@ -65,8 +62,6 @@ type existingVideoHint struct {
 type uploadInitRequest struct {
 	CreatorID       uint64 `json:"creator_id"`
 	SourceURL       string `json:"source_url"`
-	PartID          string `json:"part_id"`
-	PageNo          int    `json:"page_no"`
 	FileSHA256      string `json:"file_sha256"`
 	TotalSize       int64  `json:"total_size"`
 	ResumeSessionID string `json:"resume_session_id"`
@@ -79,8 +74,6 @@ type uploadCompleteRequest struct {
 	Description    string   `json:"description"`
 	Tags           []string `json:"tags"`
 	SourceURL      *string  `json:"source_url"`
-	PartID         *string  `json:"part_id"`
-	PageNo         *int     `json:"page_no"`
 	ForceDuplicate bool     `json:"force_duplicate"`
 }
 
@@ -157,23 +150,10 @@ func (s *Server) uploadInit(c *gin.Context) {
 	ctx := c.Request.Context()
 	sess := currentSession(c)
 
-	trimmedSourceURL := strings.TrimSpace(req.SourceURL)
-	trimmedPartID := strings.TrimSpace(req.PartID)
-	_, extID, partID, pageNo, status, errCode := s.validateUploadSource(ctx, req.CreatorID, trimmedSourceURL, trimmedPartID, req.PageNo)
+	_, canonicalSourceURL, _, status, errCode := s.validateUploadSource(ctx, req.CreatorID, req.SourceURL)
 	if errCode != "" {
 		fail(c, status, errCode)
 		return
-	}
-	if trimmedSourceURL != "" && extID != "" {
-		existingID, qerr := s.findVideoByCreatorExtPart(ctx, req.CreatorID, extID, partID)
-		if qerr != nil {
-			fail(c, http.StatusInternalServerError, "db_error")
-			return
-		}
-		if existingID > 0 {
-			c.JSON(http.StatusConflict, gin.H{"error": "already_exists", "existing_video_id": existingID})
-			return
-		}
 	}
 
 	casSize, instantHit, err := cas.TouchInstantHit(ctx, s.db.DB, s.blob, normSHA, uploadCASGrace)
@@ -205,9 +185,7 @@ func (s *Server) uploadInit(c *gin.Context) {
 			SessionID:  "u_" + uuid.NewString(),
 			UserID:     sess.UserID,
 			CreatorID:  req.CreatorID,
-			SourceURL:  trimmedSourceURL,
-			PartID:     trimmedPartID,
-			PageNo:     pageNo,
+			SourceURL:  canonicalSourceURL,
 			FileSHA256: normSHA,
 			TotalSize:  req.TotalSize,
 			PartSize:   uploadPartSize,
@@ -245,9 +223,7 @@ func (s *Server) uploadInit(c *gin.Context) {
 			parts, perr := s.blob.ListParts(ctx, stagingKey, prev.S3UploadID)
 			if perr == nil {
 				prev.CreatorID = req.CreatorID
-				prev.SourceURL = trimmedSourceURL
-				prev.PartID = trimmedPartID
-				prev.PageNo = pageNo
+				prev.SourceURL = canonicalSourceURL
 				_ = s.saveUploadSession(ctx, prev, uploadSessionTTL)
 				c.JSON(http.StatusOK, gin.H{
 					"session_id":    prev.SessionID,
@@ -275,9 +251,7 @@ func (s *Server) uploadInit(c *gin.Context) {
 		SessionID:  sessionID,
 		UserID:     sess.UserID,
 		CreatorID:  req.CreatorID,
-		SourceURL:  trimmedSourceURL,
-		PartID:     trimmedPartID,
-		PageNo:     pageNo,
+		SourceURL:  canonicalSourceURL,
 		FileSHA256: normSHA,
 		TotalSize:  req.TotalSize,
 		PartSize:   uploadPartSize,
@@ -487,30 +461,10 @@ func (s *Server) uploadComplete(c *gin.Context) {
 	if req.SourceURL != nil {
 		rawSourceURL = *req.SourceURL
 	}
-	rawPartID := us.PartID
-	if req.PartID != nil {
-		rawPartID = *req.PartID
-	}
-	rawPageNo := us.PageNo
-	if req.PageNo != nil {
-		rawPageNo = *req.PageNo
-	}
-	sourceURL := strings.TrimSpace(rawSourceURL)
-	creatorPlatform, externalID, partID, pageNo, status, errCode := s.validateUploadSource(ctx, creatorID, sourceURL, rawPartID, rawPageNo)
+	creatorPlatform, sourceURL, sourceKey, status, errCode := s.validateUploadSource(ctx, creatorID, rawSourceURL)
 	if errCode != "" {
 		fail(c, status, errCode)
 		return
-	}
-	if sourceURL != "" && externalID != "" {
-		existingID, qerr := s.findVideoByCreatorExtPart(ctx, creatorID, externalID, partID)
-		if qerr != nil {
-			fail(c, http.StatusInternalServerError, "db_error")
-			return
-		}
-		if existingID > 0 {
-			c.JSON(http.StatusConflict, gin.H{"error": "already_exists", "existing_video_id": existingID})
-			return
-		}
 	}
 
 	var videoDigest []byte
@@ -613,18 +567,6 @@ func (s *Server) uploadComplete(c *gin.Context) {
 		}
 	}
 
-	sessionExtID := "up_" + strings.TrimPrefix(sessionID, "u_")
-	if externalID == "" {
-		if sourceURL != "" {
-			externalID = newExternalID(sourceURL)
-		} else {
-			externalID = sessionExtID
-		}
-	}
-	if partID == "" {
-		partID = externalID
-	}
-
 	title := strings.TrimSpace(req.Title)
 	normalized := db.NormalizeTags(req.Tags)
 	var (
@@ -651,37 +593,10 @@ func (s *Server) uploadComplete(c *gin.Context) {
 	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.ExecContext(ctx, `INSERT INTO video_item
-		(creator_id, external_id, part_id, page_no, ingest_mode, created_by, title, part_title, description, tags_json, source_url, video_hash, cc_status)
-		VALUES (?, ?, ?, ?, 'FILE_UPLOAD', ?, ?, ?, ?, ?, ?, ?, ?)`,
-		creatorID, externalID, partID, pageNo, sess.UserID, title, req.PartTitle, desc, tags, sourceURL, videoDigest, tasks.TrackEmpty)
+		(creator_id, source_key, ingest_mode, created_by, title, part_title, description, tags_json, source_url, video_hash, cc_status)
+		VALUES (?, ?, 'FILE_UPLOAD', ?, ?, ?, ?, ?, ?, ?, ?)`,
+		creatorID, sourceKey, sess.UserID, title, req.PartTitle, desc, tags, sourceURL, videoDigest, tasks.TrackEmpty)
 	if err != nil {
-		var me *mysql.MySQLError
-		if errors.As(err, &me) && me.Number == 1062 {
-			_ = tx.Rollback()
-			existingID, _ := s.findVideoByCreatorExtPart(ctx, creatorID, externalID, partID)
-			if existingID > 0 && externalID == sessionExtID {
-				// Idempotent retry after DB commit succeeded but Redis save failed.
-				groupID, taskIDs := s.loadLatestGroupForVideo(ctx, existingID)
-				us.CompletedVideoID = existingID
-				us.CompletedGroupID = groupID
-				us.CompletedTasks = taskIDs
-				_ = s.saveUploadSession(context.WithoutCancel(ctx), us, uploadCompletedTTL)
-				c.JSON(http.StatusOK, gin.H{
-					"id":         existingID,
-					"group_id":   groupID,
-					"tasks":      taskIDs,
-					"video_hash": us.FileSHA256,
-					"duplicate":  true,
-				})
-				return
-			}
-			if existingID > 0 {
-				c.JSON(http.StatusConflict, gin.H{"error": "already_exists", "existing_video_id": existingID})
-			} else {
-				fail(c, http.StatusConflict, "already_exists")
-			}
-			return
-		}
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
@@ -707,7 +622,7 @@ func (s *Server) uploadComplete(c *gin.Context) {
 	_ = s.saveUploadSession(context.WithoutCancel(ctx), us, uploadCompletedTTL)
 
 	if s.search != nil {
-		if err := s.search.IndexMeta(uint64(videoID), title, req.PartTitle, normalized,
+		if err := s.search.IndexMeta(uint64(videoID), title, req.PartTitle, sourceURL, normalized,
 			search.Meta{CreatorID: creatorID, Platform: creatorPlatform}); err != nil {
 			slog.Error("index meta after upload complete", "video_id", videoID, "err", err)
 		}
@@ -740,107 +655,59 @@ func (s *Server) discardUploadSession(ctx context.Context, us *uploadSession) {
 	_ = s.core.Del(ctx, uploadSessKey(us.SessionID)).Err()
 }
 
-func (s *Server) validateUploadSource(ctx context.Context, creatorID uint64, rawSourceURL, rawPartID string, rawPageNo int) (creatorPlatform, externalID, partID string, pageNo int, httpStatus int, errCode string) {
+// validateUploadSource verifies creator existence and validates optional
+// source_url purely offline (0 external HTTP calls, so deleted/404 videos and
+// multi-P local backups never fail on external API availability).
+func (s *Server) validateUploadSource(ctx context.Context, creatorID uint64, rawSourceURL string) (creatorPlatform, canonicalURL, sourceKey string, httpStatus int, errCode string) {
 	var exists uint64
 	if err := s.db.QueryRowContext(ctx,
 		"SELECT id, platform FROM creator WHERE id = ?", creatorID,
 	).Scan(&exists, &creatorPlatform); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return "", "", "", 0, http.StatusNotFound, "creator_not_found"
+			return "", "", "", http.StatusNotFound, "creator_not_found"
 		}
-		return "", "", "", 0, http.StatusInternalServerError, "db_error"
+		return "", "", "", http.StatusInternalServerError, "db_error"
 	}
+	canonicalURL, sourceKey, httpStatus, errCode = analyzeUploadSourceURL(s.extractors, creatorPlatform, rawSourceURL)
+	if errCode != "" {
+		return "", "", "", httpStatus, errCode
+	}
+	return creatorPlatform, canonicalURL, sourceKey, 0, ""
+}
 
+// analyzeUploadSourceURL normalizes an optional upload source_url purely offline.
+// TODO: evaluate optional best-effort online metadata enrichment (short-timeout
+// 302 short-link expansion e.g. b23.tv, stream-level <bvid>:<cid> source_key,
+// and fallback pub_time/tags/description when still live) that silently degrades
+// to this offline path on 404, takedown, or risk-control errors.
+func analyzeUploadSourceURL(reg *extractor.Registry, creatorPlatform, rawSourceURL string) (canonicalURL, sourceKey string, httpStatus int, errCode string) {
 	sourceURL := strings.TrimSpace(rawSourceURL)
-	partID = strings.TrimSpace(rawPartID)
-	pageNo = rawPageNo
-	if pageNo < 1 {
-		pageNo = 1
+	if sourceURL == "" {
+		return "", "", 0, ""
 	}
-
-	if sourceURL != "" {
-		if !extractor.IsHTTPURL(sourceURL) {
-			return "", "", "", 0, http.StatusBadRequest, "invalid_url"
-		}
-		if ext := s.extractors.For(sourceURL); ext != nil && ext.Platform() != "other" {
+	if !extractor.IsHTTPURL(sourceURL) {
+		return "", "", http.StatusBadRequest, "invalid_url"
+	}
+	if reg != nil {
+		if ext := reg.For(sourceURL); ext != nil && ext.Platform() != "other" {
 			ids, aerr := ext.Analyze(sourceURL)
 			if aerr != nil {
-				return "", "", "", 0, http.StatusBadRequest, "invalid_url"
+				return "", "", http.StatusBadRequest, "invalid_url"
 			}
 			if creatorPlatform != "" && creatorPlatform != "other" && creatorPlatform != ids.Platform {
-				return "", "", "", 0, http.StatusBadRequest, "platform_mismatch"
+				return "", "", http.StatusBadRequest, "platform_mismatch"
 			}
-			externalID = ids.ExternalID
-			if partID == "" && ids.PartID != "" {
-				partID = ids.PartID
+			canonical := ids.CanonicalURL
+			if canonical == "" {
+				canonical = sourceURL
 			}
-			if rawPageNo < 1 && ids.PageNo > 0 {
-				pageNo = ids.PageNo
-			}
-			if partID == "" {
-				mctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-				meta, merr := ext.Meta(mctx, ids)
-				cancel()
-				if merr != nil {
-					return "", "", "", 0, http.StatusBadGateway, "extractor_error"
-				}
-				if meta.PartID != "" {
-					partID = meta.PartID
-				}
-			}
-			if partID == "" {
-				partID = externalID
-			}
-			return creatorPlatform, externalID, partID, pageNo, 0, ""
-		}
-		if creatorPlatform != "" && creatorPlatform != "other" {
-			return "", "", "", 0, http.StatusBadRequest, "platform_mismatch"
-		}
-		externalID = newExternalID(sourceURL)
-		if partID == "" {
-			partID = externalID
+			return canonical, ids.OfflineSourceKey(), 0, ""
 		}
 	}
-	return creatorPlatform, externalID, partID, pageNo, 0, ""
-}
-
-func (s *Server) loadLatestGroupForVideo(ctx context.Context, videoID uint64) (uint64, map[string]uint64) {
-	var groupID uint64
-	_ = s.db.QueryRowContext(ctx,
-		"SELECT COALESCE(MAX(group_id), 0) FROM video_task WHERE video_item_id = ?", videoID).Scan(&groupID)
-	taskIDs := map[string]uint64{}
-	if groupID == 0 {
-		return 0, taskIDs
+	if creatorPlatform != "" && creatorPlatform != "other" {
+		return "", "", http.StatusBadRequest, "platform_mismatch"
 	}
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT task_type, id FROM video_task WHERE group_id = ?", groupID)
-	if err != nil {
-		return groupID, taskIDs
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var typ string
-		var id uint64
-		if rows.Scan(&typ, &id) == nil {
-			taskIDs[typ] = id
-		}
-	}
-	return groupID, taskIDs
-}
-
-func (s *Server) findVideoByCreatorExtPart(ctx context.Context, creatorID uint64, externalID, partID string) (uint64, error) {
-	if creatorID == 0 || externalID == "" || partID == "" {
-		return 0, nil
-	}
-	var id uint64
-	err := s.db.QueryRowContext(ctx,
-		"SELECT id FROM video_item WHERE creator_id = ? AND external_id = ? AND part_id = ? LIMIT 1",
-		creatorID, externalID, partID,
-	).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	return id, err
+	return sourceURL, "", 0, ""
 }
 
 func (s *Server) findExistingVideoByHash(ctx context.Context, rawHash []byte) (*existingVideoHint, error) {

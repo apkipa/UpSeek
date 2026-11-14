@@ -225,7 +225,7 @@ func (c *SysConfig) Int(ctx context.Context, key, field string, def int) int {
 	return readField(ctx, c, key, field, def)
 }
 
-// Float decodes a numeric object field such as search.visual.min_score.
+// Float decodes a floating-point object field from sys_config.
 func (c *SysConfig) Float(ctx context.Context, key, field string, def float64) float64 {
 	return readField(ctx, c, key, field, def)
 }

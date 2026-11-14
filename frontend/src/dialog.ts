@@ -22,6 +22,8 @@ export interface PromptDialogOptions {
 
 interface DialogBase {
   id: number
+  open: boolean
+  settled: boolean
   title: string
   confirmText: string
   cancelText: string
@@ -49,6 +51,9 @@ export type DialogRequest = ConfirmRequest | PromptRequest
 
 let nextID = 1
 
+const EXIT_CLEANUP_MS = 220
+const cleanupTimers = new Map<number, ReturnType<typeof setTimeout>>()
+
 // Every call is its own dialog; reka-ui stacks them (layer set, ref-counted
 // body lock, focus scopes), so the topmost one owns Escape and the backdrop.
 const state = reactive<{ items: DialogRequest[] }>({ items: [] })
@@ -58,6 +63,8 @@ export function confirmDialog(options: string | ConfirmDialogOptions): Promise<b
   return new Promise<boolean>((resolve) => {
     state.items.push({
       id: nextID++,
+      open: true,
+      settled: false,
       kind: 'confirm',
       title: opts.title ?? '确认操作',
       message: opts.message,
@@ -74,6 +81,8 @@ export function promptDialog(options: string | PromptDialogOptions): Promise<str
   return new Promise<string | null>((resolve) => {
     state.items.push({
       id: nextID++,
+      open: true,
+      settled: false,
       kind: 'prompt',
       title: opts.title ?? '输入内容',
       message: opts.message ?? '',
@@ -90,15 +99,29 @@ export function promptDialog(options: string | PromptDialogOptions): Promise<str
 }
 
 export function finishDialog(request: DialogRequest, result: boolean | string | null) {
-  const index = state.items.indexOf(request)
-  if (index < 0) return
-  state.items.splice(index, 1)
-  if (request.kind === 'confirm') request.resolve(result === true)
-  else request.resolve(typeof result === 'string' ? result : null)
+  const item = state.items.find((entry) => entry.id === request.id)
+  if (!item || item.settled) return
+  item.settled = true
+  item.open = false
+  if (item.kind === 'confirm') item.resolve(result === true)
+  else item.resolve(typeof result === 'string' ? result : null)
+  // Keep the entry mounted until reka-ui Presence finishes the 150ms exit
+  // animation (@after-leave calls removeDialog early; fallback handles reduced-motion).
+  cleanupTimers.set(item.id, setTimeout(() => removeDialog(item.id), EXIT_CLEANUP_MS))
+}
+
+export function removeDialog(id: number) {
+  const timer = cleanupTimers.get(id)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    cleanupTimers.delete(id)
+  }
+  const index = state.items.findIndex((entry) => entry.id === id)
+  if (index >= 0) state.items.splice(index, 1)
 }
 
 export function hasOpenDialog(): boolean {
-  return state.items.length > 0
+  return state.items.some((item) => item.open)
 }
 
 export { state as dialogState }

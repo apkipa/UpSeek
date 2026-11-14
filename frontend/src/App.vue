@@ -5,7 +5,6 @@ import type { Tab } from "./routes"
 import Login from "./views/Login.vue"
 import Library from "./views/Library.vue"
 import CreatorDetail from "./views/CreatorDetail.vue"
-import Search from "./views/Search.vue"
 import Tasks from "./views/Tasks.vue"
 import VideoDetail from "./views/VideoDetail.vue"
 import Admin from "./views/Admin.vue"
@@ -19,7 +18,7 @@ import { toast } from "./toast"
 import { uploadState } from "./uploadState"
 import { themeMode, cycleTheme, themeLabel } from "./theme"
 import {
-  Archive, LibraryBig, Search as SearchIcon, ListTodo, Settings2, Plus, LogOut,
+  Archive, LibraryBig, ListTodo, Settings2, Plus, LogOut,
   CloudUpload, WifiOff, LoaderCircle, Monitor, Sun, Moon, PanelLeftClose, PanelLeftOpen,
 } from "@lucide/vue"
 
@@ -72,10 +71,41 @@ const activeTab = computed<Tab>(() => {
   return tab.value
 })
 
+const libraryVisible = computed(() => !isDetail.value && !creating.value && activeTab.value === "library")
+const mainScrollEl = ref<HTMLElement | null>(null)
+let libraryScrollTop = 0
+
+function onMainScroll() {
+  if (libraryVisible.value && mainScrollEl.value) {
+    libraryScrollTop = mainScrollEl.value.scrollTop
+  }
+}
+
 watch(
-  () => [activeTab.value, isDetail.value, creating.value] as const,
-  ([curTab, detail, create]) => {
-    if (curTab === "library" && !detail && !create && libraryDirty) {
+  libraryVisible,
+  (now, was) => {
+    if (was && !now && mainScrollEl.value) {
+      libraryScrollTop = mainScrollEl.value.scrollTop
+    }
+  },
+  { flush: "sync" },
+)
+
+watch(
+  () => `${activeTab.value}:${String(route.params.section ?? "")}:${videoId.value ?? ""}:${creatorId.value ?? ""}:${creating.value ? "1" : "0"}`,
+  (nextKey, prevKey) => {
+    if (nextKey === prevKey) return
+    const el = mainScrollEl.value
+    if (!el) return
+    el.scrollTop = libraryVisible.value ? libraryScrollTop : 0
+  },
+  { flush: "post" },
+)
+
+watch(
+  libraryVisible,
+  (visible) => {
+    if (visible && libraryDirty) {
       nextTick(() => void reloadLibrary())
     }
   },
@@ -88,8 +118,13 @@ async function navigate(next: Tab) {
   if (next === "library" && libraryDirty) void reloadLibrary()
 }
 
-function openLibrary() { void navigate("library") }
-function openSearch() { void navigate("search") }
+function openLibrary() {
+  if (libraryVisible.value) {
+    libraryScrollTop = 0
+    if (mainScrollEl.value) mainScrollEl.value.scrollTop = 0
+  }
+  void navigate("library")
+}
 function openTasks() { void navigate("tasks") }
 function openAdmin() { void navigate("admin") }
 function openAccount() { void navigate("account") }
@@ -235,7 +270,7 @@ onUnmounted(() => {
     <span>{{ themeLabel(themeMode) }}</span>
   </Button>
 
-  <div v-if="loading" class="flex min-h-screen items-center justify-center gap-2.5 text-[13px] text-muted-foreground">
+  <div v-if="loading" class="flex h-full items-center justify-center gap-2.5 text-[13px] text-muted-foreground">
     <LoaderCircle class="animate-spin" :size="20" />加载中…
   </div>
 
@@ -243,12 +278,12 @@ onUnmounted(() => {
 
   <div
     v-else
-    class="grid min-h-screen transition-[grid-template-columns] duration-200 max-[760px]:grid-cols-1"
+    class="grid h-full overflow-hidden transition-[grid-template-columns] duration-200 max-[760px]:grid-cols-1 max-[760px]:grid-rows-[auto_minmax(0,1fr)] min-[761px]:grid-rows-[minmax(0,1fr)]"
     :class="sidebarCollapsed ? 'min-[761px]:grid-cols-[72px_minmax(0,1fr)]' : 'min-[761px]:grid-cols-[244px_minmax(0,1fr)]'"
   >
     <aside
       id="app-sidebar"
-      class="sticky top-0 flex h-screen flex-col gap-2.5 overflow-x-clip overflow-y-auto border-r border-border bg-[image:var(--aside-bg)] px-3.5 pt-[22px] pb-[18px] whitespace-nowrap max-[760px]:z-40 max-[760px]:h-auto max-[760px]:flex-row max-[760px]:flex-wrap max-[760px]:items-center max-[760px]:gap-1.5 max-[760px]:border-r-0 max-[760px]:border-b max-[760px]:bg-[color:var(--aside-mobile-bg)] max-[760px]:bg-none max-[760px]:px-3 max-[760px]:py-2.5 max-[760px]:backdrop-blur-[18px]"
+      class="flex h-full min-h-0 flex-col gap-2.5 overflow-x-clip overflow-y-auto border-r border-border bg-[image:var(--aside-bg)] px-3.5 pt-[22px] pb-[18px] whitespace-nowrap max-[760px]:z-40 max-[760px]:h-auto max-[760px]:flex-row max-[760px]:flex-wrap max-[760px]:items-center max-[760px]:gap-1.5 max-[760px]:border-r-0 max-[760px]:border-b max-[760px]:bg-[color:var(--aside-mobile-bg)] max-[760px]:bg-none max-[760px]:px-3 max-[760px]:py-2.5 max-[760px]:backdrop-blur-[18px]"
       :class="sidebarCollapsed ? 'min-[761px]:items-center min-[761px]:px-2 min-[761px]:pt-4 min-[761px]:pb-3.5' : ''"
     >
       <div
@@ -297,17 +332,6 @@ onUnmounted(() => {
         >
           <LibraryBig :size="17" class="flex-none max-[760px]:size-[15px]" />
           <span :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''">归档库</span>
-        </button>
-        <button
-          type="button"
-          :class="navItemClass(activeTab === 'search' && !isDetail)"
-          :aria-current="activeTab === 'search' && !isDetail ? 'page' : undefined"
-          :aria-label="sidebarCollapsed ? '多模态检索' : undefined"
-          :title="sidebarCollapsed ? '多模态检索' : undefined"
-          @click="openSearch"
-        >
-          <SearchIcon :size="17" class="flex-none max-[760px]:size-[15px]" />
-          <span :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''">多模态检索</span>
         </button>
         <button
           v-if="canWrite"
@@ -417,73 +441,76 @@ onUnmounted(() => {
       </div>
     </aside>
 
-    <main class="mx-auto box-border w-full max-w-[1440px] px-10 pt-[34px] pb-[100px] max-[760px]:px-3.5 max-[760px]:pt-[18px] max-[760px]:pb-20">
-      <!-- Keep Library and Search mounted outside the detail v-if branch so
-           opening a video/creator and navigating back preserves filters,
-           results, and DOM height for vue-router's scrollBehavior. -->
-      <Library
-        ref="libraryRef"
-        v-show="!isDetail && !creating && activeTab === 'library'"
-        @open="openVideo"
-        @open-creator="openCreator"
-      />
-      <Search
-        v-show="!isDetail && !creating && activeTab === 'search'"
-        @open-creator="openCreator"
-        @open="openVideo"
-      />
-      <CreatorDetail v-if="creatorId" :id="creatorId" @back="backFromCreator" @open="openVideo" />
-      <VideoDetail v-else-if="videoId" :id="videoId" :role="me.role" @back="backFromVideo" @deleted="onVideoDeleted" @open-creator="openCreator" />
-      <template v-else-if="!creating">
-        <Account v-if="activeTab === 'account'" :me="me" />
-        <Tasks v-else-if="activeTab === 'tasks' && canWrite" @open="openFromTasks" />
-        <Admin v-else-if="activeTab === 'admin' && isAdmin" :me="me" />
-      </template>
-      <!-- Always mounted: an in-flight upload keeps running while the user is
-           elsewhere; the component renders nothing unless the route is /new. -->
-      <Upload v-if="canWrite" :active="creating" @close="closeCreate" @done="onUploadDone" />
-    </main>
-
-    <ToastHost />
-    <DialogHost />
-
     <div
-      v-if="!online"
-      role="status"
-      class="fixed top-0 right-0 left-0 z-[60] flex items-center justify-center gap-2 bg-warn/95 px-3 py-1.5 text-xs font-semibold text-[#221708]"
+      ref="mainScrollEl"
+      class="h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-scroll"
+      @scroll.passive="onMainScroll"
     >
-      <WifiOff :size="14" />网络已断开，部分操作会失败。
-    </div>
-
-    <div
-      v-if="uploadBanner"
-      role="status"
-      class="fixed right-5 bottom-5 z-[55] grid w-[min(390px,calc(100vw-40px))] gap-2.5 rounded-[13px] border border-border-strong bg-[image:var(--banner-bg)] p-3.5 shadow-[var(--shadow)] backdrop-blur-[16px] max-[760px]:right-3 max-[760px]:bottom-3 max-[760px]:w-[min(360px,calc(100vw-24px))]"
-    >
-      <div class="flex items-baseline justify-between gap-2.5">
-        <strong class="inline-flex min-w-0 items-center gap-1.5 truncate text-[13px] font-semibold">
-          <CloudUpload :size="14" class="flex-none text-brand" />正在上传：{{ uploadState.title }}
-        </strong>
-        <span class="text-xs whitespace-nowrap text-muted-foreground">{{ uploadState.phase }} · {{ uploadState.progress }}%</span>
-      </div>
-      <div class="h-1 overflow-hidden rounded-full bg-[color:var(--bar-bg)]">
-        <span
-          class="block h-full bg-[image:linear-gradient(90deg,var(--accent-2),#9eb0ff)] transition-[width] duration-200"
-          :style="{ width: uploadState.progress + '%' }"
+      <main class="mx-auto box-border w-full max-w-[1440px] px-10 pt-[34px] pb-[100px] max-[760px]:px-3.5 max-[760px]:pt-[18px] max-[760px]:pb-20">
+        <!-- Keep Library mounted outside the detail v-if branch so opening a
+             video/creator and navigating back preserves active mode, filters,
+             results, and DOM height for synchronous pre-paint scroll restore. -->
+        <Library
+          ref="libraryRef"
+          v-show="libraryVisible"
+          @open="openVideo"
+          @open-creator="openCreator"
         />
-      </div>
-      <div class="flex justify-end gap-2">
-        <Button type="button" variant="outline" size="sm" @click="openCreate">查看进度</Button>
-        <Button
-          v-if="uploadState.cancel"
-          type="button"
-          variant="danger-outline"
-          size="sm"
-          @click="uploadState.cancel?.()"
-        >
-          取消上传
-        </Button>
-      </div>
+        <CreatorDetail v-if="creatorId" :id="creatorId" @back="backFromCreator" @open="openVideo" />
+        <VideoDetail v-else-if="videoId" :id="videoId" :role="me.role" @back="backFromVideo" @deleted="onVideoDeleted" @open-creator="openCreator" />
+        <template v-else-if="!creating">
+          <Account v-if="activeTab === 'account'" :me="me" />
+          <Tasks v-else-if="activeTab === 'tasks' && canWrite" @open="openFromTasks" />
+          <Admin v-else-if="activeTab === 'admin' && isAdmin" :me="me" />
+        </template>
+        <!-- Always mounted: an in-flight upload keeps running while the user is
+             elsewhere; the component renders nothing unless the route is /new. -->
+        <Upload v-if="canWrite" :active="creating" @close="closeCreate" @done="onUploadDone" />
+      </main>
+    </div>
+  </div>
+
+  <!-- Global hosts and fixed overlays stay outside the 2-cell app-shell grid so
+       their root nodes (e.g. vue-sonner's <section>) never create implicit grid rows. -->
+  <ToastHost />
+  <DialogHost />
+
+  <div
+    v-if="me && !online"
+    role="status"
+    class="fixed top-0 right-0 left-0 z-[60] flex items-center justify-center gap-2 bg-warn/95 px-3 py-1.5 text-xs font-semibold text-[#221708]"
+  >
+    <WifiOff :size="14" />网络已断开，部分操作会失败。
+  </div>
+
+  <div
+    v-if="me && uploadBanner"
+    role="status"
+    class="fixed right-5 bottom-5 z-[55] grid w-[min(390px,calc(100%-40px))] gap-2.5 rounded-[13px] border border-border-strong bg-[image:var(--banner-bg)] p-3.5 shadow-[var(--shadow)] backdrop-blur-[16px] max-[760px]:right-3 max-[760px]:bottom-3 max-[760px]:w-[min(360px,calc(100%-24px))]"
+  >
+    <div class="flex items-baseline justify-between gap-2.5">
+      <strong class="inline-flex min-w-0 items-center gap-1.5 truncate text-[13px] font-semibold">
+        <CloudUpload :size="14" class="flex-none text-brand" />正在上传：{{ uploadState.title }}
+      </strong>
+      <span class="text-xs whitespace-nowrap text-muted-foreground">{{ uploadState.phase }} · {{ uploadState.progress }}%</span>
+    </div>
+    <div class="h-1 overflow-hidden rounded-full bg-[color:var(--bar-bg)]">
+      <span
+        class="block h-full bg-[image:linear-gradient(90deg,var(--accent-2),#9eb0ff)] transition-[width] duration-200"
+        :style="{ width: uploadState.progress + '%' }"
+      />
+    </div>
+    <div class="flex justify-end gap-2">
+      <Button type="button" variant="outline" size="sm" @click="openCreate">查看进度</Button>
+      <Button
+        v-if="uploadState.cancel"
+        type="button"
+        variant="danger-outline"
+        size="sm"
+        @click="uploadState.cancel?.()"
+      >
+        取消上传
+      </Button>
     </div>
   </div>
 </template>

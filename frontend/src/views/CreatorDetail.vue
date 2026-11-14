@@ -11,6 +11,7 @@ import { Card } from "../components/ui/card"
 import { Skeleton } from "../components/ui/skeleton"
 import { fmtDay } from "../dates"
 import { friendlyError } from "../errors"
+import { useRefreshSpin } from "../useRefreshSpin"
 import type { BadgeView } from "../videoMeta"
 import {
   ArrowLeft, Captions, AudioLines, TextSearch, ScanSearch, Sparkles,
@@ -77,6 +78,14 @@ async function load(target = page.value) {
   }
 }
 
+const refreshSpin = useRefreshSpin()
+const refreshing = computed(() => refreshSpin.spinning.value)
+
+async function manualRefresh() {
+  if (loading.value || refreshing.value) return
+  await refreshSpin.run(() => load(page.value))
+}
+
 function gotoPage(target: number) {
   if (loading.value || target < 1 || target > pageCount.value || target === page.value) return
   void load(target)
@@ -109,7 +118,7 @@ watch(() => creator.value?.avatar_hash, () => {
       <Button type="button" variant="link" size="inline" @click="load(page)">重试</Button>
     </AlertBanner>
 
-    <div v-else-if="loading" class="grid gap-2.5" aria-busy="true">
+    <div v-else-if="loading && !creator" class="grid gap-2.5" aria-busy="true">
       <Skeleton class="h-[132px]" />
       <Skeleton class="h-24" />
       <Skeleton class="h-24" />
@@ -166,8 +175,17 @@ watch(() => creator.value?.avatar_hash, () => {
           </div>
         </div>
 
-        <Button type="button" variant="outline" size="sm" class="max-[860px]:ml-auto" :disabled="loading" @click="load(page)">
-          <RefreshCw :size="14" />刷新
+        <Button
+          type="button"
+          variant="outline"
+          size="icon"
+          class="max-[860px]:ml-auto"
+          :aria-label="refreshing ? '正在刷新' : '刷新创作者数据'"
+          :aria-busy="refreshing"
+          title="刷新"
+          @click="manualRefresh"
+        >
+          <RefreshCw :size="15" :class="refreshing ? 'animate-[spin_0.6s_linear_infinite] text-brand' : ''" />
         </Button>
       </Card>
 

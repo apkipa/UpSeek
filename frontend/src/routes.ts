@@ -1,6 +1,6 @@
 import type { RouteRecordRaw } from 'vue-router'
 
-const TABS = ['library', 'search', 'tasks', 'admin', 'account'] as const
+const TABS = ['library', 'tasks', 'admin', 'account'] as const
 
 export type Tab = (typeof TABS)[number]
 
@@ -20,6 +20,11 @@ const outlet = { name: 'Outlet', render: () => null }
 
 export const routes: RouteRecordRaw[] = [
   { path: '/', redirect: '/library' },
+  // Legacy /search* links redirect into the unified /library workspace while
+  // preserving query parameters (?q=..., ?mode=..., filters, etc.).
+  { path: '/search', redirect: (to) => ({ path: '/library', query: to.query }) },
+  { path: '/search/video/:id(\\d+)', redirect: (to) => ({ path: '/library/video/' + to.params.id, query: to.query }) },
+  { path: '/search/creator/:id(\\d+)', redirect: (to) => ({ path: '/library/creator/' + to.params.id, query: to.query }) },
   // The ingest form is a page, not a drawer: it owns a top-level path so a
   // reload during an upload lands back on the form instead of the library.
   { path: '/new', name: 'new', component: outlet },

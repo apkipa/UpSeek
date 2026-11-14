@@ -9,7 +9,7 @@
 | Docker + Compose v2 | 近期版本 | 中间件 |
 | Go | 1.27+（见 `golang/go.mod`） | 后端 |
 | cgo 开发库 | `libavformat-dev`、`libavcodec-dev`、`libavutil-dev`、`libswscale-dev`、`libwebp-dev`，且 `pkg-config` 可见 | 抽帧、缩放、WebP 编码 |
-| Node.js + npm | 22.x（本仓库按 v22 验证） | 前端 |
+| Node.js + pnpm | 22.x（本仓库按 v22 验证） | 前端 |
 | `yt-dlp` | 任意近期版本（YouTube 提取器依赖，可用 `ytdlp` 或 `UPSEEK_YTDLP` 指定路径） | 平台抓取 |
 | Python + uv | 3.12+（见 `python/pyproject.toml`） | 推理服务，可后补 |
 | GPU + CUDA | 16 GB 级；实测 RTX 5080 Laptop 16 GB 同时驻留视觉+ASR 约 10.9 GB | 推理服务 |
@@ -158,7 +158,7 @@ UPSEEK_RETRY_TASK 必须是 message.type=DELAY 类型：出口限流遇到 429/-
 - `--no-infra`：中间件已由别的终端启动时跳过 compose。
 - `--no-inference` / `--no-frontend`：无 GPU 或只调一端时跳过对应段。
 - 后端默认用 `air` 热重载（改 `.go` 后自动重编译重启），需先 `go install github.com/air-verse/air@latest`；找不到 air 时自动回退为「构建一次再运行」。`--no-reload` 可强制回退——热重载会在保存时重启后端，**正在跑的入库任务会被打断**，跑管线时记得关掉。前端本来就由 Vite HMR 热更新；Python 推理不支持热重载，改代码要重启进程（权重离线加载，`/readyz` 就绪前返回 503）。
-- 脚本会按需执行 `go build`、`uv sync`（仅缺 `.venv` 时）和 `npm ci`（仅缺 `node_modules` 时）。
+- 脚本会按需执行 `go build`、`uv sync`（仅缺 `.venv` 时）和 `pnpm install --frozen-lockfile`（仅缺 `node_modules` 时）。
 
 ### 手动启动后端
 
@@ -205,7 +205,7 @@ curl -s -c /tmp/jar -H 'Content-Type: application/json' \
    - `POST /uploads/{session_id}/complete` 合成后由服务端对 S3 实际对象流式验算真实 `SHA-256`，通过后原子 `Promote` 至 `blobs/xx/{sha256}`，单事务创建 `video_item` 并派发 `DEMUX` 提取时长、纯音轨与首帧封面，`blobs/` 永不接收未验算对象。
 2. 详情页看徽标推进：`FETCH → {ASR, VISUAL}`（链接抓取）或 `DEMUX → {ASR, VISUAL}`（本地上传），Bleve 字幕倒排与 Qdrant 向量由 Master 收尾内联提交；`GET /api/v1/tasks` 可看任务记录。
 3. 详情页「AI 导读」手动生成一次；`summary_status` 变为 `READY` 后可见章节。
-4. 检索页「搜台词」输入台词片段；「搜画面」输入描述、或粘贴/框选一张截图。
+4. 归档库顶部检索栏：在「视频条目」输入标题或 `BV / av` 号检索；切到「台词片段」输入台词；切到「画面帧」输入描述，或粘贴/选择截图（可选局部裁剪），通过时间轴热力条或「命中明细」抽屉定位秒数。
 5. `GET /api/v1/videos/{id}` 检查五个显式轨道状态：`media_status / cc_status / asr_status / visual_status / summary_status` 及 `cover_hash`。
 6. 归档库选中创作者 →「创作者详情」：核对头像、归档数、总时长、最近归档与五轨覆盖；列表按发布时间倒序，点击视频进入详情，返回时保留筛选与滚动位置。
 7. 桌面侧栏点品牌右侧的折叠按钮，确认缩为 72px 图标轨道、刷新后保持；≤760px 时折叠按钮隐藏，侧栏恢复顶部横向导航。
@@ -222,10 +222,10 @@ curl -s -c /tmp/jar -H 'Content-Type: application/json' \
 
 ```bash
 cd frontend
-npm ci
-npm run dev       # http://127.0.0.1:5173，/api 默认代理到 127.0.0.1:8090（可用 UPSEEK_API_PROXY 覆盖）
-npm run build     # 产物在 dist/
-npm run preview   # http://127.0.0.1:4173，同样代理 /api
+pnpm install --frozen-lockfile
+pnpm run dev       # http://127.0.0.1:5173，/api 默认代理到 127.0.0.1:8090（可用 UPSEEK_API_PROXY 覆盖）
+pnpm run build     # 产物在 dist/
+pnpm run preview   # http://127.0.0.1:4173，同样代理 /api
 ```
 
 生产部署时把 `dist/` 交给任意静态服务器，并把 `/api` 反代到 Go 的 `:8090`（会话 Cookie 与 SSE 都要求同源；仓库里没有内置的 nginx 配置）。
@@ -310,8 +310,7 @@ uv run python -m upseek_inference.serve visual --port 8102
 | `summary.auto` | `{"enabled":false}` | 建档时是否把 `SUMMARY` 烘进 DAG |
 | `task.retention` | `{"done_days":30,"failed_days":90}` | 历史任务记录清理周期 |
 | `search.subtitle.m` | `{"m":2000}` | 字幕命中归组前的 Top-M |
-| `search.visual.k` | `{"k":4000}` | 画面检索单次取回候选点数 |
-| `search.visual.min_score` | `{"min_score":0.55}` | 画面检索帧级相似度阈值，低于该值的帧在归组前丢弃；0 表示不过滤 |
+| `search.visual.k` | `{"k":1000}` | 画面检索单次取回候选点数 |
 | `ratelimit.{login,search,ingest,summary}` | 见代码 | `{"limit": N, "window_sec": W}` |
 
 ### 日志

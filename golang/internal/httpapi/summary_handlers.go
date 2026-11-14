@@ -13,7 +13,6 @@ import (
 	"upseek/internal/blob"
 	"upseek/internal/cas"
 	"upseek/internal/db"
-	"upseek/internal/extractor"
 	"upseek/internal/tasks"
 )
 
@@ -107,14 +106,12 @@ func (s *Server) getSummary(c *gin.Context) {
 		asrHash       []byte
 		ccHash        []byte
 		platform      string
-		externalID    string
-		pageNo        int
 		sourceURL     string
 	)
 	if err := s.db.QueryRowContext(ctx,
-		"SELECT v.summary_status, v.summary_hash, v.asr_hash, v.cc_hash, c.platform, v.external_id, v.page_no, v.source_url"+
+		"SELECT v.summary_status, v.summary_hash, v.asr_hash, v.cc_hash, c.platform, v.source_url"+
 			db.VideoJoin+" WHERE v.id = ?", videoID).
-		Scan(&summaryStatus, &summaryHash, &asrHash, &ccHash, &platform, &externalID, &pageNo, &sourceURL); err != nil {
+		Scan(&summaryStatus, &summaryHash, &asrHash, &ccHash, &platform, &sourceURL); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			fail(c, http.StatusNotFound, "not_found")
 		} else {
@@ -145,10 +142,8 @@ func (s *Server) getSummary(c *gin.Context) {
 	sort.SliceStable(doc.Chapters, func(i, j int) bool {
 		return doc.Chapters[i].StartSec < doc.Chapters[j].StartSec
 	})
-	r := s.extractors.RendererFor(platform)
-	ids := extractor.IDs{Platform: platform, ExternalID: externalID, PageNo: pageNo, RawURL: sourceURL}
 	for i := range doc.Chapters {
-		doc.Chapters[i].JumpURL = r.Render(ids, int(doc.Chapters[i].StartSec))
+		doc.Chapters[i].JumpURL = s.extractors.RenderURL(platform, sourceURL, int(doc.Chapters[i].StartSec))
 	}
 	stale := doc.SrcASRHash != cas.EncodeHex(asrHash) || doc.SrcCCHash != cas.EncodeHex(ccHash)
 	c.JSON(http.StatusOK, gin.H{

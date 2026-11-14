@@ -146,16 +146,26 @@ start_service() {
 }
 
 ensure_node() {
-  command -v npm >/dev/null && command -v node >/dev/null && return 0
   local dir
-  for dir in "$HOME/.local/share/fnm/aliases/default/bin" "$HOME"/.nvm/versions/node/*/bin; do
-    if [[ -x "$dir/npm" && -x "$dir/node" ]]; then
-      PATH="$dir:$PATH"
-      export PATH
-      return 0
-    fi
-  done
-  return 1
+  if ! command -v node >/dev/null; then
+    for dir in "$HOME/.local/share/fnm/aliases/default/bin" "$HOME"/.nvm/versions/node/*/bin; do
+      if [[ -x "$dir/node" ]]; then
+        PATH="$dir:$PATH"
+        export PATH
+        break
+      fi
+    done
+  fi
+  if ! command -v pnpm >/dev/null; then
+    for dir in "$HOME/.local/share/pnpm" "$HOME/.local/share/fnm/aliases/default/bin" "$HOME"/.nvm/versions/node/*/bin; do
+      if [[ -x "$dir/pnpm" ]]; then
+        PATH="$dir:$PATH"
+        export PATH
+        break
+      fi
+    done
+  fi
+  command -v node >/dev/null && command -v pnpm >/dev/null
 }
 
 service_alive() {
@@ -226,7 +236,7 @@ if ((INFRA)); then
   "${COMPOSE[@]}" version >/dev/null 2>&1 || die "docker compose 不可用"
 fi
 if ((FRONTEND)); then
-  ensure_node || die "缺少 node/npm（已尝试 PATH、fnm 默认版本、nvm 版本目录）"
+  ensure_node || die "缺少 node/pnpm（已尝试 PATH、pnpm 默认目录、fnm 默认版本、nvm 版本目录）"
 fi
 
 check_port_free 8090 backend
@@ -278,10 +288,10 @@ wait_http backend http://127.0.0.1:8090/readyz "$backend_pid" 120 || die "后端
 if ((FRONTEND)); then
   if [[ ! -d "$ROOT/frontend/node_modules" ]]; then
     printf '==> installing frontend dependencies\n'
-    ( cd "$ROOT/frontend" && npm ci )
+    ( cd "$ROOT/frontend" && pnpm install --frozen-lockfile )
   fi
   printf '==> starting frontend\n'
-  start_service frontend "$ROOT/frontend" npm run dev -- --host 127.0.0.1
+  start_service frontend "$ROOT/frontend" pnpm run dev --host 127.0.0.1
   frontend_pid=$LAST_PID
   wait_http frontend http://127.0.0.1:5173/ "$frontend_pid" 120 || die "前端未就绪"
 fi

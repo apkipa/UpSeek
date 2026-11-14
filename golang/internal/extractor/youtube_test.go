@@ -58,11 +58,14 @@ func TestYouTubeSecurityAndRenderFallbacks(t *testing.T) {
 		t.Fatal("unicode @handle channel URL should Match")
 	}
 
-	if got := y.Render(IDs{Platform: "youtube", ExternalID: "up_12345"}, 30); got != "" {
-		t.Fatalf("Render(up_*) without RawURL = %q, want empty", got)
+	if got := y.RenderURL("", 30); got != "" {
+		t.Fatalf("RenderURL(empty) = %q, want empty", got)
 	}
-	if got := y.Render(IDs{Platform: "youtube", ExternalID: "url_deadbeef", RawURL: "javascript:alert(1)"}, 30); got != "" {
-		t.Fatalf("Render(javascript:) = %q, want empty", got)
+	if got := y.RenderURL("javascript:alert(1)", 30); got != "" {
+		t.Fatalf("RenderURL(javascript:) = %q, want empty", got)
+	}
+	if tokens := y.SearchTokens("https://youtu.be/jNQXAC9IVRw?t=3"); len(tokens) != 1 || tokens[0] != "jNQXAC9IVRw" {
+		t.Fatalf("SearchTokens(yt) = %v", tokens)
 	}
 }
 

@@ -14,8 +14,8 @@
 1. **双路归档索引（入库流水线自动构建）**：
    * **台词路**：拉取平台原生 CC 字幕（若有）并运行自建热词增强 ASR 转写（`MOSS-Transcribe-Diarize 0.9B`，附带片内说话人标签 `[S01]` 随字幕落库展示），双轨独立以全局 CAS（`SHA-256`）落盘内网 S3 `blobs/`，由 Master 统一构建内嵌 **Bleve 字符 1/2/3-gram 位置倒排索引**。
    * **画面路**：在单个无状态 `VISUAL` Worker 内，视频流全量解码后经 CPU 灰度像素差静帧折叠，通过 **Go 有界 Channel 背压流水线**直连 `WeMM-Embedding-2B` 批量编码为 2048 维向量，在单视频内做 Medoid-Ball 代表帧聚簇与多时间区间合并，回传 Master 原子提交至 **Qdrant 向量库**。
-2. **跨库 / 单视频多模态检索**：
-   * 提供 **「搜台词」** 与 **「搜画面」** 两个检索入口，支持在全库、指定创作者/平台/时间范围或**单期视频内部**检索，精确定位到视频内的 `[start_sec, end_sec]` 时间区间并一键跳转源站对应秒数。
+2. **统一归档浏览与多模态检索**：
+   * 单一工作台整合 **`[视频条目]`**（标题、分 P、标签、源链接与 `BV / av / YouTube ID` 检索）、**`[台词片段]`** 与 **`[画面帧]`** 三个维度，按当前激活 Tab **惰性按需执行**（未切入 `[画面帧]` 或未附图时绝不触发昂贵的视觉向量推理），支持在全库、指定创作者/平台/时间范围或**单期视频内部**精确定位 `[start_sec, end_sec]` 时间区间并一键跳转源站对应秒数。
 3. **按需触发的 AI 结构化导读（On-Demand Summary）**：
    * 在视频详情页按需（或可选随入库管线末位自动）调用 LLM，结合 ASR 与 CC 双轨字幕、视频简介及封面图（Base64 Data URI 推送），一次性生成全片摘要（`overall_summary`）与可跳转章节时间轴（`chapters`）（说话人角色实名映射 `speaker_map` 与跨片说话人识别为 **TODO**）。
 
@@ -26,34 +26,33 @@
 
 ---
 
-### 1.2 前端三视图交互流程（UX Flow）
+### 1.2 前端核心视图交互流程（UX Flow）
 
-前端（`frontend/`，`Vue 3 + TypeScript + Vite + Tailwind CSS 4 + shadcn-vue`）以“创作者与视频归档库”为主体工作台，包含三个核心视图。桌面侧边栏可折叠为 72px 纯图标轨道，折叠状态记忆在浏览器本地；≤760px 时改为顶部横向导航并隐藏折叠按钮。
+前端（`frontend/`，`Vue 3 + TypeScript + Vite + Tailwind CSS 4 + shadcn-vue`）以“创作者与视频归档库”为单一主体工作台，消除“元数据检索”与“内容片段检索”的入口割裂。桌面侧边栏可折叠为 72px 纯图标轨道，折叠状态记忆在浏览器本地；≤760px 时改为顶部横向导航并隐藏折叠按钮。
 
-#### 视图一：归档库主页、创作者详情与视频详情视图（默认主视图）
-1. **筛选器抽屉（默认不占版面）**：由页面「筛选」按钮从右侧浮出抽屉集中承载全部条件——创作者（独立按名称/UID 检索、分页、展示创作者头像，并可从每条直接跳到该创作者的站内主页）、平台、状态、排序、发布时间（起止日）与关键词；标签不设独立筛选项，关键词检索同时覆盖标题、分 P 与标签（§5.3）；条目列表显示各轨显式状态徽标（`CC` / `ASR` / `台词索引` / `画面索引` / `AI 导读`）。
-2. **创作者详情页**：从创作者筛选列表中的站内主页入口，或视频详情中的创作者名进入（`/{tab}/creator/{id}`）。展示创作者头像（基于 `avatar_hash` 强缓存读取，缺失或失败时回退为名称首字）、平台与 `platform_uid`、`space_url` 外链、归档视频数/总时长/最近归档时间，以及五轨产物覆盖计数（已完成数 / 归档视频数）；下方按发布时间倒序分页列出该创作者的归档视频。返回时保留原视图筛选条件与列表滚动位置。
-3. **视频归档详情页**：
-   * **归档头部与流关联管理**：展示视频标题、封面（基于 `cover_hash` 强缓存与实时刷新）、创作者、时长 `duration_sec`、外部源链接 `source_url`。**TODO（换文件/补传换源）**：对拉流受阻或待换源的已有条目补充上传本地音视频文件——需求保留，本期不实现。
-   * **AI 结构化导读区**：尚未生成导读（`summary_status != 'READY'`）时展示「生成 AI 章节导读」按钮；生成后持久化展示全片摘要 `overall_summary` 及可点击跳转原片秒数的章节列表 `chapters`（字幕重跑更新后若 `cc_hash / asr_hash` 与导读内嵌的 `{src_cc_hash, src_asr_hash}` 真实内容哈希失配，提示“字幕已更新，可重新生成”——仅当字幕真实内容变化时才标记 `stale`）。
-   * **单视频内部检索**：直接在当前视频内检索台词（可选 `全部 / 仅 CC / 仅 ASR`）或检索画面节点。
+#### 视图一：统一归档与检索工作台（`/library`，默认主视图）、创作者详情与视频详情
+1. **单搜索栏、惰性三维 Tab 与统一筛选抽屉**：
+   * **单一检索入口与 URL 状态同步**：顶部通栏搜索框支持输入关键词（标题、分 P、标签、`BV / av / YouTube ID`、源链接、台词或画面描述），同时支持点击图标或 `Ctrl+V` 粘贴截图挂载**紧凑缩略图胶囊**（默认整图直搜，仅在用户主动点击胶囊上的「裁剪」按钮时弹出独立 `<canvas>` 框选弹窗抠取局部，避免巨幅内联画布挤压首屏与拖拽误触）；查询词、当前维度 Tab 与筛选条件实时同步至路由 Query（不设本地常驻历史胶囊条）。
+   * **按激活 Tab 惰性执行（零冗余推理开销）**：提供 **`[视频条目]` · `[台词片段]` · `[画面帧]`** 三个结果维度 Tab。未提交检索时为全库分页浏览态；回车提交检索时**仅请求当前激活的单个 Tab**（同查询条件跨 Tab 切换优先复用前端内存结果；除非用户主动切到 `[画面帧]` 或挂载了查询图片，否则绝不调用视觉 Embedding 推理）。
+   * **统一筛选抽屉（默认不占版面）**：右侧浮出抽屉集中承载创作者（按名称/UID 检索、分页、展示头像并支持直达创作者站内主页）、平台、发布时间起止日，以及按当前维度自适应的专有条件（`[视频条目]` 展示任务状态与排序；`[台词片段]` 展示 `全部 / 仅 CC / 仅 ASR` 轨道过滤；不重复放置关键词框）。
+2. **三类结果呈现与时间轴热力交互**：
+   * **`[视频条目]`**：展示封面、创作者、时长、入库方式及五轨显式状态徽标（`CC` / `ASR` / `台词索引` / `画面索引` / `AI 导读`）。
+   * **`[台词片段]`**：按视频归组展示时间窗、真实轨来源（`[ASR · S01]` 或 `[CC]`，不做跨轨缝合）、得分与前后 $\le 80$ 字高亮 Snippet，点击时间窗直达原片对应秒数。
+   * **`[画面帧]`（水平时间轴热力条 + 明细抽屉）**：按视频归组保持紧凑定高卡片，卡片内渲染 `[00:00 ── duration_sec]` **水平时间轴热力条**，将命中簇的所有 `intervals` 映射为按相对得分着色的热力峰块（高分真命中醒目突起、低分伴随帧自然退化为浅淡底纹，滑动悬浮显示时间与得分、点击区段直接跳回原片对应秒数），辅以「最佳命中」快捷跳转与按需滑出的「命中明细」抽屉查看完整帧簇列表。
+3. **创作者详情页与视频归档详情页**：
+   * **创作者详情页**（`/library/creator/{id}`）：展示创作者头像（基于 `avatar_hash` 强缓存读取）、平台与 `platform_uid`、`space_url` 外链、归档视频数/总时长/最近归档时间及五轨覆盖计数，下方分页列出该创作者的归档视频；返回时完整保留原工作台 Tab、检索结果与滚动位置。
+   * **视频归档详情页**（`/library/video/{id}`）：展示视频标题、封面、创作者、时长 `duration_sec`、外部源链接 `source_url`（**TODO**：对已有条目补传替换本地媒体文件本期不实现）；按需触发并展示带 `{src_cc_hash, src_asr_hash}` 内容血缘校验的 AI 章节导读；支持在当前单视频内部检索台词或检索画面（含片内时间轴热力条）。
 
 #### 视图二：新建归档页面（Ingest UX，`/new`）
-1. **方式 A（链接自动抓取，`URL_FETCH`）**：
-   * 粘贴单视频或创作者主页链接 $\to$ 调用预览接口解析（自动回表标记已归档分 P）并手动勾选需归档的视频/分 P（单次提交上限 $20$ 个） $\to$ 自动入库并启动 **`FETCH → {ASR, VISUAL}`** 管线构建双路索引。
-2. **方式 B（创作者前置选定 + 纯字节上传通道 + 秒传，`FILE_UPLOAD`）**：
-   * **创作者显式前置**：上传前先选定已有创作者，或通过 `POST /api/v1/creators` 显式新建创作者（支持直接粘贴平台主页/视频链接自动解析，或创建独立 `custom_<uuid>` 本地自定义分类；创作者 `(platform, platform_uid)` 创建后不可变）。
-   * **无锁乐观并发上传与秒传软确认**：前端先流式计算整文件 `SHA-256` 并调 `POST /api/v1/uploads/init`（只读预检外部唯一键 + 探测 `cas_blob` 秒传；若秒传命中且库内已有同 `video_hash` 归档，返回 `existing_video` 供前端弹窗确认直接跳转或 0 字节秒传另建）；未命中时在 `tmp/uploads/{session_id}/raw` 开启 S3 Multipart，按 `8MB` 分片多路无锁并发上传（支持 `12h` 会话内基于 `ListParts` 的断点续传，中途放弃零数据库残留）；`POST /api/v1/uploads/{session_id}/complete` 经服务端流式复核 `SHA-256` 原子晋升入 `blobs/` 后，单事务创建 `video_item` 与 **`DEMUX → {ASR, VISUAL}`** 算力工单组。
-   * **页面常驻传输**：表单落在顶层路由 `/new`，上传进行中切到其他页不打断传输，离开页面后完成的上传按后台完成处理。
-3. **SSE 渐进式状态反馈**：
-   * 浏览器通过 `EventSource` 订阅 `GET /api/v1/videos/{id}/events`（先订阅 Go Master 进程内 `ProgressHub` Channel，再读 `video_item + video_task` 发送初始快照；后续状态变更或 Worker 实时进度事件到来时重读聚合推送）；快照携带轨道状态、`cover_hash`、`duration_sec` 与实时任务进度，确保 `FETCH / DEMUX` 产出封面与时长后详情页立即无感刷新。台词轨在 `norm_version == CurrentNormVersion` 且任一字幕轨已定论（如 `FETCH` 已产出 `CC` 或 `ASR` 已完工）时即开放检索；画面轨在 `visual_status == 'READY'` 时开放检索，两路互不阻塞。
-
-#### 视图三：多模态检索视图（Multimodal Search & Crop UX）
-1. **两个检索入口（一期单路返回，不混排）**：
-   * **搜台词**：输入台词、梗、报错码或空格分隔的多词组合，支持按 `创作者`、`站点类型`、`发布时间`、`单视频 ID` 与 `字幕轨来源 (ASR / CC / 全部)` 过滤；每条命中展示真实轨来源（`[ASR · S01]` 或 `[CC]`），不做跨轨缝合。
-   * **搜画面**：输入可为 **纯文本**（文搜帧）、**纯图片 / `<canvas>` 鼠标框选裁剪子图**（图搜帧）、或 **图片 + 文本同时给出**（图文融合搜帧，底层一次融合编码为单个查询向量）；支持按 `创作者`、`站点类型`、`发布时间`、`单视频 ID` 过滤。
-2. **结果卡片与一键跳回原片**：
-   * 台词命中卡片展示时间窗、`track` 来源、得分与前后 $\le 80$ 字高亮 Snippet；画面命中卡片展示代表帧时间窗、相似度分与折叠的其余出现时段（“另有 N 处”）；点击时间窗直接打开对应秒数的原片跳转链接。
+1. **平铺媒体快照定位**：`video_item` 每一行代表**一次具体的视听流归档快照**（字幕时间轴、代表帧秒数与章节导读均强绑定于该物理媒体流的时间轴），不做单条目多版本切换，亦不将平台私有的分 P 流标识（如 B 站 `cid`）泄露为主表强唯一约束。
+2. **方式 A（链接自动抓取，`URL_FETCH`）**：
+   * 粘贴单视频（支持 B 站 `BV` / `av` 链接）或创作者主页链接 $\to$ 调用预览接口解析（基于不透明 `source_key` 回表标记已归档分 P）并手动勾选需归档的视频/分 P（单次提交上限 $20$ 个） $\to$ 在 `creator` 行锁下校验同 `(creator_id, source_key)` 未重复抓流后入库（若源站“换源”产生新流标识则允许并列建档保留新旧两份快照），启动 **`FETCH → {ASR, VISUAL}`** 管线构建双路索引。
+3. **方式 B（创作者前置选定 + 纯字节上传通道 + 离线兼容已删源，`FILE_UPLOAD`）**：
+   * **创作者显式前置**：上传前先选定已有创作者，或通过 `POST /api/v1/creators` 显式新建创作者（支持粘贴平台主页/视频链接自动解析，或手动填写平台 UID/昵称及创建 `custom_<uuid>` 本地分类，即使源站账号或稿件已下架亦可纯离线关联）。
+   * **零外网依赖校验、无锁并发上传与秒传软确认**：前端流式计算整文件 `SHA-256` 并调 `POST /api/v1/uploads/init`（若填写了可选 `source_url`，仅执行**纯离线 URL 解析与规范化**提取 `source_key`，**0 次外部 API 请求**，源站已删除/不可见的抢救性备份视频和多 P 本地备份均可无阻碍入库；防重统一由 `cas_blob` + `video_hash` 秒传软确认承载，返回 `existing_video` 供前端确认直接跳转或 0 字节秒传另建）；未命中秒传时在 `tmp/uploads/{session_id}/raw` 开启 S3 Multipart 按 `8MB` 分片无锁并发上传（支持 `12h` 会话断点续传，中途放弃零数据库残留）；`POST /api/v1/uploads/{session_id}/complete` 经服务端流式复核 `SHA-256` 晋升入 `blobs/` 后，单事务创建 `video_item` 与 **`DEMUX → {ASR, VISUAL}`** 算力工单组。
+   * **页面常驻传输**：表单落在顶层路由 `/new`，上传进行中切到其他页不打断传输。
+4. **SSE 渐进式状态反馈**：
+   * 浏览器通过 `EventSource` 订阅 `GET /api/v1/videos/{id}/events`；快照携带轨道状态、`cover_hash`、`duration_sec` 与实时任务进度。台词轨在 `norm_version == CurrentNormVersion` 且任一字幕轨已定论时即开放检索；画面轨在 `visual_status == 'READY'` 时开放检索，两路互不阻塞。
 
 ---
 
@@ -69,7 +68,7 @@
 3. **请求限流与并发互斥（入口 / 出口 / 单资源三层）**：
    * **入口限流（Gin 中间件 + Redis 固定窗计数）**：按 `upseek:ratelimit:{scope}:{id}` 计数，限额读取 `sys_config` 的 `ratelimit.{scope}`（`{"limit":N,"window_sec":W}`，短 TTL 缓存热生效），超限返回 `429`（`login` 按 IP，`search / ingest / summary` 按 `user_id`；分片 `chunks` 接口不走频率限流）。
    * **出口限速（进程内 `x/time/rate` + MQ 延迟退避）**：每个平台 `Extractor` 实例、LLM 客户端与 Embedding 客户端各自持有进程内令牌桶 limiter；若仍遇源站 `-352` 或 API `429`，Worker 投递带 `DeliveryTimestamp` 的延迟消息至 `UPSEEK_RETRY_TASK` 退避重试（上限 `maxWorkAttempts = 5`，超限投 `TASK_DONE{error}` 由 Master 置 `FAILED`）。
-   * **单资源并发互斥**：同一 `(video_item_id, task_type)` 槽位至多存在一行非终态工单（冲突直接返回 `409 Conflict`）；同一视频分 P 的并发建档由短期锁 `upseek:lock:ingest:{creator_id}:{external_id}:{part_id}` 加 MySQL 唯一键兜底。
+   * **单资源并发互斥**：同一 `(video_item_id, task_type)` 槽位至多存在一行非终态工单（冲突直接返回 `409 Conflict`）；`URL_FETCH` 并发建档由短期锁 `upseek:lock:ingest:{creator_id}:{source_key}` 加建档事务内 `creator FOR UPDATE` 行锁串行判重（不做全表唯一键硬锁，保留换源并列归档与本地抢救上传弹性）。
 
 ---
 
@@ -95,11 +94,11 @@
 
 ### 2.2 平台提取器抽象（`Extractor`）
 
-系统以 `platform`（`bilibili`、`youtube`、`other`）为键维护 `Extractor` 注册表，统一暴露三类方法：
+系统以 `platform`（`bilibili`、`youtube`、`other`）为键维护 `Extractor` 注册表，将平台私有标识（如 B 站 `bvid / aid / cid / p`）严格收敛在提取器内部，不向 `video_item` 主表泄露多列模式：
 
-1. **分析（`Analyze`）**：识别输入 URL，提取 `external_id` 与 `part_id`。`platform_uid` 由 `Fetch` 的视频元数据写入 `creator.platform_uid`；创作者主页预览入口在 `Preview` 中直接解析 `platform_uid`。
-2. **拉取（`Fetch`）**：在无状态 `FETCH` Worker 内拉取单视频元数据、封面图（转码 640p WebP；拉取或解码失败明确记录结构化警告日志并回退视频首帧提取）、创作者头像（转码 256p WebP；每次抓取均计算 `SHA-256`，头像未变则 CAS 哈希不变零缓存击穿，换头像则自动更新 `avatar_hash`）、平台原生 CC 字幕，以及分离后的纯音频流与 360p 纯画面流（`8MB Range` 分片边拉取边算 `SHA-256` 经 S3 Multipart 写入 `tmp/{task_id}/`）。
-3. **渲染（`Render`）**：根据 `video_item` 与目标秒数 `sec`，渲染精确到秒的原片跳转链接（如 B 站 `?p=2&t=134`、YouTube `&t=134s`、`other` 回退 `source_url`）。
+1. **离线分析与词元提取（`Analyze` / `SearchTokens`）**：纯离线识别并规范化输入 URL（含 B 站公开 `BV ↔ av` Base58/XOR 纯数学双射换算，零外部请求），输出规范化 `source_url`、离线来源标识与可供 Bleve `{id}:meta` 建索引的多形态外部 ID 检索词元（如对 B 站同时产出 `BV1...` 与 `av...`、对 YouTube 产出 11 位 `video_id`）。
+2. **拉取与来源键编码（`Fetch` / `SourceKey`）**：在 `URL_FETCH` 建档时编码不透明 `source_key`（如 YouTube `<video_id>`、B 站 `<bvid>:<cid>`，使分 P 重排防重抓而“换源”新流可并列归档）及仅存入 `FETCH` 任务 `payload_json` 的私有拉流句柄；在无状态 `FETCH` Worker 内拉取单视频元数据、封面图（转码 640p WebP，失败结构化告警并回退视频首帧）、创作者头像（转码 256p WebP，按 `SHA-256` 自动去重更新 `avatar_hash`）、原生 CC 字幕，以及分离后的纯音频流与 360p 纯画面流（`8MB Range` 分片边拉边算 `SHA-256` 写入 `tmp/{task_id}/`）。
+3. **跳转渲染（`Render`）**：仅凭 `video_item.source_url` 与目标秒数 `sec` 纯函数渲染精确到秒的原片跳转链接（如 B 站 `?p=2&t=134`、YouTube `&t=134s`、`other` 校验 HTTP(S) 后回退 `source_url`）。
 
 ---
 
@@ -117,7 +116,7 @@
    * `extractor.bilibili`：`{"sessdata": "..."}`（可留空；未配置或疑似失效时 `cc_status` 保持 `'PENDING'` 或保留已有 `'READY'` 状态，不报错）；
    * `summary.auto`：`{"enabled": false}`（建档时是否自动将 `SUMMARY` 烘焙为入库 DAG 末位节点）；
    * `task.retention`：`{"done_days": 30, "failed_days": 90}`（全终态历史任务组自动清理周期）；
-   * `search.subtitle.m`（默认 `2000`）、`search.visual.k`（默认 `4000`）、`search.visual.min_score`（默认 `0.55`）、`ratelimit.{login,search,ingest,summary}`。
+   * `search.subtitle.m`（默认 `2000`）、`search.visual.k`（默认 `1000`）、`ratelimit.{login,search,ingest,summary}`。
 
 ### 2.4 启动配置 `config.yaml`
 
@@ -179,21 +178,21 @@
 ### 3.3 媒体获取、创作者前置与纯字节上传通道（`URL_FETCH` 与 `FILE_UPLOAD`）
 
 1. **链接自动抓取（`URL_FETCH`）**：
-   * 建档事务自动同步平台 `creator`、创建 `video_item` 与 `{FETCH, ASR, VISUAL[, SUMMARY]}` 工单组（提交成功后更新 Bleve 标题文档），投递 `FETCH_MEDIA` 至 `CG_GO_FETCH`。
+   * 建档事务同步平台 `creator` 并对其执行 `FOR UPDATE` 行锁，按 `(creator_id, source_key)` 判重（同流已存在返回 `409 already_exists` 及 `existing_video_id`；源站“换源”产生不同 `source_key` 时并列创建新快照），写入规范化 `source_url`、`source_key` 与 `{FETCH, ASR, VISUAL[, SUMMARY]}` 工单组（平台私有拉流参数如 `cid` 仅写入 `FETCH` 节点的 `payload_json`），提交成功后更新 Bleve `{id}:meta` 文档（含标题、分 P、标签、`source_url` 与 `SearchTokens`）并投递 `FETCH_MEDIA` 至 `CG_GO_FETCH`。
    * 无状态 `FETCH` Worker 拉取分离纯音频流与 360p 视频流（边流式写入 `tmp/{task_id}/{audio,video}` 边内存计算 `SHA-256`），下载转码封面（失败自动回退视频首张非黑关键帧）与创作者头像，拉取 CC 字幕写入 `tmp/{task_id}/cc.json`，汇总各暂存对象哈希与时长上报 `TASK_DONE`。
 2. **创作者前置与无锁乐观并发上传（`FILE_UPLOAD`）**：
    * **创作者管理（`POST /api/v1/creators`）**：支持显式新建平台创作者（填平台与 UID，或粘贴链接由 `Extractor` 自动解析昵称与 UID）或本地自定义分类（`platform = 'other'`，后端分配唯一 `custom_<uuid>`）；`(platform, platform_uid)` 创建后不可变，本地上传强制关联已存在的 `creator_id`。
    * **三步纯字节上传通道（未完成传输零 `video_item` / `video_task` 残留）**：
-     1. `POST /api/v1/uploads/init`：提交 `creator_id`、可选 `source_url / part_id / page_no`、`file_sha256`、`total_size` 及可选续传 `resume_session_id`。
-        * **只读防重预检**：若携带平台链接则校验 `creator.platform` 一致性并查 `video_item` 的 `uk_creator_ext_part`，已存在则 0 字节返回 `409 already_exists`（附 `existing_video_id`）；
+     1. `POST /api/v1/uploads/init`：提交 `creator_id`、可选 `source_url`、`file_sha256`、`total_size` 及可选续传 `resume_session_id`。
+        * **零外网依赖来源校验**：若携带 `source_url`，仅离线校验 `creator.platform` 一致性并通过 `Extractor.Analyze` 规范化 `source_url`、派生离线 `source_key`（无外链或 `other` 平台置 `source_key = ''`，彻底废除 `up_<uuid>` / `url_<hash>` 伪造 ID，**0 次外网请求**，完整支持源站已删/不可见稿件的本地归档；**TODO**：后续可评估可选的 Best-Effort 在线软探测，在建档时短超时尝试展开 `b23.tv` 等 302 短链并补齐在线稿件的流级 `source_key` 与未填 `pub_time / tags / description`，遇 404/风控自动静默回退当前纯离线结果）；
         * **全局秒传与软确认**：查 `cas_blob` 命中且 S3 `blobs/xx/{file_sha256}` 存在时，签发 `instant = true` 会话，同时若 `video_item` 已有同 `video_hash` 条目则附带 `existing_video` 供前端弹窗确认（一键查看已有条目或确认 0 字节秒传新建）；
         * **常规初始化 / 断点续传**：未命中时在 `redis-core` 维护 `12h` TTL 会话（绑定当前 `user_id` 归属），在 `tmp/uploads/{session_id}/raw` 创建或复用 S3 Multipart 并通过 `ListParts` 返回 `missing_parts`。
      2. `PUT /api/v1/uploads/{session_id}/chunks/{idx}`：校验会话 `user_id` 归属后，**零数据库交互、零分布式锁**，直接将 $\le 8\text{MB}$ 分片转发至 S3 `UploadPart("tmp/uploads/{session_id}/raw")`，支持多路并发与任意时长断网恢复（取消上传调 `DELETE /api/v1/uploads/{session_id}` 清理 Multipart 与会话）。
      3. `POST /api/v1/uploads/{session_id}/complete`：提交业务表单（`creator_id, title, part_title, description, tags, source_url, force_duplicate`）。
-        * 凭会话幂等状态防止客户端超时重试重复建档；
+        * 凭会话幂等状态与短期完成锁防止客户端超时重试重复建档；
         * 若非秒传：调 `CompleteMultipartUpload` 在 `tmp/uploads/{session_id}/raw` 合成完整对象，**对 S3 实际落盘对象做唯一真源流式 `SHA-256` 校验**后调用 `Promote` 晋升至 `blobs/xx/{file_sha256}`（失败则删临时对象并返回 `409 sha256_mismatch`）；
         * 若 `!force_duplicate` 且入库前库内已有同 `video_hash` 记录，返回 `409 duplicate_content`（附 `existing_video`）衔接前端秒传确认框；
-        * 单事务原子插入 `video_item`（写入 `video_hash`，`cc_status = 'EMPTY'`，由 `uk_creator_ext_part` 做并发终极裁决）与 `{DEMUX, ASR, VISUAL[, SUMMARY]}` 工单组，事务提交后更新 Bleve 标题文档并向 `CG_GO_DEMUX` 投递 `DEMUX_MEDIA`（无状态 Worker 从 `blobs/xx/{video_hash}` 探测 `duration_sec`、Stream Copy 分离纯音轨 `audio_hash` 及解码首张非黑帧生成封面 `cover_hash`）。
+        * 单事务原子插入 `video_item`（写入 `source_key`、`source_url`、`video_hash`，`cc_status = 'EMPTY'`）与 `{DEMUX, ASR, VISUAL[, SUMMARY]}` 工单组，事务提交后更新 Bleve `{id}:meta` 文档并向 `CG_GO_DEMUX` 投递 `DEMUX_MEDIA`（无状态 Worker 从 `blobs/xx/{video_hash}` 探测 `duration_sec`、Stream Copy 分离纯音轨 `audio_hash` 及解码首张非黑帧生成封面 `cover_hash`）。
 
 ---
 
@@ -271,13 +270,14 @@
 * 查询串按空白切分为词项 $Q = [w_1, \dots, w_K]$，经 NFKC、小写折叠、OpenCC 单字繁转简与标点归一化后，在 Bleve `g1 / g2 / g3`（自定义 `RuneNGramTokenizer` 保留精确码点 `Position`）粗召回候选字幕轨文档；
 * 在 `SubtitleDoc.NormSeq` 中提取极大连续公共子串，按稀有度权重 $w(f) = |f| \cdot \text{IDF}(f)$ 与窗口内间距衰减公式计算 `hit.score` $\in (0, 1]$，经 `Anchors` 二分还原 `[start_sec, end_sec]` 与 $\le 80$ 字高亮 `snippet`。
 
-### 5.2 画面检索：无代次过滤负担的直接向量召回
+### 5.2 画面检索：无绝对阈值截断的 Top-K 召回与时间轴热力归组
 * 支持纯文本、纯图/裁剪子图、图文融合三种输入形态，查询向量缓存在 `redis-cache`（`upseek:emb:q:{ver}:{space}:{digest}`，配合 `singleflight`）；
-* 调用 Qdrant `/points/query`（下推 `video_item_id / creator_id / platform / pub_ts` 过滤与 `score_threshold`）；**由于 Master 在收尾与下架时严格保证 Qdrant 内每个视频仅有唯一当前有效点集，检索端无需再回表 MySQL 核对版本代次**，直接按 `video_item_id` 归组排序并缓存至 `redis-cache`（仅对当前分页的 20 条视频查一次 MySQL 补齐标题与 `cover_hash` 元数据）。
+* **不下推 `score_threshold`、不设全局 `min_score` 绝对阈值**（实测依据见 `docs/plans/EXPERIMENTS_VISUAL.md`：图搜帧真命中余弦集中在 `0.53 ~ 0.77`、跨模态纯文搜帧与不同纹理场景存在显著余弦分布漂移，叠加 `turbo8` 量化近似误差及同创作者重复布景的平顶分布，全局固定阈值或断崖拒识必然导致已归档内容误判为 0 结果）；
+* 调用 Qdrant `/points/query`（下推 `video_item_id / creator_id / platform / pub_ts` 过滤，取 Top-K 候选点 `limit = search.visual.k`，默认 `1000`）；**由于 Master 在收尾与下架时严格保证 Qdrant 内每个视频仅有唯一当前有效点集，检索端无需回表核对版本代次**，直接按 `video_item_id` 原样归组全部命中簇（不丢弃片内低分伴随簇，交由前端时间轴热力条作为背景参照）并缓存至 `redis-cache`，当前分页的 20 条视频查一次 MySQL 补齐标题、`duration_sec`、`cover_hash` 与 `source_url` 元数据。
 
-### 5.3 结果归组、分页与 `meta` 关键词召回
-* 「搜台词」与「搜画面」均按 `video.score = max(hit.score)` 降序归组缓存前 `1,000` 条视频（TTL `5m`），每页 `20` 条切片分页；
-* 归档库列表 `q` 参数复用 Bleve `{video_item_id}:meta` 多值 `g1/g2/g3` 文档统一召回标题、分 P 与标签。
+### 5.3 结果归组、分页与 `meta` 多维关键词召回
+* 「台词片段」与「画面帧」均按 `video.score = max(hit.score)` 降序归组缓存前 `1,000` 条视频（TTL `5m`），每页 `20` 条切片分页；
+* 「视频条目」`q` 参数复用 Bleve `{video_item_id}:meta` 多值 `g1/g2/g3` 文档统一召回标题、分 P 标题、标签、`source_url` 以及 `Extractor.SearchTokens(source_url)`（离线索引 `BV ↔ av` 双形态词元与 YouTube ID；查询串中若含带追踪参数的平台 URL 亦自动提取核心 ID 词元匹配）。
 
 ---
 
@@ -333,13 +333,11 @@ CREATE TABLE creator (
     KEY idx_avatar_hash (avatar_hash)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
--- 5. 视频与分 P 归档主表（显式轨道状态 + CAS 内容哈希指针）
+-- 5. 视频归档快照主表（平铺媒体快照 + 不透明来源键 + 显式轨道状态 + CAS 内容哈希指针）
 CREATE TABLE video_item (
     id             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     creator_id     BIGINT UNSIGNED NOT NULL,
-    external_id    VARCHAR(128) COLLATE utf8mb4_0900_bin NOT NULL,
-    part_id        VARCHAR(64)  COLLATE utf8mb4_0900_bin NOT NULL,
-    page_no        INT UNSIGNED    NOT NULL DEFAULT 1,
+    source_key     VARCHAR(128) COLLATE utf8mb4_0900_bin NOT NULL DEFAULT '' COMMENT '平台不透明来源关联键(可重复；本地无源为空)',
     ingest_mode    VARCHAR(16)     NOT NULL DEFAULT 'URL_FETCH' COMMENT 'URL_FETCH | FILE_UPLOAD',
     created_by     BIGINT UNSIGNED NOT NULL DEFAULT 0,
     title          VARCHAR(256)    NOT NULL,
@@ -365,7 +363,7 @@ CREATE TABLE video_item (
     created_at     DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at     DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     PRIMARY KEY (id),
-    UNIQUE KEY uk_creator_ext_part (creator_id, external_id, part_id),
+    KEY idx_source_key (source_key, creator_id),
     KEY idx_creator_pub (creator_id, pub_time DESC),
     KEY idx_created_by (created_by),
     KEY idx_video_hash (video_hash),
@@ -452,7 +450,7 @@ CREATE TABLE sys_config (
    * 服务端按资源 ID 回表读取当前 `cover_hash` / `avatar_hash` 并从 `upseek` 桶 `blobs/{h[:2]}/{h}` **流式转发（`io.Copy`）** `image/webp`；当查询参数 `h` 与当前哈希一致时，响应头固定为 **`Cache-Control: private, max-age=31536000, immutable`**（否则降级为 `private, no-cache`，彻底废除拼查询参数的伪造 `ETag` 逻辑；内容不变 URL 恒定零重验证，内容改变哈希必变立即穿透缓存）。
 2. **创作者创建与纯字节分片上传接口（`MEMBER / ADMIN`）**：
    * `POST /api/v1/creators`：创建平台创作者（或粘贴主页/视频链接自动解析）与本地自定义创作者；
-   * `POST /api/v1/uploads/init`：请求 `{"creator_id", "source_url?", "part_id?", "page_no?", "file_sha256", "total_size", "resume_session_id?"}` -> 响应 `{"session_id", "part_size", "total_parts", "missing_parts": [...], "instant": bool, "existing_video?": {...}}`；
+   * `POST /api/v1/uploads/init`：请求 `{"creator_id", "source_url?", "file_sha256", "total_size", "resume_session_id?"}` -> 响应 `{"session_id", "part_size", "total_parts", "missing_parts": [...], "instant": bool, "existing_video?": {...}}`；
    * `PUT /api/v1/uploads/{session_id}/chunks/{idx}`：校验 `user_id` 归属后无锁并发上传分片（`DELETE /api/v1/uploads/{session_id}` 取消并释放分片）；
    * `POST /api/v1/uploads/{session_id}/complete`：完成校验与 CAS 晋升，单事务原子创建 `video_item` 并触发后台 `DEMUX` 提取时长/音轨/首帧封面。
 3. **Go Worker $\leftrightarrow$ Python 无状态推理契约**：

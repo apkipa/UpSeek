@@ -32,7 +32,7 @@ async function submit() {
 </script>
 
 <template>
-  <div class="relative grid min-h-screen place-items-center overflow-hidden p-6 before:pointer-events-none before:absolute before:-top-[260px] before:left-1/2 before:size-[640px] before:-translate-x-1/2 before:rounded-full before:bg-[radial-gradient(circle,rgba(91,124,250,.2),transparent_66%)] before:content-['']">
+  <div class="relative grid h-full place-items-center overflow-x-hidden overflow-y-auto p-6 before:pointer-events-none before:absolute before:-top-[260px] before:left-1/2 before:size-[640px] before:-translate-x-1/2 before:rounded-full before:bg-[radial-gradient(circle,rgba(91,124,250,.2),transparent_66%)] before:content-['']">
     <Card as="form" class="relative z-10 grid w-[min(390px,100%)] gap-4 px-7 py-[30px]" @submit.prevent="submit">
       <div class="mb-0.5 flex items-center gap-3">
         <span class="grid size-12 flex-none place-items-center rounded-[13px] bg-[image:linear-gradient(145deg,#8aa2ff,#5b7cfa_58%,#4a63dc)] text-white shadow-[0_12px_30px_rgba(74,102,235,.32),inset_0_1px_0_rgba(255,255,255,.24)]">

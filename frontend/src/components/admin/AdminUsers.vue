@@ -68,7 +68,7 @@ function discard() {
   }
 }
 
-async function loadUsers(page = usersPage.value, force = false) {
+async function loadUsers(page = usersPage.value, force = false): Promise<boolean> {
   // Reloading the table replaces edited rows with server values; do not throw
   // away a pending role/status change without asking. Explicit actions that
   // already replaced the row (create/delete) pass force.
@@ -79,24 +79,26 @@ async function loadUsers(page = usersPage.value, force = false) {
       confirmText: '丢弃并刷新',
       danger: true,
     })
-    if (!reload) return
+    if (!reload) return false
   }
   const seq = ++usersSeq
   usersLoading.value = true
   usersError.value = ''
   try {
     const list = await api.users({ q: usersQuery.value, page, size: usersSize })
-    if (seq !== usersSeq) return
+    if (seq !== usersSeq) return true
     users.value = list.items
     usersTotal.value = list.total
     usersPage.value = list.page
     if (selectedUser.value) selectedUser.value = users.value.find((u) => u.id === selectedUser.value?.id) ?? null
     for (const u of users.value) userSaved[u.id] = { status: u.status, role: u.role }
+    return true
   } catch (e) {
-    if (seq !== usersSeq) return
+    if (seq !== usersSeq) return true
     users.value = []
     usersTotal.value = 0
     usersError.value = friendlyError(e)
+    return true
   } finally {
     if (seq === usersSeq) usersLoading.value = false
   }
@@ -353,11 +355,11 @@ onUnmounted(() => {
       </div>
     </form>
 
-    <div v-if="usersLoading" class="grid gap-2" aria-busy="true">
+    <div v-if="usersLoading && !users.length" class="grid gap-2" aria-busy="true">
       <Skeleton v-for="i in 3" :key="i" class="h-[38px] rounded-[9px]" />
     </div>
 
-    <div v-else class="overflow-x-auto">
+    <div v-else class="overflow-x-auto transition-opacity" :class="{ 'opacity-65': usersLoading }">
       <table class="w-full border-collapse text-sm">
         <thead>
           <tr class="border-b border-border text-left text-xs font-medium text-muted-foreground">

@@ -66,19 +66,22 @@ func TestBilibiliDynamicSessdata(t *testing.T) {
 
 func TestRegistryRenderPolymorphicDispatch(t *testing.T) {
 	reg := NewRegistry([]Extractor{NewBilibili(""), NewYouTube("yt-dlp")}, nil)
-	if got := reg.Render(IDs{Platform: "bilibili", ExternalID: "BV1GJ411x7h7", PageNo: 2}, 134); got != "https://www.bilibili.com/video/BV1GJ411x7h7?p=2&t=134" {
+	if got := reg.RenderURL("bilibili", "https://www.bilibili.com/video/BV1GJ411x7h7?p=2", 134); got != "https://www.bilibili.com/video/BV1GJ411x7h7?p=2&t=134" {
 		t.Fatalf("bilibili render = %q", got)
 	}
-	if got := reg.Render(IDs{Platform: "bilibili", ExternalID: "BV1GJ411x7h7", PageNo: 0}, 12); got != "https://www.bilibili.com/video/BV1GJ411x7h7?p=1&t=12" {
+	if got := reg.RenderURL("bilibili", "https://www.bilibili.com/video/BV1GJ411x7h7", 12); got != "https://www.bilibili.com/video/BV1GJ411x7h7?p=1&t=12" {
 		t.Fatalf("bilibili page clamp = %q", got)
 	}
-	if got := reg.Render(IDs{Platform: "youtube", ExternalID: "jNQXAC9IVRw"}, 42); got != "https://www.youtube.com/watch?v=jNQXAC9IVRw&t=42s" {
+	if got := reg.RenderURL("bilibili", "https://www.bilibili.com/video/av170001?p=3", 20); got != "https://www.bilibili.com/video/BV17x411w7KC?p=3&t=20" {
+		t.Fatalf("bilibili av render = %q", got)
+	}
+	if got := reg.RenderURL("youtube", "https://youtu.be/jNQXAC9IVRw", 42); got != "https://www.youtube.com/watch?v=jNQXAC9IVRw&t=42s" {
 		t.Fatalf("youtube render = %q", got)
 	}
-	if got := reg.Render(IDs{Platform: "other", RawURL: "https://example.com/v"}, 99); got != "https://example.com/v" {
+	if got := reg.RenderURL("other", "https://example.com/v", 99); got != "https://example.com/v" {
 		t.Fatalf("other fallback = %q", got)
 	}
-	if got := (*Registry)(nil).Render(IDs{Platform: "bilibili", RawURL: "https://fallback"}, 5); got != "https://fallback" {
+	if got := (*Registry)(nil).RenderURL("bilibili", "https://fallback", 5); got != "https://fallback" {
 		t.Fatalf("nil registry fallback = %q", got)
 	}
 }
@@ -100,14 +103,63 @@ func TestBilibiliSecurityAndRenderFallbacks(t *testing.T) {
 		}
 	}
 
-	if got := b.Render(IDs{Platform: "bilibili", ExternalID: "up_550e8400"}, 15); got != "" {
-		t.Fatalf("Render(up_*) = %q, want empty", got)
+	if got := b.RenderURL("", 15); got != "" {
+		t.Fatalf("RenderURL(empty) = %q, want empty", got)
 	}
-	if got := b.Render(IDs{Platform: "bilibili", ExternalID: "url_abcd", RawURL: "javascript:alert(1)"}, 15); got != "" {
-		t.Fatalf("Render(javascript:) = %q, want empty", got)
+	if got := b.RenderURL("javascript:alert(1)", 15); got != "" {
+		t.Fatalf("RenderURL(javascript:) = %q, want empty", got)
 	}
 	reg := NewRegistry([]Extractor{b}, nil)
-	if got := reg.Render(IDs{Platform: "other", RawURL: "javascript:alert(1)"}, 10); got != "" {
-		t.Fatalf("otherRenderer Render(javascript:) = %q, want empty", got)
+	if got := reg.RenderURL("other", "javascript:alert(1)", 10); got != "" {
+		t.Fatalf("otherRenderer RenderURL(javascript:) = %q, want empty", got)
+	}
+}
+
+func TestBilibiliAVBVBijectionAndSearchTokens(t *testing.T) {
+	pairs := []struct {
+		bvid string
+		aid  int64
+	}{
+		{"BV17x411w7KC", 170001},
+		{"BV1GJ411x7h7", 80433022},
+		{"BV1FqpfzkEVS", 115240247298097},
+		{"BV1QNRVBZEGS", 116501273117755},
+	}
+	for _, p := range pairs {
+		gotAID, ok := BVToAV(p.bvid)
+		if !ok || gotAID != p.aid {
+			t.Fatalf("BVToAV(%q) = (%d, %v), want (%d, true)", p.bvid, gotAID, ok, p.aid)
+		}
+		gotBV, ok := AVToBV(p.aid)
+		if !ok || gotBV != p.bvid {
+			t.Fatalf("AVToBV(%d) = (%q, %v), want (%q, true)", p.aid, gotBV, ok, p.bvid)
+		}
+	}
+
+	b := NewBilibili("")
+	ids, err := b.Analyze("https://www.bilibili.com/video/av170001?p=2&spm_id_from=333.999")
+	if err != nil {
+		t.Fatalf("Analyze(av170001): %v", err)
+	}
+	if ids.ExternalID != "BV17x411w7KC" || ids.PageNo != 2 || ids.CanonicalURL != "https://www.bilibili.com/video/BV17x411w7KC?p=2" {
+		t.Fatalf("Analyze(av170001) = %+v", ids)
+	}
+	if sk := SourceKey(ids, Meta{PartID: "27446949"}); sk != "BV17x411w7KC:27446949" {
+		t.Fatalf("SourceKey = %q", sk)
+	}
+
+	reg := NewRegistry([]Extractor{b, NewYouTube("yt-dlp")}, nil)
+	tokens := reg.SearchTokens("https://www.bilibili.com/video/BV17x411w7KC")
+	if len(tokens) != 2 || tokens[0] != "BV17x411w7KC" || tokens[1] != "av170001" {
+		t.Fatalf("SearchTokens(bili) = %v", tokens)
+	}
+	resolved, err := reg.ResolveFetchIDs("bilibili", "https://www.bilibili.com/video/BV17x411w7KC?p=2", map[string]any{
+		"cid": "27446949",
+	})
+	if err != nil {
+		t.Fatalf("ResolveFetchIDs: %v", err)
+	}
+	if resolved.ExternalID != "BV17x411w7KC" || resolved.PartID != "27446949" || resolved.PageNo != 2 {
+		t.Fatalf("ResolveFetchIDs = %+v", resolved)
 	}
 }

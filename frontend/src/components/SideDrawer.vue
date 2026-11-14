@@ -28,7 +28,7 @@ const emit = defineEmits<{ close: []; reset: []; apply: [] }>()
         </SheetClose>
       </header>
 
-      <div class="grid content-start gap-3.5 overflow-auto px-4 py-3.5">
+      <div class="grid content-start gap-3.5 overflow-y-auto px-4 py-3.5 [scrollbar-gutter:stable]">
         <slot />
       </div>
 

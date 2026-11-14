@@ -30,7 +30,71 @@ const (
 var (
 	bvIDRe    = regexp.MustCompile(`^BV[0-9A-Za-z]{10}$`)
 	bvPattern = regexp.MustCompile(`(BV[0-9A-Za-z]{10})`)
+	avPattern = regexp.MustCompile(`(?i)(?:^|/)av([1-9][0-9]{0,18})(?:$|/)`)
 )
+
+const (
+	biliXORCode  int64 = 23442827791579
+	biliMaskCode int64 = 2251799813685247
+	biliMaxAID   int64 = 1 << 51
+	biliAlphabet       = "FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf"
+)
+
+var biliAlphabetRev = func() [128]int8 {
+	var rev [128]int8
+	for i := range rev {
+		rev[i] = -1
+	}
+	for i := 0; i < len(biliAlphabet); i++ {
+		rev[biliAlphabet[i]] = int8(i)
+	}
+	return rev
+}()
+
+// BVToAV converts a Bilibili BV1 identifier to its numeric aid offline using
+// Bilibili's 51-bit Base58/XOR bijection (0 external HTTP requests).
+func BVToAV(bvid string) (int64, bool) {
+	if len(bvid) != 12 || !strings.HasPrefix(bvid, "BV1") {
+		return 0, false
+	}
+	b := []byte(bvid)
+	b[3], b[9] = b[9], b[3]
+	b[4], b[7] = b[7], b[4]
+	var tmp int64
+	for i := 3; i < 12; i++ {
+		c := b[i]
+		if c >= 128 || biliAlphabetRev[c] < 0 {
+			return 0, false
+		}
+		tmp = tmp*58 + int64(biliAlphabetRev[c])
+	}
+	aid := (tmp & biliMaskCode) ^ biliXORCode
+	if aid <= 0 || aid >= biliMaxAID {
+		return 0, false
+	}
+	return aid, true
+}
+
+// AVToBV converts a numeric Bilibili aid to its canonical BV1 identifier offline.
+func AVToBV(aid int64) (string, bool) {
+	if aid <= 0 || aid >= biliMaxAID {
+		return "", false
+	}
+	b := [12]byte{'B', 'V', '1', '0', '0', '0', '0', '0', '0', '0', '0', '0'}
+	idx := 11
+	tmp := (biliMaxAID | aid) ^ biliXORCode
+	for tmp > 0 && idx >= 3 {
+		b[idx] = biliAlphabet[tmp%58]
+		tmp /= 58
+		idx--
+	}
+	if tmp != 0 {
+		return "", false
+	}
+	b[3], b[9] = b[9], b[3]
+	b[4], b[7] = b[7], b[4]
+	return string(b[:]), true
+}
 
 func parseBilibiliURL(rawURL string) (*url.URL, bool) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
@@ -119,9 +183,7 @@ func (b *Bilibili) Preview(ctx context.Context, rawURL string, limit int) ([]Pre
 	for _, page := range v.Data.Pages {
 		items = append(items, PreviewItem{
 			SourceURL:   fmt.Sprintf("https://www.bilibili.com/video/%s?p=%d", ids.ExternalID, page.Page),
-			ExternalID:  ids.ExternalID,
-			PartID:      strconv.FormatInt(page.CID, 10),
-			PageNo:      page.Page,
+			SourceKey:   fmt.Sprintf("%s:%d", ids.ExternalID, page.CID),
 			Title:       v.Data.Title,
 			PartTitle:   page.Part,
 			DurationSec: page.Duration,
@@ -131,9 +193,7 @@ func (b *Bilibili) Preview(ctx context.Context, rawURL string, limit int) ([]Pre
 	if len(items) == 0 {
 		items = append(items, PreviewItem{
 			SourceURL:   "https://www.bilibili.com/video/" + ids.ExternalID,
-			ExternalID:  ids.ExternalID,
-			PartID:      ids.ExternalID,
-			PageNo:      1,
+			SourceKey:   ids.ExternalID,
 			Title:       v.Data.Title,
 			DurationSec: v.Data.Duration,
 			CoverURL:    v.Data.Pic,
@@ -208,9 +268,7 @@ func (b *Bilibili) spaceVideos(ctx context.Context, mid string, limit int) ([]Pr
 			seen[v.BVID] = true
 			items = append(items, PreviewItem{
 				SourceURL:   "https://www.bilibili.com/video/" + v.BVID,
-				ExternalID:  v.BVID,
-				PartID:      v.BVID,
-				PageNo:      1,
+				SourceKey:   v.BVID,
 				Title:       v.Title,
 				DurationSec: parseClock(v.Length),
 				CoverURL:    v.Pic,
@@ -242,7 +300,7 @@ func (b *Bilibili) Match(rawURL string) bool {
 	if !ok {
 		return false
 	}
-	return bvPattern.MatchString(u.Path) || strings.EqualFold(u.Hostname(), "space.bilibili.com")
+	return bvPattern.MatchString(u.Path) || avPattern.MatchString(u.Path) || strings.EqualFold(u.Hostname(), "space.bilibili.com")
 }
 
 func (b *Bilibili) Analyze(rawURL string) (IDs, error) {
@@ -250,9 +308,22 @@ func (b *Bilibili) Analyze(rawURL string) (IDs, error) {
 	if !ok {
 		return IDs{}, fmt.Errorf("not a valid bilibili URL: %q", rawURL)
 	}
-	m := bvPattern.FindStringSubmatch(u.Path)
-	if len(m) < 2 {
-		return IDs{}, fmt.Errorf("no BV id in %q", rawURL)
+	var bvid string
+	if m := bvPattern.FindStringSubmatch(u.Path); len(m) >= 2 && bvIDRe.MatchString(m[1]) {
+		bvid = m[1]
+	} else if m := avPattern.FindStringSubmatch(u.Path); len(m) >= 2 {
+		aid, err := strconv.ParseInt(m[1], 10, 64)
+		if err != nil {
+			return IDs{}, fmt.Errorf("invalid av id in %q", rawURL)
+		}
+		converted, convOK := AVToBV(aid)
+		if !convOK {
+			return IDs{}, fmt.Errorf("av id out of range in %q", rawURL)
+		}
+		bvid = converted
+	}
+	if bvid == "" {
+		return IDs{}, fmt.Errorf("no BV/av id in %q", rawURL)
 	}
 	pageNo := 1
 	if p := u.Query().Get("p"); p != "" {
@@ -260,7 +331,29 @@ func (b *Bilibili) Analyze(rawURL string) (IDs, error) {
 			pageNo = n
 		}
 	}
-	return IDs{Platform: "bilibili", ExternalID: m[1], PageNo: pageNo, RawURL: strings.TrimSpace(rawURL)}, nil
+	canonical := "https://www.bilibili.com/video/" + bvid
+	if pageNo > 1 {
+		canonical = fmt.Sprintf("%s?p=%d", canonical, pageNo)
+	}
+	return IDs{
+		Platform:     "bilibili",
+		ExternalID:   bvid,
+		PageNo:       pageNo,
+		CanonicalURL: canonical,
+		RawURL:       strings.TrimSpace(rawURL),
+	}, nil
+}
+
+func (b *Bilibili) SearchTokens(rawURL string) []string {
+	ids, err := b.Analyze(rawURL)
+	if err != nil || ids.ExternalID == "" {
+		return nil
+	}
+	tokens := []string{ids.ExternalID}
+	if aid, ok := BVToAV(ids.ExternalID); ok {
+		tokens = append(tokens, fmt.Sprintf("av%d", aid))
+	}
+	return tokens
 }
 
 type viewResp struct {
@@ -536,14 +629,16 @@ func (b *Bilibili) Subtitles(ctx context.Context, ids IDs) ([]subtitle.Segment, 
 	return segs, CCFound, nil
 }
 
-func (b *Bilibili) Render(ids IDs, sec int) string {
-	if !bvIDRe.MatchString(ids.ExternalID) {
-		if IsHTTPURL(ids.RawURL) {
-			return ids.RawURL
+func (b *Bilibili) RenderURL(sourceURL string, sec int) string {
+	ids, err := b.Analyze(sourceURL)
+	if err != nil || !bvIDRe.MatchString(ids.ExternalID) {
+		trimmed := strings.TrimSpace(sourceURL)
+		if IsHTTPURL(trimmed) {
+			return trimmed
 		}
 		return ""
 	}
-	return fmt.Sprintf("https://www.bilibili.com/video/%s?p=%d&t=%d", ids.ExternalID, max(ids.PageNo, 1), sec)
+	return fmt.Sprintf("https://www.bilibili.com/video/%s?p=%d&t=%d", ids.ExternalID, max(ids.PageNo, 1), max(sec, 0))
 }
 
 // sign applies the WBI mixin-key signature required by the web API.

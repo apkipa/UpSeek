@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"upseek/internal/extractor"
 	"upseek/internal/subtitle"
 )
 
@@ -94,5 +95,63 @@ func TestIndexStoresAbsolutePositions(t *testing.T) {
 			t.Fatalf("%s term %q pos = %d, want %d", tc.field, tc.term, pre.Vectors[0].Pos, tc.want)
 		}
 		tfr.Close()
+	}
+}
+
+func TestIndexMetaAndRecallByBVAVYouTubeAndTrackingURL(t *testing.T) {
+	idx, err := OpenIndex(t.TempDir(), 1)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer idx.Close()
+
+	reg := extractor.NewRegistry([]extractor.Extractor{
+		extractor.NewBilibili(""),
+		extractor.NewYouTube("yt-dlp"),
+	}, nil)
+	svc := NewService(idx, nil, nil, nil, nil, reg)
+
+	if err := svc.IndexMeta(101, "第一期 访谈", "上篇", "https://www.bilibili.com/video/BV17x411w7KC", []string{"科普"}, Meta{CreatorID: 1, Platform: "bilibili"}); err != nil {
+		t.Fatalf("index bili p1: %v", err)
+	}
+	if err := svc.IndexMeta(102, "第一期 访谈", "下篇", "https://www.bilibili.com/video/BV17x411w7KC?p=2", []string{"科普"}, Meta{CreatorID: 1, Platform: "bilibili"}); err != nil {
+		t.Fatalf("index bili p2: %v", err)
+	}
+	if err := svc.IndexMeta(201, "Me at the zoo", "", "https://www.youtube.com/watch?v=jNQXAC9IVRw", nil, Meta{CreatorID: 2, Platform: "youtube"}); err != nil {
+		t.Fatalf("index yt: %v", err)
+	}
+
+	ctx := context.Background()
+	cases := []struct {
+		query   string
+		wantIDs []uint64
+	}{
+		{"BV17x411w7KC", []uint64{101, 102}},
+		{"bv17x411w7kc", []uint64{101, 102}},
+		{"av170001", []uint64{101, 102}},
+		{"AV170001", []uint64{101, 102}},
+		{"https://www.bilibili.com/video/BV17x411w7KC/?spm_id_from=333.999.0.0&vd_source=deadbeef1234567890", []uint64{101, 102}},
+		{"https://www.bilibili.com/video/av170001?spm_id_from=333.999", []uint64{101, 102}},
+		{"https://www.bilibili.com/video/BV17x411w7KC?p=2&spm_id_from=333.999", []uint64{102}},
+		{"jNQXAC9IVRw", []uint64{201}},
+		{"https://youtu.be/jNQXAC9IVRw?si=tracking123456", []uint64{201}},
+	}
+	for _, tc := range cases {
+		ids, err := svc.RecallMeta(ctx, svc.SplitMetaTerms(tc.query))
+		if err != nil {
+			t.Fatalf("RecallMeta(%q): %v", tc.query, err)
+		}
+		got := map[uint64]bool{}
+		for _, id := range ids {
+			got[id] = true
+		}
+		if len(got) != len(tc.wantIDs) {
+			t.Fatalf("RecallMeta(%q) = %v, want %v", tc.query, ids, tc.wantIDs)
+		}
+		for _, want := range tc.wantIDs {
+			if !got[want] {
+				t.Fatalf("RecallMeta(%q) = %v, missing %d", tc.query, ids, want)
+			}
+		}
 	}
 }

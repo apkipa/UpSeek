@@ -705,9 +705,6 @@ func (s *Service) BuildWorkMessage(ctx context.Context, taskID uint64) (*queue.W
 
 	var (
 		creatorID   uint64
-		externalID  string
-		partID      string
-		pageNo      int
 		sourceURL   string
 		title       string
 		partTitle   string
@@ -724,13 +721,13 @@ func (s *Service) BuildWorkMessage(ctx context.Context, taskID uint64) (*queue.W
 		creatorName string
 	)
 	err = s.db.QueryRowContext(ctx,
-		"SELECT v.creator_id, v.external_id, v.part_id, v.page_no, v.source_url, v.title, v.part_title, "+
+		"SELECT v.creator_id, v.source_url, v.title, v.part_title, "+
 			"COALESCE(v.description, ''), v.duration_sec, v.pub_time, v.tags_json, "+
 			"v.video_hash, v.audio_hash, v.cover_hash, v.cc_hash, v.asr_hash, "+
 			"c.platform, c.name "+
 			"FROM video_item v JOIN creator c ON c.id = v.creator_id WHERE v.id = ?",
 		row.VideoItemID).Scan(
-		&creatorID, &externalID, &partID, &pageNo, &sourceURL, &title, &partTitle,
+		&creatorID, &sourceURL, &title, &partTitle,
 		&description, &durationSec, &pubTime, &tagsJSON,
 		&videoHash, &audioHash, &coverHash, &ccHash, &asrHash,
 		&platform, &creatorName,
@@ -751,9 +748,6 @@ func (s *Service) BuildWorkMessage(ctx context.Context, taskID uint64) (*queue.W
 		TaskType:    row.Type,
 		TaskID:      row.ID,
 		CreatorID:   creatorID,
-		ExternalID:  externalID,
-		PartID:      partID,
-		PageNo:      pageNo,
 		Stage:       queue.TagForType(row.Type),
 		Attempt:     row.RetryCount,
 		SourceURL:   sourceURL,
@@ -775,17 +769,14 @@ func (s *Service) BuildWorkMessage(ctx context.Context, taskID uint64) (*queue.W
 
 	switch row.Type {
 	case tasks.TypeFetch:
+		if len(payloadMap) > 0 {
+			wm.FetchParams = payloadMap
+		}
 		if p, ok := payloadMap["platform"].(string); ok && p != "" {
 			wm.Platform = p
 		}
-		if bvid, ok := payloadMap["bvid"].(string); ok && bvid != "" {
-			wm.ExternalID = bvid
-		}
-		if cid, ok := payloadMap["cid"].(string); ok && cid != "" {
-			wm.PartID = cid
-		}
-		if pageNo, ok := payloadMap["page_no"].(float64); ok {
-			wm.PageNo = int(pageNo)
+		if sURL, ok := payloadMap["source_url"].(string); ok && sURL != "" && wm.SourceURL == "" {
+			wm.SourceURL = sURL
 		}
 		if wm.Platform == "bilibili" && s.cfg != nil {
 			wm.BiliSessdata = s.cfg.String(ctx, "extractor.bilibili", "sessdata", "")

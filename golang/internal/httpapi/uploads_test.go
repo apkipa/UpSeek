@@ -8,6 +8,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
+	"upseek/internal/extractor"
 	"upseek/internal/tasks"
 )
 
@@ -60,16 +61,39 @@ func TestFetchAndDemuxDAGNodes(t *testing.T) {
 	}
 }
 
-func TestNewExternalIDDeterministicOnSourceURLAndUniqueWithout(t *testing.T) {
-	a := newExternalID("https://example.com/talk.mp4")
-	b := newExternalID("https://example.com/talk.mp4")
-	if a != b || !strings.HasPrefix(a, "url_") {
-		t.Fatalf("source_url external_id mismatch: %q vs %q", a, b)
+func TestAnalyzeUploadSourceURLOfflineWithoutNetwork(t *testing.T) {
+	reg := extractor.NewRegistry([]extractor.Extractor{
+		extractor.NewBilibili(""),
+		extractor.NewYouTube("nonexistent-yt-dlp-binary"),
+	}, nil)
+
+	cases := []struct {
+		name        string
+		platform    string
+		rawURL      string
+		wantURL     string
+		wantKey     string
+		wantErrCode string
+	}{
+		{"empty source_url", "bilibili", "", "", "", ""},
+		{"bili BV with tracking", "bilibili", "https://www.bilibili.com/video/BV17x411w7KC?p=2&spm_id_from=333", "https://www.bilibili.com/video/BV17x411w7KC?p=2", "BV17x411w7KC", ""},
+		{"bili av converted offline", "bilibili", "https://www.bilibili.com/video/av170001?p=3", "https://www.bilibili.com/video/BV17x411w7KC?p=3", "BV17x411w7KC", ""},
+		{"bili space rejected as non-video", "bilibili", "https://space.bilibili.com/12345", "", "", "invalid_url"},
+		{"youtube short url offline", "youtube", "https://youtu.be/jNQXAC9IVRw?si=abc", "https://www.youtube.com/watch?v=jNQXAC9IVRw", "jNQXAC9IVRw", ""},
+		{"platform mismatch yt on bili", "bilibili", "https://youtu.be/jNQXAC9IVRw", "", "", "platform_mismatch"},
+		{"platform mismatch generic on bili", "bilibili", "https://example.com/talk.mp4", "", "", "platform_mismatch"},
+		{"other creator generic url", "other", "https://example.com/talk.mp4", "https://example.com/talk.mp4", "", ""},
+		{"other creator bili url", "other", "https://www.bilibili.com/video/BV17x411w7KC", "https://www.bilibili.com/video/BV17x411w7KC", "BV17x411w7KC", ""},
+		{"unsafe scheme rejected", "other", "javascript:alert(1)", "", "", "invalid_url"},
 	}
-	u1 := newExternalID("")
-	u2 := newExternalID("")
-	if u1 == u2 || !strings.HasPrefix(u1, "up_") {
-		t.Fatalf("local upload external_id must be unique up_<uuid>: %q vs %q", u1, u2)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotURL, gotKey, _, gotErr := analyzeUploadSourceURL(reg, tc.platform, tc.rawURL)
+			if gotErr != tc.wantErrCode || gotURL != tc.wantURL || gotKey != tc.wantKey {
+				t.Fatalf("analyzeUploadSourceURL(%q, %q) = (%q, %q, %q), want (%q, %q, %q)",
+					tc.platform, tc.rawURL, gotURL, gotKey, gotErr, tc.wantURL, tc.wantKey, tc.wantErrCode)
+			}
+		})
 	}
 }
 

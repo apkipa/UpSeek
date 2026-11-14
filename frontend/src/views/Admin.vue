@@ -1,26 +1,26 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ADMIN_SECTIONS, type AdminSection } from '../routes'
 import type { Me } from '../api'
 import { confirmDialog } from '../dialog'
+import { useRefreshSpin } from '../useRefreshSpin'
 import PageHeader from '../components/PageHeader.vue'
 import SegmentedBar from '../components/SegmentedBar.vue'
+import AdminUsers from '../components/admin/AdminUsers.vue'
+import AdminAI from '../components/admin/AdminAI.vue'
+import AdminSys from '../components/admin/AdminSys.vue'
 import { Button } from '../components/ui/button'
-import { Settings2, Users, Cpu, SlidersHorizontal, RefreshCw, LoaderCircle } from '@lucide/vue'
+import { Settings2, Users, Cpu, SlidersHorizontal, RefreshCw } from '@lucide/vue'
 
 defineProps<{ me: Me }>()
 
 interface SectionHandle {
   isDirty: () => boolean
   discard: () => void
-  refresh: () => Promise<void>
+  refresh: () => Promise<boolean>
   busy: boolean
 }
-
-const AdminUsers = defineAsyncComponent(() => import('../components/admin/AdminUsers.vue'))
-const AdminAI = defineAsyncComponent(() => import('../components/admin/AdminAI.vue'))
-const AdminSys = defineAsyncComponent(() => import('../components/admin/AdminSys.vue'))
 
 // 子页在路由里（/admin/users|ai|sys）：刷新、回退和分享链接都落回同一块内容。
 const route = useRoute()
@@ -64,15 +64,24 @@ function anyDirty(): boolean {
   return ADMIN_SECTIONS.some((s) => sectionDirty(s))
 }
 
-const refreshBusy = computed(() => handleOf(tab.value)?.busy ?? false)
+const sectionBusy = computed(() => handleOf(tab.value)?.busy ?? false)
+const refreshSpin = useRefreshSpin()
+const refreshing = computed(() => refreshSpin.spinning.value)
 
 function switchTab(next: AdminSection) {
   if (tab.value === next) return
   void router.push({ name: 'admin-section', params: { tab: 'admin', section: next } })
 }
 
-function refresh() {
-  void handleOf(tab.value)?.refresh()
+async function refresh() {
+  const handle = handleOf(tab.value)
+  if (!handle || handle.busy || refreshing.value) return
+  if (handle.isDirty()) {
+    const didReload = await handle.refresh()
+    if (didReload) void refreshSpin.run(async () => {})
+    return
+  }
+  await refreshSpin.run(() => handle.refresh())
 }
 
 function onBeforeUnload(ev: BeforeUnloadEvent) {
@@ -158,10 +167,17 @@ onUnmounted(() => {
             <SlidersHorizontal :size="15" />运行配置
           </button>
         </SegmentedBar>
-        <Button type="button" variant="outline" :disabled="refreshBusy" @click="refresh">
-          <LoaderCircle v-if="refreshBusy" class="animate-spin" :size="15" />
-          <RefreshCw v-else :size="15" />
-          {{ refreshBusy ? "刷新中…" : "刷新" }}
+        <Button
+          type="button"
+          variant="outline"
+          size="icon-lg"
+          :disabled="sectionBusy && !refreshing"
+          :aria-label="refreshing ? '正在刷新' : '刷新当前页'"
+          :aria-busy="refreshing"
+          title="刷新"
+          @click="refresh"
+        >
+          <RefreshCw :size="15" :class="refreshing ? 'animate-[spin_0.6s_linear_infinite] text-brand' : ''" />
         </Button>
       </template>
     </PageHeader>

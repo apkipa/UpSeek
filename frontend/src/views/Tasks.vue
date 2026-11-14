@@ -5,6 +5,7 @@ import { api, type TaskGroup, type TaskLog, type TaskRow } from '../api'
 import { toast } from '../toast'
 import { friendlyError } from '../errors'
 import { confirmDialog } from '../dialog'
+import { useRefreshSpin } from '../useRefreshSpin'
 import AlertBanner from '../components/AlertBanner.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
@@ -178,6 +179,14 @@ function memberErrors(g: TaskGroup): string[] {
     .map((m) => typeText(m.type) + '：' + errorText(m.error_msg ?? ''))
 }
 
+const refreshSpin = useRefreshSpin()
+const refreshing = computed(() => refreshSpin.spinning.value)
+
+async function manualRefresh() {
+  if (loading.value || refreshing.value) return
+  await refreshSpin.run(() => load())
+}
+
 async function load(silent = false) {
   const current = ++seq
   if (!silent) loading.value = true
@@ -326,13 +335,21 @@ watch(
       <template #icon><ListTodo :size="19" /></template>
       <template #actions>
         <span
-          v-if="lastLoaded"
-          class="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-card px-2.5 text-xs text-muted-foreground tabular-nums"
+          class="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-card px-2.5 text-xs text-muted-foreground tabular-nums transition-opacity"
+          :class="{ 'opacity-55': !lastLoaded }"
         >
-          <Clock3 :size="13" />{{ lastLoaded }}
+          <Clock3 :size="13" />{{ lastLoaded || "—" }}
         </span>
-        <Button type="button" variant="outline" :disabled="loading" @click="load()">
-          <RefreshCw :size="15" :class="{ 'animate-spin': loading }" />{{ loading ? "刷新中…" : "刷新" }}
+        <Button
+          type="button"
+          variant="outline"
+          size="icon"
+          :aria-label="refreshing ? '正在刷新' : '刷新任务列表'"
+          :aria-busy="refreshing"
+          title="刷新"
+          @click="manualRefresh"
+        >
+          <RefreshCw :size="15" :class="refreshing ? 'animate-[spin_0.6s_linear_infinite] text-brand' : ''" />
         </Button>
       </template>
     </PageHeader>

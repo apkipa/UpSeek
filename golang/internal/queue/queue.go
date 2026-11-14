@@ -108,16 +108,14 @@ type WorkMessage struct {
 	TaskType    string `json:"task_type"`
 	TaskID      uint64 `json:"task_id"`
 	CreatorID   uint64 `json:"creator_id"`
-	ExternalID  string `json:"external_id"`
-	PartID      string `json:"part_id"`
 	Stage       string `json:"stage"`
 	Attempt     int    `json:"attempt"`
 
 	// FETCH stage inputs
-	SourceURL    string `json:"source_url,omitempty"`
-	Platform     string `json:"platform,omitempty"`
-	PageNo       int    `json:"page_no,omitempty"`
-	BiliSessdata string `json:"bili_sessdata,omitempty"`
+	SourceURL    string         `json:"source_url,omitempty"`
+	Platform     string         `json:"platform,omitempty"`
+	FetchParams  map[string]any `json:"fetch_params,omitempty"`
+	BiliSessdata string         `json:"bili_sessdata,omitempty"`
 
 	// CAS hex digests resolved from video_item at dispatch time
 	VideoHash string `json:"video_hash,omitempty"`

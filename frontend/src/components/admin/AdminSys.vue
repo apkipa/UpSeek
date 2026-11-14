@@ -324,7 +324,7 @@ async function clearCredential() {
   if (await submitCredential({ resets: ['extractor.bilibili'] })) toast('凭据已清除', 'ok')
 }
 
-async function refresh() {
+async function refresh(): Promise<boolean> {
   if (isDirty()) {
     const reload = await confirmDialog({
       title: '未保存的运行配置',
@@ -332,9 +332,10 @@ async function refresh() {
       confirmText: '丢弃并刷新',
       danger: true,
     })
-    if (!reload) return
+    if (!reload) return false
   }
   await loadSys()
+  return true
 }
 
 defineExpose({ isDirty, discard, refresh, busy })

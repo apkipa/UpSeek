@@ -27,13 +27,7 @@ func TestValidateSysValue(t *testing.T) {
 		{"subtitle m zero", "search.subtitle.m", `{"m": 0}`, false},
 		{"subtitle m default", "search.subtitle.m", `{"m": 2000}`, true},
 		{"visual k zero", "search.visual.k", `{"k": 0}`, false},
-		{"visual min valid", "search.visual.min_score", `{"min_score": 0.55}`, true},
-		{"visual min zero", "search.visual.min_score", `{"min_score": 0}`, true},
-		{"visual min one", "search.visual.min_score", `{"min_score": 1}`, true},
-		{"visual min negative", "search.visual.min_score", `{"min_score": -0.1}`, false},
-		{"visual min above one", "search.visual.min_score", `{"min_score": 1.1}`, false},
-		{"visual min string", "search.visual.min_score", `{"min_score": "0.55"}`, false},
-		{"visual min null", "search.visual.min_score", `{"min_score": null}`, false},
+		{"visual k default", "search.visual.k", `{"k": 1000}`, true},
 		{"ratelimit off", "ratelimit.login", `{"limit": 0, "window_sec": 60}`, true},
 		{"ratelimit negative", "ratelimit.login", `{"limit": -1, "window_sec": 60}`, false},
 		{"ratelimit window zero", "ratelimit.login", `{"limit": 20, "window_sec": 0}`, false},
@@ -62,12 +56,14 @@ func TestValidateSysValue(t *testing.T) {
 }
 
 func TestValidateSysValueCanonicalisesNumbers(t *testing.T) {
-	spec, _ := sysKeyByID("search.visual.min_score")
-	canonical, errs := validateSysValue(spec, json.RawMessage(`{"min_score": 0.550}`))
+	spec := sysKey{Key: "test.float", Fields: []sysField{
+		{Name: "ratio", Kind: kindFloat, HasMin: true, Min: 0, HasMax: true, Max: 1, Step: 0.01, Default: 0.5},
+	}}
+	canonical, errs := validateSysValue(spec, json.RawMessage(`{"ratio": 0.550}`))
 	if len(errs) != 0 {
 		t.Fatalf("unexpected errors: %v", errs)
 	}
-	if string(canonical) != `{"min_score":0.55}` {
+	if string(canonical) != `{"ratio":0.55}` {
 		t.Fatalf("canonical = %s", canonical)
 	}
 }

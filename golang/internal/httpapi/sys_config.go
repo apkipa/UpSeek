@@ -142,9 +142,6 @@ var sysKeys = []sysKey{
 	{Key: "search.visual.k", Fields: []sysField{
 		{Name: "k", Kind: kindInt, HasMin: true, Min: 1, Step: 1, Default: search.DefaultVisualK},
 	}},
-	{Key: "search.visual.min_score", Fields: []sysField{
-		{Name: "min_score", Kind: kindFloat, HasMin: true, Min: 0, HasMax: true, Max: 1, Step: 0.01, Default: search.DefaultVisualMinScore},
-	}},
 	{Key: "summary.auto", Fields: []sysField{
 		{Name: "enabled", Kind: kindBool, Default: false},
 	}},

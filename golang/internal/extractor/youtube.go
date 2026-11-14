@@ -144,7 +144,22 @@ func (y *YouTube) Analyze(rawURL string) (IDs, error) {
 	if id == "" {
 		return IDs{}, fmt.Errorf("no youtube video id in %q", rawURL)
 	}
-	return IDs{Platform: "youtube", ExternalID: id, PartID: id, PageNo: 1, RawURL: strings.TrimSpace(rawURL)}, nil
+	return IDs{
+		Platform:     "youtube",
+		ExternalID:   id,
+		PartID:       id,
+		PageNo:       1,
+		CanonicalURL: "https://www.youtube.com/watch?v=" + id,
+		RawURL:       strings.TrimSpace(rawURL),
+	}, nil
+}
+
+func (y *YouTube) SearchTokens(rawURL string) []string {
+	ids, err := y.Analyze(rawURL)
+	if err != nil || ids.ExternalID == "" {
+		return nil
+	}
+	return []string{ids.ExternalID}
 }
 
 func (y *YouTube) Meta(ctx context.Context, ids IDs) (Meta, error) {
@@ -238,14 +253,16 @@ func (y *YouTube) Subtitles(ctx context.Context, ids IDs) ([]subtitle.Segment, C
 	return segs, CCFound, nil
 }
 
-func (y *YouTube) Render(ids IDs, sec int) string {
-	if !ytVideoIDRe.MatchString(ids.ExternalID) {
-		if IsHTTPURL(ids.RawURL) {
-			return ids.RawURL
+func (y *YouTube) RenderURL(sourceURL string, sec int) string {
+	ids, err := y.Analyze(sourceURL)
+	if err != nil || !ytVideoIDRe.MatchString(ids.ExternalID) {
+		trimmed := strings.TrimSpace(sourceURL)
+		if IsHTTPURL(trimmed) {
+			return trimmed
 		}
 		return ""
 	}
-	return fmt.Sprintf("https://www.youtube.com/watch?v=%s&t=%ds", ids.ExternalID, sec)
+	return fmt.Sprintf("https://www.youtube.com/watch?v=%s&t=%ds", ids.ExternalID, max(sec, 0))
 }
 
 // Preview returns the video itself or the newest entries of a channel page.
@@ -266,9 +283,7 @@ func (y *YouTube) Preview(ctx context.Context, rawURL string, limit int) ([]Prev
 	}
 	return []PreviewItem{{
 		SourceURL:   "https://www.youtube.com/watch?v=" + ids.ExternalID,
-		ExternalID:  ids.ExternalID,
-		PartID:      ids.ExternalID,
-		PageNo:      1,
+		SourceKey:   ids.ExternalID,
 		Title:       meta.Title,
 		DurationSec: meta.DurationSec,
 		CoverURL:    meta.CoverURL,
@@ -312,9 +327,7 @@ func (y *YouTube) previewChannel(ctx context.Context, chanURL string, limit int)
 		}
 		items = append(items, PreviewItem{
 			SourceURL:   "https://www.youtube.com/watch?v=" + id,
-			ExternalID:  id,
-			PartID:      id,
-			PageNo:      1,
+			SourceKey:   id,
 			Title:       e.Title,
 			DurationSec: int(dur),
 			CoverURL:    cover,

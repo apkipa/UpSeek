@@ -18,7 +18,6 @@ import (
 	"upseek/internal/db"
 	"upseek/internal/orchestrator"
 	"upseek/internal/providers"
-	"upseek/internal/search"
 	"upseek/internal/tasks"
 )
 
@@ -57,9 +56,6 @@ type videoView struct {
 	CreatorName     string  `json:"creator_name"`
 	Platform        string  `json:"platform"`
 	CreatorSpaceURL string  `json:"creator_space_url"`
-	ExternalID      string  `json:"external_id"`
-	PartID          string  `json:"part_id"`
-	PageNo          int     `json:"page_no"`
 	IngestMode      string  `json:"ingest_mode"`
 	Title           string  `json:"title"`
 	PartTitle       string  `json:"part_title"`
@@ -88,7 +84,7 @@ type videoView struct {
 	UpdatedAt  string `json:"updated_at"`
 }
 
-const videoColumns = `v.id, v.creator_id, COALESCE(c.name, ''), COALESCE(c.platform, 'other'), COALESCE(c.space_url, ''), v.external_id, v.part_id, v.page_no, v.ingest_mode,
+const videoColumns = `v.id, v.creator_id, COALESCE(c.name, ''), COALESCE(c.platform, 'other'), COALESCE(c.space_url, ''), v.ingest_mode,
 	v.title, v.part_title, v.description, v.duration_sec, v.pub_time,
 	v.cover_hash, v.video_hash IS NOT NULL, v.source_url,
 	v.media_status, v.cc_status, v.asr_status, v.visual_status, v.summary_status,
@@ -281,7 +277,7 @@ func (s *Server) listVideos(c *gin.Context) {
 		args = append(args, creatorID)
 	}
 	if q := strings.TrimSpace(c.Query("q")); q != "" {
-		ids, err := s.search.RecallMeta(ctx, search.SplitTerms(q))
+		ids, err := s.search.RecallMeta(ctx, s.search.SplitMetaTerms(q))
 		if err != nil {
 			fail(c, http.StatusInternalServerError, "search_error")
 			return
@@ -519,7 +515,7 @@ func scanVideo(sc rowScanner) (videoView, error) {
 	)
 	if err := sc.Scan(
 		&v.ID, &v.CreatorID, &v.CreatorName, &v.Platform, &v.CreatorSpaceURL,
-		&v.ExternalID, &v.PartID, &v.PageNo, &v.IngestMode,
+		&v.IngestMode,
 		&v.Title, &v.PartTitle, &desc, &v.DurationSec, &pub,
 		&coverHash, &v.HasVideo, &v.SourceURL,
 		&v.MediaStatus, &v.CCStatus, &v.ASRStatus, &v.VisualStatus, &v.SummaryStatus,

@@ -3,11 +3,13 @@ package httpapi
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
+	"upseek/internal/extractor"
 	"upseek/internal/orchestrator"
 	"upseek/internal/tasks"
 )
@@ -69,9 +71,6 @@ func (s *Server) redoVideo(c *gin.Context) {
 	var (
 		sourceURL   string
 		ingestMode  string
-		externalID  string
-		partID      string
-		pageNo      int
 		mediaStatus string
 		ccStatus    string
 		asrStatus   string
@@ -79,10 +78,10 @@ func (s *Server) redoVideo(c *gin.Context) {
 		platform    string
 	)
 	err = tx.QueryRowContext(ctx,
-		"SELECT v.source_url, v.ingest_mode, v.external_id, v.part_id, v.page_no, "+
+		"SELECT v.source_url, v.ingest_mode, "+
 			"v.media_status, v.cc_status, v.asr_status, v.video_hash, COALESCE(c.platform, 'other') "+
 			"FROM video_item v LEFT JOIN creator c ON c.id = v.creator_id WHERE v.id = ? FOR UPDATE",
-		videoID).Scan(&sourceURL, &ingestMode, &externalID, &partID, &pageNo, &mediaStatus, &ccStatus, &asrStatus, &videoHash, &platform)
+		videoID).Scan(&sourceURL, &ingestMode, &mediaStatus, &ccStatus, &asrStatus, &videoHash, &platform)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "video_not_found")
 		return
@@ -105,17 +104,23 @@ func (s *Server) redoVideo(c *gin.Context) {
 			}
 			scope = redoMediaScope("FILE_UPLOAD")
 		case "URL_FETCH":
-			if externalID != "" && platform != "" && platform != "other" {
-				if pageNo < 1 {
-					pageNo = 1
+			var prevPayload []byte
+			_ = tx.QueryRowContext(ctx,
+				"SELECT payload_json FROM video_task WHERE video_item_id = ? AND task_type = ? AND payload_json IS NOT NULL ORDER BY id DESC LIMIT 1",
+				videoID, tasks.TypeFetch).Scan(&prevPayload)
+			if len(prevPayload) > 0 {
+				var pm map[string]any
+				if json.Unmarshal(prevPayload, &pm) == nil && len(pm) > 0 {
+					if _, ok := pm["platform"]; !ok && platform != "" && platform != "other" {
+						pm["platform"] = platform
+					}
+					if _, ok := pm["source_url"]; !ok && sourceURL != "" {
+						pm["source_url"] = sourceURL
+					}
+					fetchPayload = pm
 				}
-				fetchPayload = map[string]any{
-					"platform": platform,
-					"bvid":     externalID,
-					"cid":      partID,
-					"page_no":  pageNo,
-				}
-			} else {
+			}
+			if fetchPayload == nil {
 				if sourceURL == "" {
 					fail(c, http.StatusConflict, "media_source_unavailable")
 					return
@@ -130,12 +135,7 @@ func (s *Server) redoVideo(c *gin.Context) {
 					fail(c, http.StatusConflict, "media_source_unavailable")
 					return
 				}
-				fetchPayload = map[string]any{
-					"platform": ext.Platform(),
-					"bvid":     ids.ExternalID,
-					"cid":      ids.PartID,
-					"page_no":  ids.PageNo,
-				}
+				fetchPayload = extractor.FetchPayload(ids, extractor.Meta{})
 			}
 			scope = redoMediaScope("URL_FETCH")
 		default:

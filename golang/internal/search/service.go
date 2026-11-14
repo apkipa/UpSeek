@@ -63,6 +63,7 @@ type VideoResult struct {
 	CreatorName string    `json:"creator_name"`
 	Platform    string    `json:"platform"`
 	CoverHash   string    `json:"cover_hash"`
+	DurationSec uint32    `json:"duration_sec"`
 	SourceURL   string    `json:"source_url"`
 	MediaStatus string    `json:"media_status"`
 	Score       float64   `json:"score"`
@@ -104,8 +105,7 @@ type videoRow struct {
 	coverHash   string
 	creator     string
 	platform    string
-	externalID  string
-	pageNo      int
+	durationSec uint32
 	sourceURL   string
 	ccStatus    string
 	ccHash      string
@@ -181,10 +181,8 @@ func (s *Service) attachMeta(ctx context.Context, groups []subtitleGroup) ([]Vid
 		func(g subtitleGroup, v videoRow) VideoResult {
 			hits := make([]HitView, len(g.Hits))
 			copy(hits, g.Hits)
-			r := s.extractors.RendererFor(v.platform)
-			ids := extractor.IDs{Platform: v.platform, ExternalID: v.externalID, PageNo: v.pageNo, RawURL: v.sourceURL}
 			for i := range hits {
-				hits[i].JumpURL = r.Render(ids, int(hits[i].StartSec))
+				hits[i].JumpURL = s.extractors.RenderURL(v.platform, v.sourceURL, int(hits[i].StartSec))
 			}
 			return VideoResult{
 				VideoItemID: g.VideoItemID,
@@ -192,6 +190,7 @@ func (s *Service) attachMeta(ctx context.Context, groups []subtitleGroup) ([]Vid
 				CreatorName: v.creator,
 				Platform:    v.platform,
 				CoverHash:   v.coverHash,
+				DurationSec: v.durationSec,
 				SourceURL:   v.sourceURL,
 				MediaStatus: v.mediaStatus,
 				Score:       g.Score,
@@ -410,23 +409,76 @@ func termQuery(field, value string) query.Query {
 // maxMetaIDs bounds one meta recall. A broader query returns a truncated set
 // rather than failing; the alternative is scanning video_item, which is what
 // the index exists to avoid.
-const maxMetaIDs = 20000
+const (
+	maxMetaIDs      = 20000
+	metaSchemaDocID = "_schema:meta_v2"
+)
 
-// IndexMeta writes the recall-only document for one video. title and partTitle
-// are joined with NUL so a phrase can never match across that boundary.
-func (s *Service) IndexMeta(videoID uint64, title, partTitle string, tags []string, m Meta) error {
-	parts := make([]string, 0, 2+len(tags))
+// IndexMeta writes the recall-only document for one video, covering title,
+// partTitle, tags, canonical sourceURL, and offline platform ID tokens (e.g.
+// both BV and av forms on Bilibili, 11-char video_id on YouTube).
+func (s *Service) IndexMeta(videoID uint64, title, partTitle, sourceURL string, tags []string, m Meta) error {
+	tokens := s.extractors.SearchTokens(sourceURL)
+	parts := make([]string, 0, 3+len(tags)+len(tokens))
+	seen := make(map[string]struct{}, 3+len(tags)+len(tokens))
 	add := func(raw string) {
-		if text := Normalize(strings.TrimSpace(raw)); text != "" {
-			parts = append(parts, text)
+		text := Normalize(strings.TrimSpace(raw))
+		if text == "" {
+			return
 		}
+		if _, dup := seen[text]; dup {
+			return
+		}
+		seen[text] = struct{}{}
+		parts = append(parts, text)
 	}
 	add(title)
 	add(partTitle)
 	for _, tag := range tags {
 		add(tag)
 	}
+	add(sourceURL)
+	for _, tok := range tokens {
+		add(tok)
+	}
 	return UpsertMeta(s.idx, videoID, parts, m)
+}
+
+// SplitMetaTerms splits a catalog search query into normalized terms for
+// RecallMeta, canonicalizing pasted platform URLs (stripping tracking query
+// strings and converting av URLs to BV tokens) before applying maxQueryRunes.
+func (s *Service) SplitMetaTerms(rawQuery string) []string {
+	raw := strings.Fields(rawQuery)
+	out := make([]string, 0, len(raw))
+	budget := maxQueryRunes
+	for _, field := range raw {
+		if budget <= 0 {
+			break
+		}
+		candidate := field
+		if s.extractors != nil && extractor.IsHTTPURL(field) {
+			if ext := s.extractors.For(field); ext != nil {
+				if ids, err := ext.Analyze(field); err == nil {
+					if ids.PageNo > 1 && ids.CanonicalURL != "" {
+						candidate = ids.CanonicalURL
+					} else if tokens := ext.SearchTokens(field); len(tokens) > 0 {
+						candidate = tokens[0]
+					}
+				}
+			}
+		}
+		term := Normalize(candidate)
+		if term == "" {
+			continue
+		}
+		runes := []rune(term)
+		if len(runes) > budget {
+			runes = runes[:budget]
+		}
+		budget -= len(runes)
+		out = append(out, string(runes))
+	}
+	return out
 }
 
 // RecallMeta returns the videos whose meta document contains every term as a
@@ -490,11 +542,12 @@ func (s *Service) SyncMeta(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if int(res.Total) == rows {
+	marker, merr := s.idx.Document(metaSchemaDocID)
+	if merr == nil && marker != nil && int(res.Total) == rows {
 		return 0, nil
 	}
 	rs, err := s.db.QueryContext(ctx,
-		`SELECT v.id, v.title, v.part_title, v.tags_json, v.creator_id, COALESCE(c.platform, ''),
+		`SELECT v.id, v.title, v.part_title, v.source_url, v.tags_json, v.creator_id, COALESCE(c.platform, ''),
 		        COALESCE(UNIX_TIMESTAMP(v.pub_time), 0)
 		   FROM video_item v LEFT JOIN creator c ON c.id = v.creator_id`)
 	if err != nil {
@@ -507,24 +560,31 @@ func (s *Service) SyncMeta(ctx context.Context) (int, error) {
 			id        uint64
 			title     string
 			partTitle string
+			sourceURL string
 			tagsJSON  []byte
 			creatorID uint64
 			platform  string
 			pubTS     int64
 		)
-		if err := rs.Scan(&id, &title, &partTitle, &tagsJSON, &creatorID, &platform, &pubTS); err != nil {
+		if err := rs.Scan(&id, &title, &partTitle, &sourceURL, &tagsJSON, &creatorID, &platform, &pubTS); err != nil {
 			return n, err
 		}
 		var tags []string
 		if len(tagsJSON) > 0 {
 			_ = json.Unmarshal(tagsJSON, &tags)
 		}
-		if err := s.IndexMeta(id, title, partTitle, tags, Meta{CreatorID: creatorID, Platform: platform, PubTS: pubTS}); err != nil {
+		if err := s.IndexMeta(id, title, partTitle, sourceURL, tags, Meta{CreatorID: creatorID, Platform: platform, PubTS: pubTS}); err != nil {
 			return n, err
 		}
 		n++
 	}
-	return n, rs.Err()
+	if err := rs.Err(); err != nil {
+		return n, err
+	}
+	if err := s.idx.Index(metaSchemaDocID, map[string]any{"track": "_schema"}); err != nil {
+		return n, err
+	}
+	return n, nil
 }
 
 func (s *Service) recall(ctx context.Context, terms []string, limit int, f Filters) ([]string, error) {

@@ -147,26 +147,8 @@ func TestPageBounds(t *testing.T) {
 	}
 }
 
-func TestResolveVisualMinScore(t *testing.T) {
-	half := 0.5
-	zero := 0.0
-	negative := -0.2
-	tooHigh := 1.4
-	cases := []struct {
-		name     string
-		req      *float64
-		fallback float64
-		want     float64
-	}{
-		{"use configured default", nil, 0.55, 0.55},
-		{"request override", &half, 0.55, 0.5},
-		{"explicit zero disables", &zero, 0.55, 0},
-		{"clamp low", &negative, 0.55, 0},
-		{"clamp high", &tooHigh, 0.55, 1},
-	}
-	for _, tc := range cases {
-		if got := resolveVisualMinScore(tc.req, tc.fallback); got != tc.want {
-			t.Fatalf("%s: resolveVisualMinScore = %v, want %v", tc.name, got, tc.want)
-		}
+func TestDefaultVisualKMatchesDesign(t *testing.T) {
+	if DefaultVisualK != 1000 {
+		t.Fatalf("DefaultVisualK = %d, want 1000", DefaultVisualK)
 	}
 }

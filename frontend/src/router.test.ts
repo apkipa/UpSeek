@@ -6,8 +6,18 @@ const router = createRouter({ history: createMemoryHistory(), routes })
 
 describe('routes', () => {
   it('keeps the opening tab on detail paths', () => {
-    expect(router.resolve('/search/video/12')).toMatchObject({ name: 'video', params: { tab: 'search', id: '12' } })
+    expect(router.resolve('/library/video/12')).toMatchObject({ name: 'video', params: { tab: 'library', id: '12' } })
+    expect(router.resolve('/tasks/video/12')).toMatchObject({ name: 'video', params: { tab: 'tasks', id: '12' } })
     expect(router.resolve('/library/creator/5')).toMatchObject({ name: 'creator', params: { tab: 'library', id: '5' } })
+  })
+
+  it('redirects legacy /search routes to /library while preserving queries', async () => {
+    await router.push('/search?q=BV1xx&mode=visual')
+    expect(router.currentRoute.value.fullPath).toBe('/library?q=BV1xx&mode=visual')
+    await router.push('/search/video/12')
+    expect(router.currentRoute.value.fullPath).toBe('/library/video/12')
+    await router.push('/search/creator/5')
+    expect(router.currentRoute.value.fullPath).toBe('/library/creator/5')
   })
 
   it('sends unknown paths to the library', async () => {

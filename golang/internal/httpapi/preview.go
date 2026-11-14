@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -67,6 +66,18 @@ func (s *Server) previewExtract(c *gin.Context) {
 	})
 }
 
+func baseSourceKey(k string) string {
+	if idx := strings.IndexByte(k, ':'); idx > 0 {
+		return k[:idx]
+	}
+	return k
+}
+
+func escapeSQLLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
 func (s *Server) annotateArchivedPreviews(ctx context.Context, platform string, items []extractor.PreviewItem) []previewItemView {
 	out := make([]previewItemView, len(items))
 	for i, it := range items {
@@ -76,29 +87,30 @@ func (s *Server) annotateArchivedPreviews(ctx context.Context, platform string, 
 		return out
 	}
 
-	seenExt := make(map[string]struct{}, len(items))
-	marks := make([]string, 0, len(items))
-	args := make([]any, 0, len(items)+1)
+	seenBase := make(map[string]struct{}, len(items))
+	clauses := make([]string, 0, len(items))
+	args := make([]any, 0, 1+len(items)*2)
 	args = append(args, platform)
 	for _, it := range items {
-		if it.ExternalID == "" {
+		base := baseSourceKey(strings.TrimSpace(it.SourceKey))
+		if base == "" {
 			continue
 		}
-		if _, ok := seenExt[it.ExternalID]; ok {
+		if _, ok := seenBase[base]; ok {
 			continue
 		}
-		seenExt[it.ExternalID] = struct{}{}
-		marks = append(marks, "?")
-		args = append(args, it.ExternalID)
+		seenBase[base] = struct{}{}
+		clauses = append(clauses, `(v.source_key = ? OR v.source_key LIKE ? ESCAPE '\\')`)
+		args = append(args, base, escapeSQLLike(base)+":%")
 	}
-	if len(marks) == 0 {
+	if len(clauses) == 0 {
 		return out
 	}
 
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT v.id, v.external_id, v.part_id, v.page_no "+
+		"SELECT v.id, v.source_key, v.source_url "+
 			"FROM video_item v JOIN creator c ON c.id = v.creator_id "+
-			"WHERE c.platform = ? AND v.external_id IN ("+strings.Join(marks, ",")+") "+
+			"WHERE c.platform = ? AND ("+strings.Join(clauses, " OR ")+") "+
 			"ORDER BY v.id DESC",
 		args...)
 	if err != nil {
@@ -106,44 +118,50 @@ func (s *Server) annotateArchivedPreviews(ctx context.Context, platform string, 
 	}
 	defer func() { _ = rows.Close() }()
 
-	byPart := make(map[string]uint64, len(items))
-	byPage := make(map[string]uint64, len(items))
+	byExactKey := make(map[string]uint64, len(items))
+	bySourceURL := make(map[string]uint64, len(items))
+	byBaseKey := make(map[string]uint64, len(items))
 	for rows.Next() {
 		var (
-			id     uint64
-			extID  string
-			partID string
-			pageNo int
+			id        uint64
+			sourceKey string
+			sourceURL string
 		)
-		if rows.Scan(&id, &extID, &partID, &pageNo) != nil {
+		if rows.Scan(&id, &sourceKey, &sourceURL) != nil {
 			continue
 		}
-		pk := extID + "\x00" + partID
-		if _, exists := byPart[pk]; !exists {
-			byPart[pk] = id
+		if sourceKey != "" {
+			if _, exists := byExactKey[sourceKey]; !exists {
+				byExactKey[sourceKey] = id
+			}
+			base := baseSourceKey(sourceKey)
+			if _, exists := byBaseKey[base]; !exists {
+				byBaseKey[base] = id
+			}
 		}
-		pg := pageNo
-		if pg < 1 {
-			pg = 1
-		}
-		pgKey := fmt.Sprintf("%s\x00%d", extID, pg)
-		if _, exists := byPage[pgKey]; !exists {
-			byPage[pgKey] = id
+		if sourceURL != "" {
+			if _, exists := bySourceURL[sourceURL]; !exists {
+				bySourceURL[sourceURL] = id
+			}
 		}
 	}
 
 	for i := range out {
 		it := out[i].PreviewItem
-		if id, ok := byPart[it.ExternalID+"\x00"+it.PartID]; ok {
-			out[i].ArchivedVideoID = id
-			continue
-		}
-		if it.PartID == "" || it.PartID == it.ExternalID {
-			pg := it.PageNo
-			if pg < 1 {
-				pg = 1
+		if it.SourceKey != "" {
+			if id, ok := byExactKey[it.SourceKey]; ok {
+				out[i].ArchivedVideoID = id
+				continue
 			}
-			if id, ok := byPage[fmt.Sprintf("%s\x00%d", it.ExternalID, pg)]; ok {
+		}
+		if it.SourceURL != "" {
+			if id, ok := bySourceURL[it.SourceURL]; ok {
+				out[i].ArchivedVideoID = id
+				continue
+			}
+		}
+		if it.SourceKey != "" && !strings.Contains(it.SourceKey, ":") {
+			if id, ok := byBaseKey[it.SourceKey]; ok {
 				out[i].ArchivedVideoID = id
 			}
 		}

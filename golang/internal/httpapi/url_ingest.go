@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/go-sql-driver/mysql"
 
 	"upseek/internal/db"
 	"upseek/internal/extractor"
@@ -50,6 +49,12 @@ func (s *Server) createFromURL(c *gin.Context, req createVideoRequest) {
 		return
 	}
 
+	sourceKey := extractor.SourceKey(ids, meta)
+	canonicalURL := ids.CanonicalURL
+	if canonicalURL == "" {
+		canonicalURL = sourceURL
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
@@ -63,7 +68,7 @@ func (s *Server) createFromURL(c *gin.Context, req createVideoRequest) {
 		return
 	}
 
-	lockKey := fmt.Sprintf("upseek:lock:ingest:%d:%s:%s", creatorID, ids.ExternalID, meta.PartID)
+	lockKey := fmt.Sprintf("upseek:lock:ingest:%d:%s", creatorID, sourceKey)
 	locked, lerr := s.core.SetNX(ctx, lockKey, "1", 30*time.Second).Result()
 	if lerr != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
@@ -75,13 +80,32 @@ func (s *Server) createFromURL(c *gin.Context, req createVideoRequest) {
 	}
 	defer func() { _ = s.core.Del(context.Background(), lockKey) }()
 
+	// Serialize check-then-insert per creator row so duplicate URL_FETCH submits
+	// on the same source_key never race even across lock expiry boundaries.
+	var lockedCreator uint64
+	if err := tx.QueryRowContext(ctx, "SELECT id FROM creator WHERE id = ? FOR UPDATE", creatorID).Scan(&lockedCreator); err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+	if sourceKey != "" {
+		var existingID uint64
+		qerr := tx.QueryRowContext(ctx,
+			"SELECT id FROM video_item WHERE source_key = ? AND creator_id = ? ORDER BY id DESC LIMIT 1",
+			sourceKey, creatorID).Scan(&existingID)
+		if qerr == nil && existingID > 0 {
+			_ = tx.Rollback()
+			c.JSON(http.StatusConflict, gin.H{"error": "already_exists", "existing_video_id": existingID})
+			return
+		}
+		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			fail(c, http.StatusInternalServerError, "db_error")
+			return
+		}
+	}
+
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = meta.Title
-	}
-	partID := meta.PartID
-	if partID == "" {
-		partID = ids.ExternalID
 	}
 
 	normalized := db.NormalizeTags(meta.Tags)
@@ -105,23 +129,12 @@ func (s *Server) createFromURL(c *gin.Context, req createVideoRequest) {
 
 	sess := currentSession(c)
 	res, err := tx.ExecContext(ctx, `INSERT INTO video_item
-		(creator_id, external_id, part_id, page_no, ingest_mode, created_by, title, part_title,
+		(creator_id, source_key, ingest_mode, created_by, title, part_title,
 		 description, tags_json, duration_sec, pub_time, source_url, cc_status)
-		VALUES (?, ?, ?, ?, 'URL_FETCH', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		creatorID, ids.ExternalID, partID, ids.PageNo, sess.UserID, title, meta.PartTitle,
-		desc, tags, meta.DurationSec, pub, sourceURL, tasks.TrackPending)
+		VALUES (?, ?, 'URL_FETCH', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		creatorID, sourceKey, sess.UserID, title, meta.PartTitle,
+		desc, tags, meta.DurationSec, pub, canonicalURL, tasks.TrackPending)
 	if err != nil {
-		var me *mysql.MySQLError
-		if errors.As(err, &me) && me.Number == 1062 {
-			_ = tx.Rollback()
-			existingID, _ := s.findVideoByCreatorExtPart(ctx, creatorID, ids.ExternalID, partID)
-			if existingID > 0 {
-				c.JSON(http.StatusConflict, gin.H{"error": "already_exists", "existing_video_id": existingID})
-			} else {
-				fail(c, http.StatusConflict, "already_exists")
-			}
-			return
-		}
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
@@ -131,12 +144,7 @@ func (s *Server) createFromURL(c *gin.Context, req createVideoRequest) {
 		return
 	}
 
-	groupID, taskIDs, err := tasks.CreateGroup(ctx, tx, uint64(videoID), s.fetchDAGNodes(ctx, map[string]any{
-		"platform": ext.Platform(),
-		"bvid":     ids.ExternalID,
-		"cid":      meta.PartID,
-		"page_no":  ids.PageNo,
-	}))
+	groupID, taskIDs, err := tasks.CreateGroup(ctx, tx, uint64(videoID), s.fetchDAGNodes(ctx, extractor.FetchPayload(ids, meta)))
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
@@ -154,7 +162,7 @@ func (s *Server) createFromURL(c *gin.Context, req createVideoRequest) {
 		pubTS = meta.PubTime.Unix()
 	}
 	if s.search != nil {
-		if err := s.search.IndexMeta(uint64(videoID), title, meta.PartTitle, normalized,
+		if err := s.search.IndexMeta(uint64(videoID), title, meta.PartTitle, canonicalURL, normalized,
 			search.Meta{CreatorID: creatorID, Platform: ids.Platform, PubTS: pubTS}); err != nil {
 			slog.Error("index meta after url ingest", "video_id", videoID, "err", err)
 		}

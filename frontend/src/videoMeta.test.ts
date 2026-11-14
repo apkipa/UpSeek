@@ -9,8 +9,6 @@ function stubVideo(patch: Partial<Video> = {}): Video {
     creator_name: 'tester',
     creator_space_url: '',
     platform: 'bilibili',
-    external_id: 'BV1',
-    page_no: 1,
     ingest_mode: 'URL_FETCH',
     title: 'demo',
     part_title: '',

@@ -326,7 +326,7 @@ async function testAI(name: AIConfigName) {
 
 const busy = computed(() => aiNames.some((n) => ai[n.key].loading || ai[n.key].saving || ai[n.key].testing))
 
-async function refresh() {
+async function refresh(): Promise<boolean> {
   if (isDirty()) {
     const reload = await confirmDialog({
       title: '未保存的 AI 配置',
@@ -334,9 +334,10 @@ async function refresh() {
       confirmText: '丢弃并刷新',
       danger: true,
     })
-    if (!reload) return
+    if (!reload) return false
   }
   await loadAI()
+  return true
 }
 
 defineExpose({ isDirty, discard, refresh, busy })

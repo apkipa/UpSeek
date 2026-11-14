@@ -70,7 +70,7 @@ function pick(id: number | null) {
       @keydown.enter.prevent
     />
     <div
-      class="grid max-h-[min(46vh,480px)] gap-0.5 overflow-auto rounded-[10px] border border-border bg-input-surface p-1 transition-opacity"
+      class="grid max-h-[min(46vh,480px)] gap-0.5 overflow-y-auto rounded-[10px] border border-border bg-input-surface p-1 transition-opacity [scrollbar-gutter:stable]"
       :class="{ 'opacity-70': loading }"
     >
       <button

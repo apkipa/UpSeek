@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"math"
 	"sort"
@@ -30,10 +29,6 @@ type VisualRequest struct {
 	Image   string  `json:"image"`
 	Filters Filters `json:"filters"`
 	Page    int     `json:"page"`
-	// MinScore optionally overrides search.visual.min_score for this query.
-	// A pointer distinguishes "not supplied" (use configured default) from an
-	// explicit 0, which disables the cutoff.
-	MinScore *float64 `json:"min_score"`
 }
 
 type Interval struct {
@@ -91,6 +86,7 @@ type VisualVideo struct {
 	CreatorName string      `json:"creator_name"`
 	Platform    string      `json:"platform"`
 	CoverHash   string      `json:"cover_hash"`
+	DurationSec uint32      `json:"duration_sec"`
 	SourceURL   string      `json:"source_url"`
 	MediaStatus string      `json:"media_status"`
 	Score       float64     `json:"score"`
@@ -133,42 +129,7 @@ func (s *VisualService) limit(ctx context.Context) int {
 
 // DefaultVisualK is the unconfigured search.visual.k candidate count. The
 // management API reports it as the key's default.
-const DefaultVisualK = 4000
-
-// DefaultVisualMinScore trims low-similarity frames before video grouping. A
-// frame-level cutoff is intentional: a weak frame must not ride on a strong
-// sibling's video score, and returned videos must have at least one kept frame.
-const DefaultVisualMinScore = 0.55
-
-func (s *VisualService) minScore(ctx context.Context) float64 {
-	v := DefaultVisualMinScore
-	if s.cfg != nil {
-		v = s.cfg.Float(ctx, "search.visual.min_score", "min_score", DefaultVisualMinScore)
-	}
-	if v < 0 {
-		return 0
-	}
-	if v > 1 {
-		return 1
-	}
-	return v
-}
-
-// resolveVisualMinScore applies a per-request override on top of the configured
-// default; out-of-range values are clamped so a malformed client cannot turn
-// the filter into an unbounded or inverted range.
-func resolveVisualMinScore(req *float64, fallback float64) float64 {
-	if req != nil {
-		fallback = *req
-	}
-	if fallback < 0 {
-		return 0
-	}
-	if fallback > 1 {
-		return 1
-	}
-	return fallback
-}
+const DefaultVisualK = 1000
 
 // §5.2 query instructions. Whole images and cropped sub-images share one prompt
 // by design; the table defines no second image branch.
@@ -224,9 +185,8 @@ func (s *VisualService) Query(ctx context.Context, req VisualRequest) (VisualRes
 		return VisualResult{}, err
 	}
 
-	minScore := resolveVisualMinScore(req.MinScore, s.minScore(ctx))
-	key := "upseek:search:visual:" + instructionVersion + ":" + visual.Space + ":" + digest + ":" + visualFiltersDigest(req.Filters) + ":" + fmt.Sprintf("%.4f", minScore)
-	groups, err := s.groups(ctx, key, visual.Space, vec, req.Filters, minScore)
+	key := "upseek:search:visual:" + instructionVersion + ":" + visual.Space + ":" + digest + ":" + visualFiltersDigest(req.Filters)
+	groups, err := s.groups(ctx, key, visual.Space, vec, req.Filters)
 	if err != nil {
 		return VisualResult{}, err
 	}
@@ -240,7 +200,7 @@ func (s *VisualService) Query(ctx context.Context, req VisualRequest) (VisualRes
 }
 
 // groups returns the cached grouped list, computing it on a miss.
-func (s *VisualService) groups(ctx context.Context, key, space string, vec []float32, f Filters, minScore float64) ([]visualGroup, error) {
+func (s *VisualService) groups(ctx context.Context, key, space string, vec []float32, f Filters) ([]visualGroup, error) {
 	if s.cache != nil {
 		if raw, err := s.cache.Get(ctx, key).Bytes(); err == nil {
 			var groups []visualGroup
@@ -250,11 +210,7 @@ func (s *VisualService) groups(ctx context.Context, key, space string, vec []flo
 		}
 	}
 
-	var scoreThreshold *float64
-	if minScore > 0 {
-		scoreThreshold = &minScore
-	}
-	points, err := s.vectors.Query(ctx, "visual_frames_"+space, vec, buildVisualFilter(f), s.limit(ctx), scoreThreshold)
+	points, err := s.vectors.Query(ctx, "visual_frames_"+space, vec, buildVisualFilter(f), s.limit(ctx), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -284,9 +240,6 @@ func (s *VisualService) groups(ctx context.Context, key, space string, vec []flo
 
 	byVideo := make(map[uint64]*visualGroup, len(candidates))
 	for _, c := range candidates {
-		if c.score < minScore {
-			continue
-		}
 		vid := c.payload.VideoItemID
 		g, ok := byVideo[vid]
 		if !ok {
@@ -336,10 +289,8 @@ func (s *VisualService) attachMeta(ctx context.Context, groups []visualGroup) ([
 		func(g visualGroup, row videoRow) VisualVideo {
 			hits := make([]VisualHit, len(g.Hits))
 			copy(hits, g.Hits)
-			r := s.extractors.RendererFor(row.platform)
-			ids := extractor.IDs{Platform: row.platform, ExternalID: row.externalID, PageNo: row.pageNo, RawURL: row.sourceURL}
 			for i := range hits {
-				hits[i].JumpURL = r.Render(ids, int(hits[i].RepSec))
+				hits[i].JumpURL = s.extractors.RenderURL(row.platform, row.sourceURL, int(hits[i].RepSec))
 			}
 			return VisualVideo{
 				VideoItemID: g.VideoItemID,
@@ -347,6 +298,7 @@ func (s *VisualService) attachMeta(ctx context.Context, groups []visualGroup) ([
 				CreatorName: row.creator,
 				Platform:    row.platform,
 				CoverHash:   row.coverHash,
+				DurationSec: row.durationSec,
 				SourceURL:   row.sourceURL,
 				MediaStatus: row.mediaStatus,
 				Score:       g.Score,

@@ -25,12 +25,11 @@ export const SYS_GROUPS: SysGroupSpec[] = [
   {
     id: 'search',
     title: '检索参数',
-    desc: '检索链路上的候选规模与相似度门槛，保存后立即生效。',
+    desc: '检索链路上的候选规模，保存后立即生效。',
     variant: 'fields',
     rows: [
       { key: 'search.subtitle.m', title: '台词检索 Top-M', desc: '全部候选命中归组前的全局上限，不是单视频窗口。' },
       { key: 'search.visual.k', title: '画面检索候选帧', desc: 'Qdrant 单次查询取回的帧数，再按视频分组去重。' },
-      { key: 'search.visual.min_score', title: '画面检索最低相似度', desc: '帧级分数低于该值时丢弃，再按视频归组；0 表示不过滤。' },
     ],
   },
   {
@@ -69,7 +68,6 @@ export const SYS_GROUPS: SysGroupSpec[] = [
 const FIELD_LABELS: Record<string, string> = {
   'search.subtitle.m.m': 'Top-M',
   'search.visual.k.k': '候选帧数',
-  'search.visual.min_score.min_score': '最低相似度',
   'summary.auto.enabled': '启用',
   'task.retention.done_days': '成功保留天数',
   'task.retention.failed_days': '失败保留天数',

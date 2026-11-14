@@ -1,10 +1,7 @@
 package httpapi
 
 import (
-	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -42,19 +39,6 @@ func (s *Server) createVideo(c *gin.Context) {
 		return
 	}
 	s.createFromURL(c, req)
-}
-
-func newExternalID(sourceURL string) string {
-	if sourceURL != "" {
-		sum := sha256.Sum256([]byte(sourceURL))
-		return "url_" + hex.EncodeToString(sum[:])[:16]
-	}
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	h := hex.EncodeToString(b[:])
-	return "up_" + h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }
 
 type taskMemberView struct {

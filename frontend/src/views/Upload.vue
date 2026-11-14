@@ -997,7 +997,7 @@ async function submitPicked() {
           <ul v-if="previewItems.length" class="m-0 grid max-h-[260px] list-none gap-1.5 overflow-auto p-0">
             <li
               v-for="(item, i) in previewItems"
-              :key="item.part_id + '-' + item.page_no"
+              :key="item.source_key || item.source_url"
               class="rounded-[9px] border px-2.5 py-2 transition-colors"
               :class="item.archived_video_id
                 ? 'border-border bg-surface-subtle opacity-75'

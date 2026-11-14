@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
-import { ArrowLeft, RefreshCw, Copy, Sparkles, Search as SearchIcon, Ban, RotateCcw, Wand2, Trash2, X, LoaderCircle, Captions, AudioLines, ScanSearch, Gauge, ExternalLink, Clock3, CalendarDays, Film, Play, UserRound } from '@lucide/vue'
+import { ArrowLeft, RefreshCw, Copy, Sparkles, Search as SearchIcon, Ban, RotateCcw, Wand2, Trash2, X, LoaderCircle, Captions, AudioLines, ScanSearch, Gauge, ExternalLink, Clock3, CalendarDays, Film, Play, UserRound, List } from '@lucide/vue'
 import { api, fmtSeconds, type Snapshot, type SubtitleHit, type Video, type VisualHit } from '../api'
 import AlertBanner from '../components/AlertBanner.vue'
 import EmptyState from '../components/EmptyState.vue'
 import VideoCover from '../components/VideoCover.vue'
+import VisualHitsDrawer from '../components/VisualHitsDrawer.vue'
+import VisualTimelineBar from '../components/VisualTimelineBar.vue'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { Card } from '../components/ui/card'
@@ -15,6 +17,7 @@ import { friendlyError } from '../errors'
 import { toast } from '../toast'
 import { confirmDialog } from '../dialog'
 import { highlightParts, ingestModeText, type HighlightParts } from '../videoMeta'
+import { scoreRangeFromHits } from '../visualHeatmap'
 
 const props = defineProps<{ id: number; role?: string }>()
 const emit = defineEmits<{ back: []; deleted: []; openCreator: [id: number] }>()
@@ -30,6 +33,8 @@ type RenderedSubtitleHit = SubtitleHit & { hl: HighlightParts }
 const hits = ref<RenderedSubtitleHit[]>([])
 const visualHits = ref<VisualHit[]>([])
 const searchedVisual = ref(false)
+const visualDrawerOpen = ref(false)
+const inVideoScoreRange = computed(() => scoreRangeFromHits(visualHits.value))
 const inVideoTrack = ref('')
 const inVideoMode = ref<'subtitle' | 'visual'>('subtitle')
 const redoTarget = ref('visual')
@@ -165,6 +170,7 @@ watch(
     visualHits.value = []
     searched.value = false
     searchedVisual.value = false
+    visualDrawerOpen.value = false
     error.value = ''
     // These are per-video controls, not shell state. A previous video's
     // pending summary or retrieval mode must not make the new one look busy or
@@ -824,20 +830,53 @@ function jump(url: string | undefined) {
         </li>
       </ul>
 
-      <ul v-if="visualHits.length" class="m-0 grid list-none gap-2.5 p-0">
-        <li
-          v-for="(h, i) in visualHits"
-          :key="'v' + i"
-          class="flex flex-wrap items-center gap-2.5 rounded-[10px] border border-border bg-surface-empty px-3 py-2.5"
-        >
-          <a v-if="h.jump_url" href="#" class="inline-flex items-center gap-1 text-xs text-brand tabular-nums hover:underline" @click.prevent="jump(h.jump_url)">
-            代表帧 {{ fmtSeconds(h.rep_sec) }}
-          </a>
-          <span v-else class="text-xs text-muted-foreground tabular-nums">代表帧 {{ fmtSeconds(h.rep_sec) }}</span>
-          <Badge variant="brand" class="tabular-nums"><Gauge :size="12" />{{ h.score.toFixed(3) }}</Badge>
-          <span class="text-xs text-muted-foreground">另有 {{ Math.max(0, h.intervals.length - 1) }} 处</span>
-        </li>
-      </ul>
+      <div v-if="visualHits.length" class="grid gap-2.5 rounded-[10px] border border-border bg-surface-empty p-3">
+        <VisualTimelineBar
+          :hits="visualHits"
+          :duration-sec="video?.duration_sec ?? 0"
+          :score-range="inVideoScoreRange"
+          @jump="jump($event.jumpUrl)"
+        />
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex flex-wrap items-center gap-2.5">
+            <a
+              v-if="visualHits[0].jump_url"
+              href="#"
+              class="inline-flex items-center gap-1 font-medium text-brand tabular-nums hover:underline"
+              @click.prevent="jump(visualHits[0].jump_url)"
+            >
+              <ScanSearch :size="13" />最佳命中 {{ fmtSeconds(visualHits[0].rep_sec) }}
+              <ExternalLink :size="11" class="opacity-75" />
+            </a>
+            <span v-else class="inline-flex items-center gap-1 text-muted-foreground tabular-nums">
+              <ScanSearch :size="13" />最佳命中 {{ fmtSeconds(visualHits[0].rep_sec) }}
+            </span>
+            <Badge variant="brand" class="tabular-nums"><Gauge :size="12" />{{ visualHits[0].score.toFixed(3) }}</Badge>
+            <span class="text-muted-foreground tabular-nums">共 {{ visualHits.length }} 个代表帧簇</span>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            class="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
+            @click="visualDrawerOpen = true"
+          >
+            <List :size="13" />命中明细 ({{ visualHits.length }})
+          </Button>
+        </div>
+      </div>
+
+      <VisualHitsDrawer
+        :open="visualDrawerOpen"
+        :title="video?.title ?? ''"
+        :creator-name="video?.creator_name ?? ''"
+        :duration-sec="video?.duration_sec ?? 0"
+        :hits="visualHits"
+        :score-range="inVideoScoreRange"
+        :show-open-video="false"
+        @close="visualDrawerOpen = false"
+        @jump="jump($event.jumpUrl)"
+      />
 
       <EmptyState
         v-if="(searched && !hits.length) || (searchedVisual && !visualHits.length)"

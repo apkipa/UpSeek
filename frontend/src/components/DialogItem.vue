@@ -12,7 +12,7 @@ import {
 } from './ui/dialog'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
-import { finishDialog, type DialogRequest } from '../dialog'
+import { finishDialog, removeDialog, type DialogRequest } from '../dialog'
 
 const props = defineProps<{ req: DialogRequest }>()
 
@@ -75,11 +75,12 @@ function cancel() {
 </script>
 
 <template>
-  <Dialog :open="true" @update:open="(open: boolean) => { if (!open) cancel() }">
+  <Dialog :open="req.open" @update:open="(open: boolean) => { if (!open) cancel() }">
     <DialogContent
       :show-close-button="false"
       class="max-h-[calc(100vh-32px)] w-[min(440px,calc(100%-32px))] max-w-[440px] gap-0 overflow-hidden p-0"
       @open-auto-focus="onOpenAutoFocus"
+      @after-leave="removeDialog(req.id)"
     >
       <form class="grid" @submit.prevent="accept">
         <div class="grid gap-4 overflow-auto px-6 pt-5 pb-5">

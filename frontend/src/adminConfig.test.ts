@@ -30,8 +30,8 @@ const subtitle: SysConfigItem = {
 
 const visualK: SysConfigItem = {
   key: 'search.visual.k',
-  value: { k: 4000 },
-  defaultValue: { k: 4000 },
+  value: { k: 1000 },
+  defaultValue: { k: 1000 },
   isOverridden: false,
   updatedAt: null,
   fields: [{ name: 'k', type: 'int', min: 1, step: 1 }],
@@ -88,7 +88,7 @@ describe('draft state', () => {
 
   it('prints unit-aware default hints and row summaries', () => {
     expect(defaultText(subtitle, 'm')).toBe('2000')
-    expect(defaultText(visualK, 'k')).toBe('4000 帧')
+    expect(defaultText(visualK, 'k')).toBe('1000 帧')
     expect(defaultText(auto, 'enabled')).toBe('关闭')
     expect(defaultSummaryText(retention)).toBe('成功 30 天 · 失败 90 天')
     expect(defaultSummaryText(login)).toBe('20 次 / 60 秒')
@@ -128,7 +128,7 @@ describe('control labels', () => {
   it('carries the unit of the setting', () => {
     expect(fieldUnit('task.retention', 'done_days')).toBe('天')
     expect(fieldUnit('ratelimit.login', 'window_sec')).toBe('秒')
-    expect(fieldUnit('search.visual.min_score', 'min_score')).toBe('')
+    expect(fieldUnit('search.subtitle.m', 'm')).toBe('')
   })
 
   it('adds an inline label only where a key holds several numbers', () => {
@@ -175,15 +175,15 @@ describe('validateDraft & validateField', () => {
   })
 
   it('checks the schema maximum', () => {
-    const minScore: SysConfigItem = {
-      key: 'search.visual.min_score',
-      value: { min_score: 0.55 },
-      defaultValue: { min_score: 0.55 },
+    const ratio: SysConfigItem = {
+      key: 'test.ratio',
+      value: { ratio: 0.5 },
+      defaultValue: { ratio: 0.5 },
       isOverridden: false,
       updatedAt: null,
-      fields: [{ name: 'min_score', type: 'float', min: 0, max: 1, step: 0.01 }],
+      fields: [{ name: 'ratio', type: 'float', min: 0, max: 1, step: 0.01 }],
     }
-    expect(validateDraft([minScore], { [minScore.key]: { min_score: '1.2' } })[0].message).toBe('最低相似度 不能大于 1')
+    expect(validateDraft([ratio], { [ratio.key]: { ratio: '1.2' } })[0].message).toBe('ratio 不能大于 1')
   })
 })
 
