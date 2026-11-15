@@ -128,6 +128,7 @@ describe('control labels', () => {
   it('carries the unit of the setting', () => {
     expect(fieldUnit('task.retention', 'done_days')).toBe('天')
     expect(fieldUnit('ratelimit.login', 'window_sec')).toBe('秒')
+    expect(fieldUnit('search.subtitle.candidates', 'c')).toBe('轨')
     expect(fieldUnit('search.subtitle.m', 'm')).toBe('')
   })
 

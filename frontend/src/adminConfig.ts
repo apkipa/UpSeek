@@ -28,6 +28,7 @@ export const SYS_GROUPS: SysGroupSpec[] = [
     desc: '检索链路上的候选规模，保存后立即生效。',
     variant: 'fields',
     rows: [
+      { key: 'search.subtitle.candidates', title: '台词粗排候选数', desc: 'Bleve BM25 第一阶段取回的候选字幕轨上限（50 ~ 5000），越大长尾召回越全。' },
       { key: 'search.subtitle.m', title: '台词检索 Top-M', desc: '全部候选命中归组前的全局上限，不是单视频窗口。' },
       { key: 'search.visual.k', title: '画面检索候选帧', desc: 'Qdrant 单次查询取回的帧数，再按视频分组去重。' },
     ],
@@ -66,6 +67,7 @@ export const SYS_GROUPS: SysGroupSpec[] = [
 ]
 
 const FIELD_LABELS: Record<string, string> = {
+  'search.subtitle.candidates.c': '候选轨数',
   'search.subtitle.m.m': 'Top-M',
   'search.visual.k.k': '候选帧数',
   'summary.auto.enabled': '启用',
@@ -87,6 +89,7 @@ export function fieldLabel(key: string, field: string): string {
 }
 
 const FIELD_UNITS: Record<string, string> = {
+  'search.subtitle.candidates.c': '轨',
   'search.visual.k.k': '帧',
   'task.retention.done_days': '天',
   'task.retention.failed_days': '天',

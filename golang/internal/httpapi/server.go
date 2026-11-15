@@ -170,6 +170,7 @@ func (s *Server) Router() *gin.Engine {
 	authed.POST("/tasks/:group_id/retry", s.requireRole("MEMBER"), s.retryTaskGroup)
 	authed.POST("/tasks/:group_id/cancel", s.requireRole("MEMBER"), s.cancelTaskGroup)
 	authed.DELETE("/tasks/:group_id", s.requireRole("MEMBER"), s.deleteTaskGroup)
+	authed.POST("/search/all", s.requireRole("VIEWER"), s.rateLimit("search"), s.searchAll)
 	authed.POST("/search/subtitle", s.requireRole("VIEWER"), s.rateLimit("search"), s.searchSubtitle)
 	authed.POST("/search/visual", s.requireRole("VIEWER"), s.rateLimit("search"), s.searchVisual)
 

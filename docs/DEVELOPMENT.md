@@ -45,7 +45,9 @@ docker ps -a --filter name=rocketmq-init # 期望 Exited (0)：建 topic / 订�
 >
 > 所以 `rocketmq-init` 只能等注册完成再用 `-c DefaultCluster` 经 namesrv 解析集群。直连 `-b 127.0.0.1:10911` 能省掉这约 10 秒（remoting 端口 2.4s 就应答 admin 请求），但会在 broker 尚未注册时建 topic，且只在单 broker 下成立——不在这个 dev 栈的收益里接受这种前提，故不采用；compose 的 broker 健康检查因此用 `mqadmin clusterList | grep -q DefaultCluster` 而不是端口探测——注意 `clusterList` 在集群为空时**也退出 0**（只打印表头），只看退出码等于没判。
 
-> `topics.json` 的属性键必须带 `+` 前缀（`"+message.type": "DELAY"`）：broker 只在 topic 已存在时接受裸键，新建路径会以 "only add attribute is supported while creating topic" 拒绝，全新卷首次启动会直接失败。`+` 在入库时被剥掉，最终配置仍是 `attributes={"message.type":"DELAY"}`，与 `mqadmin updateTopic -a +message.type=DELAY` 等价。
+> `topics.json` 的属性键必须带 `+` 前缀（`"+message.type": "DELAY"`）：`AttributeUtil#alterCurrentAttributes` 在新建和更新两条路径都把 `TopicConfig.attributes` 当作补丁指令解析，裸键在新建路径报 `"only add attribute is supported while creating topic"`、在已存在路径报 `"wrong format key"`（此前旧卷上裸键看似不报错，是因为排首位的 `UPSEEK_INGEST_TASK` 触发了下方批量早退缺陷，根本没执行到 `UPSEEK_RETRY_TASK`）。`+` 在入库时被剥掉，最终落盘仍是 `attributes={"message.type":"DELAY"}`，与 `mqadmin updateTopic -a +message.type=DELAY` 等价。
+>
+> 为什么 `init.sh` 先跑 `topicList` 过滤缺失项再调 `updateTopicList`：反编译 `apache/rocketmq:5.5.0` 的 `AdminBrokerProcessor#updateAndCreateTopicList`（字节码偏移 `643–768`）及核对上游 `develop` 源码证实，broker 遍历批量列表时只要遇到第一个已存在且配置未变的 topic（如排首位的 `UPSEEK_INGEST_TASK`），就会直接 `return response;` 提前退出整个方法，跳过排在后面的所有新增 topic，而客户端仍打印 `submit batch ... success` 并以 `0` 退出（已向上游提交 `apache/rocketmq#11519` / PR `#11520`）。先按名称过滤出未注册的 topic 子集（全齐时直接跳过）即可绕开该早退缺陷；注意按名称过滤只覆盖**新增** topic，若修改已有 topic 的队列数或属性需手工跑下面的 `mqadmin updateTopic`（`updateSubGroupList` 走 `AdminBrokerProcessor#updateAndCreateSubscriptionGroupList`，无此早退缺陷）。同时 `dev.sh` 在端口探活后额外等待 `rmqbroker` 容器健康检查通过，并在 `deploy/rocketmq/*` 修改时间晚于上次 `rocketmq-init` 完成时间时仅重建初始化容器（`--no-deps --force-recreate`）。
 
 下面的手工命令只在重置 broker 元数据或临时调试时使用：
 

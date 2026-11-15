@@ -1,15 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue"
-import CreatorFilterList from "./CreatorFilterList.vue"
 import SideDrawer from "./SideDrawer.vue"
 import { Input } from "./ui/input"
 import { NativeSelect } from "./ui/native-select"
-import { CalendarDays, UserRound } from "@lucide/vue"
+import { CalendarDays } from "@lucide/vue"
 
-export type WorkspaceMode = "videos" | "subtitle" | "visual"
+export type WorkspaceMode = "all" | "videos" | "subtitle" | "visual"
 
 export interface WorkspaceFilterState {
-  creatorId: number | null
   platform: string
   status: string
   sort: string
@@ -21,6 +19,7 @@ export interface WorkspaceFilterState {
 const props = defineProps<{
   open: boolean
   mode: WorkspaceMode
+  searching?: boolean
   state: WorkspaceFilterState
   platforms: string[]
 }>()
@@ -28,11 +27,11 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: []
   apply: [state: WorkspaceFilterState]
-  openCreator: [id: number]
 }>()
 
+const defaultSort = computed(() => (props.searching ? "relevance" : "newest"))
+
 const draft = ref<WorkspaceFilterState>({
-  creatorId: null,
   platform: "",
   status: "",
   sort: "newest",
@@ -43,13 +42,9 @@ const draft = ref<WorkspaceFilterState>({
 
 const activeCount = computed(() => {
   const d = draft.value
-  let count =
-    (d.creatorId ? 1 : 0) +
-    (d.platform ? 1 : 0) +
-    (d.fromDate ? 1 : 0) +
-    (d.toDate ? 1 : 0)
+  let count = (d.platform ? 1 : 0) + (d.fromDate ? 1 : 0) + (d.toDate ? 1 : 0)
   if (props.mode === "videos") {
-    count += (d.status ? 1 : 0) + (d.sort !== "newest" ? 1 : 0)
+    count += (d.status ? 1 : 0) + (d.sort !== defaultSort.value ? 1 : 0)
   } else if (props.mode === "subtitle") {
     count += d.track ? 1 : 0
   }
@@ -57,9 +52,9 @@ const activeCount = computed(() => {
 })
 
 const subtitleText = computed(() => {
-  if (props.mode === "videos") return "创作者、平台、状态与排序"
-  if (props.mode === "subtitle") return "创作者、平台、字幕轨与发布时间"
-  return "创作者、平台与发布时间"
+  if (props.mode === "videos") return "平台、处理状态、排序与发布时间"
+  if (props.mode === "subtitle") return "平台、字幕轨与发布时间"
+  return "平台与发布时间"
 })
 
 watch(
@@ -73,10 +68,9 @@ watch(
 
 function reset() {
   draft.value = {
-    creatorId: null,
     platform: "",
     status: "",
-    sort: "newest",
+    sort: defaultSort.value,
     track: "",
     fromDate: "",
     toDate: "",
@@ -98,13 +92,6 @@ function apply() {
     @reset="reset"
     @apply="apply"
   >
-    <div class="grid gap-1.5">
-      <span class="flex items-center gap-1.5 text-[11px] tracking-[0.06em] text-muted-foreground uppercase">
-        <UserRound :size="13" />创作者
-      </span>
-      <CreatorFilterList v-model="draft.creatorId" @open-creator="emit('openCreator', $event)" />
-    </div>
-
     <div
       class="grid gap-2.5 max-[560px]:grid-cols-1"
       :class="mode === 'videos' ? 'grid-cols-3' : mode === 'subtitle' ? 'grid-cols-2' : 'grid-cols-1'"
@@ -131,6 +118,7 @@ function apply() {
         <label class="grid gap-1.5">
           <span class="text-[11px] tracking-[0.06em] text-muted-foreground uppercase">排序</span>
           <NativeSelect v-model="draft.sort">
+            <option v-if="searching" value="relevance">相关度优先</option>
             <option value="newest">最新归档</option>
             <option value="published">最新发布</option>
             <option value="oldest">最早归档</option>

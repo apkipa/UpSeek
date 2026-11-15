@@ -15,7 +15,7 @@ withDefaults(defineProps<{
   compact: false,
 })
 
-const emit = defineEmits<{ open: [id: number] }>()
+const emit = defineEmits<{ open: [id: number]; openCreator: [id: number] }>()
 </script>
 
 <template>
@@ -64,7 +64,17 @@ const emit = defineEmits<{ open: [id: number] }>()
       </div>
 
       <div class="flex flex-wrap gap-x-3 gap-y-1 text-[11.5px] text-muted-foreground">
-        <span v-if="showCreator" class="inline-flex items-center gap-1">
+        <button
+          v-if="showCreator && video.creator_id > 0"
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1 rounded-[4px] border-0 bg-transparent p-0 text-[11.5px] text-muted-foreground transition-colors outline-none hover:text-brand hover:underline focus-visible:ring-[2px] focus-visible:ring-brand-soft"
+          @click.stop="emit('openCreator', video.creator_id)"
+          @keydown.enter.stop.prevent="emit('openCreator', video.creator_id)"
+          @keydown.space.stop.prevent="emit('openCreator', video.creator_id)"
+        >
+          <UserRound :size="13" class="flex-none opacity-75" />{{ video.creator_name }}
+        </button>
+        <span v-else-if="showCreator" class="inline-flex items-center gap-1">
           <UserRound :size="13" class="flex-none opacity-75" />{{ video.creator_name }}
         </span>
         <span class="inline-flex items-center gap-1">

@@ -29,7 +29,7 @@ import (
 
 // CurrentNormVersion is the subtitle normalization rule version; bumping it
 // triggers an inline/startup Bleve subtitle re-sync.
-const CurrentNormVersion = 1
+const CurrentNormVersion = search.CurrentNormVersion
 
 // Service is the Master orchestrator: it owns MySQL state transitions, CAS
 // promotion + GC enqueueing, inline Bleve subtitle indexing, Qdrant point

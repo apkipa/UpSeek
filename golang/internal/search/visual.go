@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -82,6 +83,7 @@ type visualGroup struct {
 
 type VisualVideo struct {
 	VideoItemID uint64      `json:"video_item_id"`
+	CreatorID   uint64      `json:"creator_id"`
 	Title       string      `json:"title"`
 	CreatorName string      `json:"creator_name"`
 	Platform    string      `json:"platform"`
@@ -185,8 +187,9 @@ func (s *VisualService) Query(ctx context.Context, req VisualRequest) (VisualRes
 		return VisualResult{}, err
 	}
 
-	key := "upseek:search:visual:" + instructionVersion + ":" + visual.Space + ":" + digest + ":" + visualFiltersDigest(req.Filters)
-	groups, err := s.groups(ctx, key, visual.Space, vec, req.Filters)
+	limit := s.limit(ctx)
+	key := "upseek:search:visual:" + instructionVersion + ":" + visual.Space + ":" + strconv.Itoa(limit) + ":" + digest + ":" + visualFiltersDigest(req.Filters)
+	groups, err := s.groups(ctx, key, visual.Space, vec, req.Filters, limit)
 	if err != nil {
 		return VisualResult{}, err
 	}
@@ -200,7 +203,7 @@ func (s *VisualService) Query(ctx context.Context, req VisualRequest) (VisualRes
 }
 
 // groups returns the cached grouped list, computing it on a miss.
-func (s *VisualService) groups(ctx context.Context, key, space string, vec []float32, f Filters) ([]visualGroup, error) {
+func (s *VisualService) groups(ctx context.Context, key, space string, vec []float32, f Filters, limit int) ([]visualGroup, error) {
 	if s.cache != nil {
 		if raw, err := s.cache.Get(ctx, key).Bytes(); err == nil {
 			var groups []visualGroup
@@ -210,7 +213,7 @@ func (s *VisualService) groups(ctx context.Context, key, space string, vec []flo
 		}
 	}
 
-	points, err := s.vectors.Query(ctx, "visual_frames_"+space, vec, buildVisualFilter(f), s.limit(ctx), nil)
+	points, err := s.vectors.Query(ctx, "visual_frames_"+space, vec, buildVisualFilter(f), limit, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -294,6 +297,7 @@ func (s *VisualService) attachMeta(ctx context.Context, groups []visualGroup) ([
 			}
 			return VisualVideo{
 				VideoItemID: g.VideoItemID,
+				CreatorID:   row.creatorID,
 				Title:       row.title,
 				CreatorName: row.creator,
 				Platform:    row.platform,

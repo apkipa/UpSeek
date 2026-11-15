@@ -2,6 +2,9 @@ package search
 
 import (
 	"math"
+	"math/rand"
+	"sort"
+	"strings"
 	"testing"
 
 	"upseek/internal/subtitle"
@@ -156,5 +159,145 @@ func TestScoreWindowPicksClosestHeaviestFragment(t *testing.T) {
 	}
 	if diff := math.Abs(hits[0].Score - 0.9444); diff > 1e-3 {
 		t.Fatalf("score = %.4f, want ~0.944", hits[0].Score)
+	}
+}
+
+func TestScoreWindowsSplitAnchorPenaltyAndDisjointPair(t *testing.T) {
+	// 1. A lone split fragment ("器学习" out of "机器学习") must be penalized by splitAlpha (0.8),
+	//    scoring (3 * 0.8) / 4 = 0.60 instead of unpenalized 0.75.
+	terms := SplitTerms("机器学习")
+	hits := ScoreWindows(FindFragments(terms, "器学习", idfOne), terms, idfOne)
+	if len(hits) != 1 || math.Abs(hits[0].Score-0.60) > 1e-9 {
+		t.Fatalf("lone split anchor score = %+v, want 0.60", hits)
+	}
+
+	// 2. Adjacent disjoint 3+3 split pair (2.4 + 2.4 = 4.8) must beat a heavier lone
+	//    4-char overlapping fragment (4 * 0.8 = 3.2) inside the same window.
+	win := []Fragment{
+		{Term: 0, TermFrom: 0, Pos: 0, Len: 3, Weight: 3, Split: true},
+		{Term: 0, TermFrom: 3, Pos: 3, Len: 3, Weight: 3, Split: true},
+		{Term: 0, TermFrom: 1, Pos: 20, Len: 4, Weight: 4, Split: true},
+	}
+	pairHits := ScoreWindows(win, []string{"六个字查询词"}, idfOne)
+	if len(pairHits) != 1 || math.Abs(pairHits[0].Score-0.80) > 1e-9 {
+		t.Fatalf("disjoint pair window = %+v, want score 0.80", pairHits)
+	}
+}
+
+func findFragmentsRef2D(terms []string, doc string, idf IDFFunc) []Fragment {
+	docRunes := []rune(doc)
+	if len(docRunes) == 0 || len(terms) == 0 {
+		return nil
+	}
+	var out []Fragment
+	stride := len(docRunes) + 1
+	for ti, term := range terms {
+		tr := []rune(term)
+		if len(tr) == 0 {
+			continue
+		}
+		minLen := 2
+		if len(tr) == 1 {
+			minLen = 1
+		}
+		flat := make([]int, (len(tr)+1)*stride)
+		for i := len(tr) - 1; i >= 0; i-- {
+			for j := len(docRunes) - 1; j >= 0; j-- {
+				if tr[i] == docRunes[j] {
+					flat[i*stride+j] = flat[(i+1)*stride+j+1] + 1
+				}
+			}
+		}
+		for i := 0; i < len(tr); i++ {
+			for j := 0; j < len(docRunes); j++ {
+				l := flat[i*stride+j]
+				if l < minLen || (i > 0 && j > 0 && tr[i-1] == docRunes[j-1]) {
+					continue
+				}
+				text := string(tr[i : i+l])
+				out = append(out, Fragment{
+					Term:     ti,
+					TermFrom: i,
+					Pos:      j,
+					Len:      l,
+					Weight:   float64(l) * FragmentIDF(text, idf),
+					Split:    i != 0 || l != len(tr),
+					text:     text,
+				})
+			}
+		}
+	}
+	return out
+}
+
+func canonicalSortFrags(fs []Fragment) {
+	sort.Slice(fs, func(a, b int) bool {
+		if fs[a].Term != fs[b].Term {
+			return fs[a].Term < fs[b].Term
+		}
+		if fs[a].TermFrom != fs[b].TermFrom {
+			return fs[a].TermFrom < fs[b].TermFrom
+		}
+		return fs[a].Pos < fs[b].Pos
+	})
+}
+
+func TestFindFragmentsMatchesReference2DDP(t *testing.T) {
+	idf := func(s string, n int) float64 {
+		return 1.0 + 0.3*float64(n) + 0.01*float64(len(s))
+	}
+	corpus := []struct {
+		terms []string
+		doc   string
+	}{
+		{[]string{"机器学习原理"}, "既讲机器学习也讲学习原理，最后讲机器学习原理"},
+		{[]string{"a", "banana", "ana"}, "bananabananax\x00anana"},
+		{[]string{"哈哈哈哈", "哈"}, "哈哈\x00哈哈哈哈哈"},
+		// Exceeds the 64-bigram stack fast-path to exercise the dynamic fallback too.
+		{[]string{strings.Repeat("深度学习人工智能", 12)}, "人工智能与深度学习人工智能基础"},
+	}
+
+	rng := rand.New(rand.NewSource(42))
+	alphabet := []rune{'深', '度', '学', '习', 'a', 'b', '\x00', ' '}
+	qAlpha := []rune{'深', '度', '学', '习', 'a', 'b'}
+	for range 200 {
+		nt := 1 + rng.Intn(4)
+		terms := make([]string, nt)
+		for ti := range nt {
+			tl := 1 + rng.Intn(12)
+			tb := make([]rune, tl)
+			for k := range tl {
+				tb[k] = qAlpha[rng.Intn(len(qAlpha))]
+			}
+			terms[ti] = string(tb)
+		}
+		dl := 1 + rng.Intn(120)
+		db := make([]rune, dl)
+		for k := range dl {
+			db[k] = alphabet[rng.Intn(len(alphabet))]
+		}
+		corpus = append(corpus, struct {
+			terms []string
+			doc   string
+		}{terms: terms, doc: string(db)})
+	}
+
+	for idx, tc := range corpus {
+		got := FindFragments(tc.terms, tc.doc, idf)
+		want := findFragmentsRef2D(tc.terms, tc.doc, idf)
+		canonicalSortFrags(got)
+		canonicalSortFrags(want)
+		if len(got) != len(want) {
+			t.Fatalf("case %d (%v on %q): len(got)=%d != len(want)=%d\ngot=%+v\nwant=%+v",
+				idx, tc.terms, tc.doc, len(got), len(want), got, want)
+		}
+		for i := range got {
+			g, w := got[i], want[i]
+			if g.Term != w.Term || g.TermFrom != w.TermFrom || g.Pos != w.Pos ||
+				g.Len != w.Len || g.Split != w.Split || g.text != w.text ||
+				math.Abs(g.Weight-w.Weight) > 1e-9 {
+				t.Fatalf("case %d mismatch at %d: got=%+v want=%+v", idx, i, g, w)
+			}
+		}
 	}
 }

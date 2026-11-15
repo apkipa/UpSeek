@@ -12,6 +12,7 @@ import (
 	"github.com/blevesearch/bleve/v2/analysis"
 	"github.com/blevesearch/bleve/v2/mapping"
 	"github.com/blevesearch/bleve/v2/registry"
+	indexapi "github.com/blevesearch/bleve_index_api"
 )
 
 // runeAnalyzer adapts the tokenizer to Bleve's Analyzer interface.
@@ -29,14 +30,22 @@ type RuneNGramTokenizer struct{ N int }
 func (t *RuneNGramTokenizer) Tokenize(input []byte) analysis.TokenStream {
 	runes := bytes.Runes(input)
 	stream := make(analysis.TokenStream, 0, len(runes))
-	for i := 0; i+t.N <= len(runes); i++ {
-		stream = append(stream, &analysis.Token{
-			Term:     []byte(string(runes[i : i+t.N])),
-			Start:    i,
-			End:      i + t.N,
-			Position: i + 1,
-			Type:     analysis.Ideographic,
-		})
+	runStart := 0
+	for idx, r := range runes {
+		if r == 0 {
+			runStart = idx + 1
+			continue
+		}
+		if idx-runStart+1 >= t.N {
+			start := idx + 1 - t.N
+			stream = append(stream, &analysis.Token{
+				Term:     []byte(string(runes[start : idx+1])),
+				Start:    start,
+				End:      idx + 1,
+				Position: start + 1,
+				Type:     analysis.Ideographic,
+			})
+		}
 	}
 	return stream
 }
@@ -69,6 +78,7 @@ func registerAnalyzers() {
 
 func buildMapping() *mapping.IndexMappingImpl {
 	im := bleve.NewIndexMapping()
+	im.ScoringModel = indexapi.BM25Scoring
 
 	kw := bleve.NewKeywordFieldMapping()
 	kw.Store = false
@@ -86,16 +96,26 @@ func buildMapping() *mapping.IndexMappingImpl {
 	dm.AddFieldMappingsAt("creator_id", num)
 	dm.AddFieldMappingsAt("pub_ts", num)
 
+	// Shared BM25 coarse-recall & DF fields (no term vectors stored for long transcripts).
 	for n := 1; n <= 3; n++ {
 		f := bleve.NewTextFieldMapping()
 		f.Analyzer = fmt.Sprintf("rune%d", n)
 		f.Store = false
-		f.IncludeTermVectors = true
+		f.IncludeTermVectors = false
 		f.IncludeInAll = false
-		// Doc values are the reverse map used for sorting and faceting; nothing
-		// sorts on an n-gram field.
 		f.DocValues = false
 		dm.AddFieldMappingsAt(fmt.Sprintf("g%d", n), f)
+	}
+	// Positional 2/3-gram fields populated exclusively on short {id}:meta documents
+	// so RecallMetaFiltered can run exact contiguous substring PhraseQuery.
+	for n := 2; n <= 3; n++ {
+		mf := bleve.NewTextFieldMapping()
+		mf.Analyzer = fmt.Sprintf("rune%d", n)
+		mf.Store = false
+		mf.IncludeTermVectors = true
+		mf.IncludeInAll = false
+		mf.DocValues = false
+		dm.AddFieldMappingsAt(fmt.Sprintf("mg%d", n), mf)
 	}
 	im.DefaultMapping = dm
 	return im
@@ -164,6 +184,8 @@ func UpsertMeta(index bleve.Index, videoID uint64, parts []string, meta Meta) er
 		"g1":         parts,
 		"g2":         parts,
 		"g3":         parts,
+		"mg2":        parts,
+		"mg3":        parts,
 	})
 }
 

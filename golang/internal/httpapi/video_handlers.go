@@ -18,6 +18,7 @@ import (
 	"upseek/internal/db"
 	"upseek/internal/orchestrator"
 	"upseek/internal/providers"
+	"upseek/internal/search"
 	"upseek/internal/tasks"
 )
 
@@ -102,29 +103,7 @@ func (s *Server) listCreators(c *gin.Context) {
 		size = 20
 	}
 	q := strings.TrimSpace(c.Query("q"))
-	where := ""
-	args := make([]any, 0, 2)
-	if q != "" {
-		where = " WHERE c.name LIKE ? OR c.platform_uid LIKE ?"
-		args = append(args, "%"+q+"%", "%"+q+"%")
-	}
-
-	var total int
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM creator c"+where, args...).Scan(&total); err != nil {
-		fail(c, http.StatusInternalServerError, "db_error")
-		return
-	}
-	maxPage := 1
-	if total > 0 {
-		maxPage = (total + size - 1) / size
-	}
-	if page < 1 {
-		page = 1
-	}
-	if page > maxPage {
-		page = maxPage
-	}
-	offset := (page - 1) * size
+	platform := strings.TrimSpace(c.Query("platform"))
 
 	var videoTotal int
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM video_item").Scan(&videoTotal); err != nil {
@@ -151,6 +130,79 @@ func (s *Server) listCreators(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
+
+	if q != "" && s.search != nil {
+		matched, total, serr := s.search.SearchCreators(ctx, q, platform, page, size)
+		if serr != nil {
+			fail(c, http.StatusInternalServerError, "search_error")
+			return
+		}
+		maxPage := 1
+		if total > 0 {
+			maxPage = (total + size - 1) / size
+		}
+		if page < 1 {
+			page = 1
+		}
+		if page > maxPage {
+			page = maxPage
+		}
+		items := make([]creatorView, 0, len(matched))
+		for _, m := range matched {
+			items = append(items, creatorView{
+				ID:          m.ID,
+				Platform:    m.Platform,
+				PlatformUID: m.PlatformUID,
+				Name:        m.Name,
+				AvatarHash:  m.AvatarHash,
+				SpaceURL:    m.SpaceURL,
+				VideoCount:  m.VideoCount,
+			})
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"items":       items,
+			"total":       total,
+			"page":        page,
+			"size":        size,
+			"video_total": videoTotal,
+			"platforms":   platforms,
+		})
+		return
+	}
+
+	var (
+		clauses []string
+		args    []any
+	)
+	if q != "" {
+		clauses = append(clauses, "(c.name LIKE ? OR c.platform_uid LIKE ?)")
+		args = append(args, "%"+q+"%", "%"+q+"%")
+	}
+	if platform != "" {
+		clauses = append(clauses, "c.platform = ?")
+		args = append(args, platform)
+	}
+	where := ""
+	if len(clauses) > 0 {
+		where = " WHERE " + strings.Join(clauses, " AND ")
+	}
+
+	var total int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM creator c"+where, args...).Scan(&total); err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+	maxPage := 1
+	if total > 0 {
+		maxPage = (total + size - 1) / size
+	}
+	if page < 1 {
+		page = 1
+	}
+	if page > maxPage {
+		page = maxPage
+	}
+	offset := (page - 1) * size
 
 	rows, err := s.db.QueryContext(ctx,
 		"SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_hash, c.space_url, COUNT(v.id) "+
@@ -270,37 +322,58 @@ func (s *Server) listVideos(c *gin.Context) {
 		}
 	}
 
+	q := strings.TrimSpace(c.Query("q"))
+	platform := strings.TrimSpace(c.Query("platform"))
+	from := int64Query(c, "from_unix")
+	to := int64Query(c, "to_unix")
+
 	where := make([]string, 0, 4)
 	args := make([]any, 0, 6)
 	if creatorID != 0 {
 		where = append(where, "v.creator_id = ?")
 		args = append(args, creatorID)
 	}
-	if q := strings.TrimSpace(c.Query("q")); q != "" {
-		ids, err := s.search.RecallMeta(ctx, s.search.SplitMetaTerms(q))
+	if q != "" {
+		var mf search.Filters
+		if creatorID != 0 {
+			cid := creatorID
+			mf.CreatorID = &cid
+		}
+		if platform != "" {
+			mf.Platform = platform
+		}
+		if from > 0 {
+			fUnix := from
+			mf.FromUnix = &fUnix
+		}
+		if to > 0 {
+			tUnix := to
+			mf.ToUnix = &tUnix
+		}
+		ids, err := s.search.RecallMetaFiltered(ctx, s.search.SplitMetaTerms(q), mf)
 		if err != nil {
 			fail(c, http.StatusInternalServerError, "search_error")
 			return
 		}
 		if len(ids) == 0 {
-			where = append(where, "1 = 0")
-		} else {
-			ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-			where = append(where, "v.id IN ("+ph+")")
-			for _, id := range ids {
-				args = append(args, id)
-			}
+			c.JSON(http.StatusOK, gin.H{"items": []videoView{}, "total": 0, "page": page, "size": size})
+			return
+		}
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+		where = append(where, "v.id IN ("+ph+")")
+		for _, id := range ids {
+			args = append(args, id)
 		}
 	}
-	if platform := strings.TrimSpace(c.Query("platform")); platform != "" {
+	if platform != "" {
 		where = append(where, "c.platform = ?")
 		args = append(args, platform)
 	}
-	if from := int64Query(c, "from_unix"); from > 0 {
+	if from > 0 {
 		where = append(where, "v.pub_time >= FROM_UNIXTIME(?)")
 		args = append(args, from)
 	}
-	if to := int64Query(c, "to_unix"); to > 0 {
+	if to > 0 {
 		where = append(where, "v.pub_time <= FROM_UNIXTIME(?)")
 		args = append(args, to)
 	}
@@ -324,6 +397,12 @@ func (s *Server) listVideos(c *gin.Context) {
 		whereSQL = " WHERE " + strings.Join(where, " AND ")
 	}
 
+	sortParam := strings.TrimSpace(c.Query("sort"))
+	if q != "" && (sortParam == "" || sortParam == "relevance") {
+		s.listVideosByRelevance(c, ctx, q, whereSQL, args, page, size, offset)
+		return
+	}
+
 	var total int
 	if err := s.db.QueryRowContext(ctx,
 		"SELECT COUNT(*)"+db.VideoJoinLeft+whereSQL, args...).Scan(&total); err != nil {
@@ -332,7 +411,7 @@ func (s *Server) listVideos(c *gin.Context) {
 	}
 
 	order := "v.id DESC"
-	switch c.Query("sort") {
+	switch sortParam {
 	case "oldest":
 		order = "v.id ASC"
 	case "updated":
@@ -367,6 +446,96 @@ func (s *Server) listVideos(c *gin.Context) {
 	if err := rows.Err(); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
+	}
+	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
+}
+
+func (s *Server) listVideosByRelevance(
+	c *gin.Context,
+	ctx context.Context,
+	q, whereSQL string,
+	args []any,
+	page, size int,
+	offset int64,
+) {
+	mrows, err := s.db.QueryContext(ctx,
+		"SELECT v.id, v.title, v.part_title, v.tags_json, v.source_url"+db.VideoJoinLeft+whereSQL,
+		args...)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+	var cands []search.MetaCandidate
+	for mrows.Next() {
+		var (
+			mc       search.MetaCandidate
+			tagsJSON []byte
+		)
+		if err := mrows.Scan(&mc.ID, &mc.Title, &mc.PartTitle, &tagsJSON, &mc.SourceURL); err != nil {
+			_ = mrows.Close()
+			fail(c, http.StatusInternalServerError, "db_error")
+			return
+		}
+		if len(tagsJSON) > 0 {
+			_ = json.Unmarshal(tagsJSON, &mc.Tags)
+		}
+		cands = append(cands, mc)
+	}
+	if err := mrows.Err(); err != nil {
+		_ = mrows.Close()
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+	_ = mrows.Close()
+
+	total := len(cands)
+	if total == 0 || offset >= int64(total) {
+		c.JSON(http.StatusOK, gin.H{"items": []videoView{}, "total": total, "page": page, "size": size})
+		return
+	}
+
+	rankedIDs := s.search.RankMetaCandidates(ctx, q, cands)
+	end := int(offset) + size
+	if end > total {
+		end = total
+	}
+	pageIDs := rankedIDs[int(offset):end]
+
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(pageIDs)), ",")
+	pageArgs := make([]any, len(pageIDs))
+	for i, id := range pageIDs {
+		pageArgs[i] = id
+	}
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT "+videoColumns+db.VideoJoinLeft+" WHERE v.id IN ("+ph+")",
+		pageArgs...)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+	defer func() { _ = rows.Close() }()
+
+	active, aerr := providers.LoadVisual(ctx, s.cfg)
+	byID := make(map[uint64]videoView, len(pageIDs))
+	for rows.Next() {
+		v, err := scanVideo(rows)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, "db_error")
+			return
+		}
+		v.VisualState = computeVisualState(ctx, s.cfg, v.VisualStatus, v.VisualModel, active.Space, aerr == nil)
+		byID[v.ID] = v
+	}
+	if err := rows.Err(); err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+
+	items := make([]videoView, 0, len(pageIDs))
+	for _, id := range pageIDs {
+		if v, ok := byID[id]; ok {
+			items = append(items, v)
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
 }

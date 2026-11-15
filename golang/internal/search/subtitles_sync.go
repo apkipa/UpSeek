@@ -15,16 +15,15 @@ import (
 	"upseek/internal/subtitle"
 )
 
-// IndexSubtitles synchronizes one video's CC and ASR positional n-gram
-// documents in Bleve from its CAS hashes, invalidates Redis SubtitleDoc caches,
-// and stamps norm_version when at least one track has a settled verdict
-// (DESIGN_v2 §3.2, §4.2.3).
+// IndexSubtitles synchronizes one video's CC and ASR n-gram documents in Bleve
+// from its CAS hashes and stamps norm_version when at least one track has a
+// settled verdict (DESIGN_v2 §3.2, §4.2.3).
 func IndexSubtitles(
 	ctx context.Context,
 	idx bleve.Index,
 	database *sql.DB,
 	bl *blob.Client,
-	cache *redis.Client,
+	_ *redis.Client,
 	videoID uint64,
 	normVersion int,
 ) error {
@@ -94,12 +93,6 @@ func IndexSubtitles(
 	meta := Meta{CreatorID: creatorID, Platform: platform, PubTS: pubTS}
 	if err := BatchUpdate(idx, videoID, docs, removeTracks, meta); err != nil {
 		return fmt.Errorf("IndexSubtitles bleve %d: %w", videoID, err)
-	}
-
-	if cache != nil {
-		for _, track := range []string{"cc", "asr"} {
-			_ = cache.Del(ctx, fmt.Sprintf("upseek:subdoc:%d:%s", videoID, track)).Err()
-		}
 	}
 
 	if ccStatus == "READY" || asrStatus == "READY" || (ccStatus != "PENDING" && asrStatus != "PENDING") {

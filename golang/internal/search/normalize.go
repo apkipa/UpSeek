@@ -43,17 +43,6 @@ var tsMap = func() map[rune]rune {
 // NFKC, case folding, traditional to simplified, curly quotes to straight, and
 // punctuation that counts as whitespace.
 func Normalize(s string) string {
-	out, _ := normalizeMasked(s)
-	return out
-}
-
-// NormalizeWithCase also reports one '0'/'1' byte per normalized rune, marking
-// the characters that were uppercase before case folding (SubtitleDoc CaseMask).
-func NormalizeWithCase(s string) (string, string) {
-	return normalizeMasked(s)
-}
-
-func normalizeMasked(s string) (string, string) {
 	// Curly quotes become straight quotes first; only then are straight quotes
 	// treated as pause punctuation when adjacent to CJK (§5.1).
 	runes := []rune(s)
@@ -78,12 +67,7 @@ func normalizeMasked(s string) (string, string) {
 	s = norm.NFKC.String(string(spaced))
 
 	out := make([]rune, 0, len(s))
-	mask := make([]byte, 0, len(s))
 	for _, r := range s {
-		up := byte('0')
-		if unicode.IsUpper(r) {
-			up = '1'
-		}
 		r = unicode.ToLower(r)
 		if m, ok := tsMap[r]; ok {
 			r = m
@@ -95,17 +79,14 @@ func normalizeMasked(s string) (string, string) {
 			r = '\''
 		}
 		out = append(out, r)
-		mask = append(mask, up)
 	}
 
 	// Whitespace: drop it when either neighbour is CJK, otherwise collapse to a
 	// single space (DESIGN_v2 §5.1).
 	compact := make([]rune, 0, len(out))
-	cmask := make([]byte, 0, len(mask))
 	for i, r := range out {
 		if r != ' ' {
 			compact = append(compact, r)
-			cmask = append(cmask, mask[i])
 			continue
 		}
 		prev := prevNonSpace(out, i)
@@ -120,7 +101,6 @@ func normalizeMasked(s string) (string, string) {
 			continue
 		}
 		compact = append(compact, ' ')
-		cmask = append(cmask, '0')
 	}
 	start, end := 0, len(compact)
 	for start < end && compact[start] == ' ' {
@@ -129,7 +109,7 @@ func normalizeMasked(s string) (string, string) {
 	for end > start && compact[end-1] == ' ' {
 		end--
 	}
-	return string(compact[start:end]), string(cmask[start:end])
+	return string(compact[start:end])
 }
 
 // isPunctAt turns CJK punctuation into whitespace always, and ASCII pause marks

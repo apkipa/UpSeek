@@ -14,8 +14,8 @@
 1. **双路归档索引（入库流水线自动构建）**：
    * **台词路**：拉取平台原生 CC 字幕（若有）并运行自建热词增强 ASR 转写（`MOSS-Transcribe-Diarize 0.9B`，附带片内说话人标签 `[S01]` 随字幕落库展示），双轨独立以全局 CAS（`SHA-256`）落盘内网 S3 `blobs/`，由 Master 统一构建内嵌 **Bleve 字符 1/2/3-gram 位置倒排索引**。
    * **画面路**：在单个无状态 `VISUAL` Worker 内，视频流全量解码后经 CPU 灰度像素差静帧折叠，通过 **Go 有界 Channel 背压流水线**直连 `WeMM-Embedding-2B` 批量编码为 2048 维向量，在单视频内做 Medoid-Ball 代表帧聚簇与多时间区间合并，回传 Master 原子提交至 **Qdrant 向量库**。
-2. **统一归档浏览与多模态检索**：
-   * 单一工作台整合 **`[视频条目]`**（标题、分 P、标签、源链接与 `BV / av / YouTube ID` 检索）、**`[台词片段]`** 与 **`[画面帧]`** 三个维度，按当前激活 Tab **惰性按需执行**（未切入 `[画面帧]` 或未附图时绝不触发昂贵的视觉向量推理），支持在全库、指定创作者/平台/时间范围或**单期视频内部**精确定位 `[start_sec, end_sec]` 时间区间并一键跳转源站对应秒数。
+2. **统一归档浏览、综合混排与三级多模态检索**：
+   * 单一工作台（`/library`）采用**「浏览态 ↔ 搜索结果态」同页原位切换**：未输入查询词且未附图时为馆藏浏览态（底线 Tab 仅展示 **`[视频]` · `[创作者]`**）；提交文本查询后切换为搜索结果态（**`[综合]` · `[视频]` · `[台词]` · `[画面帧]` · `[创作者]`**），默认落入 **`[综合]`** 执行纯 CPU 字面异构混排（创作者卡片 + 按视频归并的标题/标签/台词时间窗命中，零视觉向量推理开销），`[画面帧]` 严格在附图或用户显式切入时按需触发 `WeMM` 向量推理；同时形成**「全库 → 单创作者主页 → 单期视频详情」**一致的三级空间检索并支持一键跳转源站对应秒数。
 3. **按需触发的 AI 结构化导读（On-Demand Summary）**：
    * 在视频详情页按需（或可选随入库管线末位自动）调用 LLM，结合 ASR 与 CC 双轨字幕、视频简介及封面图（Base64 Data URI 推送），一次性生成全片摘要（`overall_summary`）与可跳转章节时间轴（`chapters`）（说话人角色实名映射 `speaker_map` 与跨片说话人识别为 **TODO**）。
 
@@ -30,18 +30,21 @@
 
 前端（`frontend/`，`Vue 3 + TypeScript + Vite + Tailwind CSS 4 + shadcn-vue`）以“创作者与视频归档库”为单一主体工作台，消除“元数据检索”与“内容片段检索”的入口割裂。桌面侧边栏可折叠为 72px 纯图标轨道，折叠状态记忆在浏览器本地；≤760px 时改为顶部横向导航并隐藏折叠按钮。
 
-#### 视图一：统一归档与检索工作台（`/library`，默认主视图）、创作者详情与视频详情
-1. **单搜索栏、惰性三维 Tab 与统一筛选抽屉**：
-   * **单一检索入口与 URL 状态同步**：顶部通栏搜索框支持输入关键词（标题、分 P、标签、`BV / av / YouTube ID`、源链接、台词或画面描述），同时支持点击图标或 `Ctrl+V` 粘贴截图挂载**紧凑缩略图胶囊**（默认整图直搜，仅在用户主动点击胶囊上的「裁剪」按钮时弹出独立 `<canvas>` 框选弹窗抠取局部，避免巨幅内联画布挤压首屏与拖拽误触）；查询词、当前维度 Tab 与筛选条件实时同步至路由 Query（不设本地常驻历史胶囊条）。
-   * **按激活 Tab 惰性执行（零冗余推理开销）**：提供 **`[视频条目]` · `[台词片段]` · `[画面帧]`** 三个结果维度 Tab。未提交检索时为全库分页浏览态；回车提交检索时**仅请求当前激活的单个 Tab**（同查询条件跨 Tab 切换优先复用前端内存结果；除非用户主动切到 `[画面帧]` 或挂载了查询图片，否则绝不调用视觉 Embedding 推理）。
-   * **统一筛选抽屉（默认不占版面）**：右侧浮出抽屉集中承载创作者（按名称/UID 检索、分页、展示头像并支持直达创作者站内主页）、平台、发布时间起止日，以及按当前维度自适应的专有条件（`[视频条目]` 展示任务状态与排序；`[台词片段]` 展示 `全部 / 仅 CC / 仅 ASR` 轨道过滤；不重复放置关键词框）。
-2. **三类结果呈现与时间轴热力交互**：
-   * **`[视频条目]`**：展示封面、创作者、时长、入库方式及五轨显式状态徽标（`CC` / `ASR` / `台词索引` / `画面索引` / `AI 导读`）。
-   * **`[台词片段]`**：按视频归组展示时间窗、真实轨来源（`[ASR · S01]` 或 `[CC]`，不做跨轨缝合）、得分与前后 $\le 80$ 字高亮 Snippet，点击时间窗直达原片对应秒数。
+#### 视图一：统一归档与检索工作台（`/library`，默认主视图）、创作者空间与视频详情
+1. **单行通栏搜索框、「浏览态 ↔ 搜索态」原位切换与精简筛选抽屉**：
+   * **单一检索入口与 URL 状态同步**：顶部单行通栏搜索框支持输入关键词（标题、分 P、标签、`BV / av / YouTube ID`、源链接、台词、创作者名称/UID 或画面描述），框内右侧内嵌清空按钮、按图搜帧图标（同时支持 `Ctrl+V` 粘贴截图）与回车提交按钮；附图后在搜索栏下方渲染**紧凑缩略图胶囊**（默认整图直搜，仅在用户主动点击「裁剪」时弹出独立 `<canvas>` 框选弹窗抠取局部）；查询词、当前视图/模式与筛选条件同步至路由 Query（提交新检索走 `router.push` 以便浏览器后退键退回浏览态）。
+   * **浏览态与搜索结果态同页原位切换（零冗余推理开销）**：
+     * **浏览态**（无文本查询 `q` 且未附图）：底线式 Underline Tabs 仅呈现 **`[视频]` · `[创作者]`** 两个实体馆藏视图（右侧低调显示当前总数，不展示无意义的检索空壳页）；
+     * **搜索结果态**（提交文本 `q` 或附图）：底线式 Tabs 切换为 **`[综合]` · `[视频]` · `[台词]` · `[画面帧]` · `[创作者]`**（带细分命中计数角标）。文本回车默认落入 **`[综合]`**（单次请求 `POST /api/v1/search/all` 返回纯 CPU 字面异构混排与细分计数，绝不自动调用视觉 Embedding 推理）；附图直达 **`[画面帧]`**；纯文本搜画面通过主动切入 `[画面帧]` Tab 或点击 `[综合]` 底部的语义搜帧引导按需触发。
+   * **精简筛选抽屉（默认不占版面，不与创作者维度重复）**：右侧浮出抽屉仅承载平台、发布时间起止日，以及按当前维度自适应的内容条件（`[视频]` 展示任务状态与排序；`[台词]` 展示 `全部 / 仅 CC / 仅 ASR` 轨道过滤；`[创作者]` 下隐藏筛选入口；移除抽屉内重复的创作者子列表，单创作者检索统一收口至创作者主页）。
+2. **四类结果呈现与时间轴热力交互**：
+   * **`[综合]`（异构混排流）**：高相关创作者卡片（展示头像、平台/UID 与归档数，点击进入创作者主页）与按 `video_item_id` 去重归并的视频异构卡片（同时呈现视频元数据状态徽标与前 `3` 条高亮台词跳转时间窗）按统一相关度同流展示。
+   * **`[视频]`**：展示封面、可点击创作者名称、时长、入库方式及五轨显式状态徽标（`CC` / `ASR` / `台词索引` / `画面索引` / `AI 导读`）。
+   * **`[台词]`**：按视频归组展示时间窗、真实轨来源（`[ASR · S01]` 或 `[CC]`，不做跨轨缝合）、得分与前后 $\le 80$ 字高亮 Snippet，点击时间窗直达原片对应秒数，点击创作者名直达创作者主页。
    * **`[画面帧]`（水平时间轴热力条 + 明细抽屉）**：按视频归组保持紧凑定高卡片，卡片内渲染 `[00:00 ── duration_sec]` **水平时间轴热力条**，将命中簇的所有 `intervals` 映射为按相对得分着色的热力峰块（高分真命中醒目突起、低分伴随帧自然退化为浅淡底纹，滑动悬浮显示时间与得分、点击区段直接跳回原片对应秒数），辅以「最佳命中」快捷跳转与按需滑出的「命中明细」抽屉查看完整帧簇列表。
-3. **创作者详情页与视频归档详情页**：
-   * **创作者详情页**（`/library/creator/{id}`）：展示创作者头像（基于 `avatar_hash` 强缓存读取）、平台与 `platform_uid`、`space_url` 外链、归档视频数/总时长/最近归档时间及五轨覆盖计数，下方分页列出该创作者的归档视频；返回时完整保留原工作台 Tab、检索结果与滚动位置。
-   * **视频归档详情页**（`/library/video/{id}`）：展示视频标题、封面、创作者、时长 `duration_sec`、外部源链接 `source_url`（**TODO**：对已有条目补传替换本地媒体文件本期不实现）；按需触发并展示带 `{src_cc_hash, src_asr_hash}` 内容血缘校验的 AI 章节导读；支持在当前单视频内部检索台词或检索画面（含片内时间轴热力条）。
+3. **创作者空间主页与视频归档详情页（三级空间检索对齐）**：
+   * **创作者空间页**（`/library/creator/{id}`）：顶部展示创作者头像（基于 `avatar_hash` 强缓存读取）、平台与 `platform_uid`、`space_url` 外链、归档视频数/总时长/最近归档时间及五轨覆盖计数；下方配备该创作者专属搜索栏（支持关键词与按图搜帧），未搜索时分页浏览该创作者归档视频，提交搜索后原位切换为限定 `creator_id` 的 **`[综合]` · `[视频]` · `[台词]` · `[画面帧]`** 四维检索；返回时完整保留原工作台状态与滚动位置（旧 `/library?creator_id={id}` 链接自动导向该主页）。
+   * **视频归档详情页**（`/library/video/{id}`）：展示视频标题、封面、可点击创作者名、时长 `duration_sec`、外部源链接 `source_url`（**TODO**：对已有条目补传替换本地媒体文件本期不实现）；按需触发并展示带 `{src_cc_hash, src_asr_hash}` 内容血缘校验的 AI 章节导读；支持在当前单视频内部检索台词或检索画面（含片内时间轴热力条）。
 
 #### 视图二：新建归档页面（Ingest UX，`/new`）
 1. **平铺媒体快照定位**：`video_item` 每一行代表**一次具体的视听流归档快照**（字幕时间轴、代表帧秒数与章节导读均强绑定于该物理媒体流的时间轴），不做单条目多版本切换，亦不将平台私有的分 P 流标识（如 B 站 `cid`）泄露为主表强唯一约束。
@@ -116,7 +119,7 @@
    * `extractor.bilibili`：`{"sessdata": "..."}`（可留空；未配置或疑似失效时 `cc_status` 保持 `'PENDING'` 或保留已有 `'READY'` 状态，不报错）；
    * `summary.auto`：`{"enabled": false}`（建档时是否自动将 `SUMMARY` 烘焙为入库 DAG 末位节点）；
    * `task.retention`：`{"done_days": 30, "failed_days": 90}`（全终态历史任务组自动清理周期）；
-   * `search.subtitle.m`（默认 `2000`）、`search.visual.k`（默认 `1000`）、`ratelimit.{login,search,ingest,summary}`。
+   * `search.subtitle.candidates`（默认 `300`，范围 `50 ~ 5000`）、`search.subtitle.m`（默认 `2000`）、`search.visual.k`（默认 `1000`）、`ratelimit.{login,search,ingest,summary}`。
 
 ### 2.4 启动配置 `config.yaml`
 
@@ -241,8 +244,9 @@
 2. **长音频（`> 600s`）本地切分与 `multipart/form-data` 二进制直传**：
    * 音频 `≤ 600s` 直接将纯音轨文件以 `multipart/form-data` 流式 POST 至 `/v1/asr/transcriptions`；
    * 音频 `> 600s` 时，按固定片长 `540s`（9 分钟）+ 重叠 `10s` 在 Worker 本地临时目录无损 Stream Copy 切分（毫秒级完成），逐片直接 HTTP POST 二进制音频流至推理端，说话人标签加片序号前缀（`S01@0`），在 10 秒重叠窗内按最邻近句界 + 保守前后缀 LCS 去重合并。
-3. **Master 内联 Bleve 索引与 `SubtitleDoc` 锚点缓存**：
-   * Master 在 `FETCH`（CC 变化）与 `ASR` 收尾时，直接读取 `blobs/` 字幕 JSON 构建 `"{video_item_id}:cc"` / `"{video_item_id}:asr"` 位置倒排文档写入 `./data/bleve/subtitles_v{CurrentNormVersion}.bleve`，并删除 `redis-cache` 中的 `upseek:subdoc:{video_item_id}:{track}`。进程启动时由 Master 后台协程 `SyncSubtitles` 静默补齐任何 `norm_version != CurrentNormVersion` 的历史条目。
+3. **Master 内联 Bleve 索引与 `SubtitleDoc` 轻量序列缓存**：
+   * `BuildDoc` 先对输入字幕段按 `StartMs` 稳定排序；拼接相邻非空段时，若静音间隔 `dt = StartMs - prevEndMs > 2000ms`（2.0 秒），按语速折算写入 `min(gapMax+1, max(1, dt/250ms))` 个 `\x00` 虚拟间距符（2~5s 停顿自然衰减邻近分，`> 5s` 长静音自动超过 `gapMax=20` 断开时间窗）；若两个非空说话人标签 `Spk` 切换则写入单字节 `\x00` 阻断跨人假词粘连（同人且间隔 $\le 2.0\text{s}$ 时 CJK 相邻无缝贴合以保留硬断行跨句词，纯拉丁/数字相邻插入单空格）。
+   * Master 在 `FETCH`（CC 变化）与 `ASR` 收尾时，构建 `"{video_item_id}:cc"` / `"{video_item_id}:asr"` 写入 `./data/bleve/subtitles_v{CurrentNormVersion}.bleve`（启用 `ScoringModel = "bm25"` 词频饱和；字幕轨 `g1 / g2 / g3` 均关闭 `IncludeTermVectors` 避免长文本位置向量膨胀，仅 `{id}:meta` 额外写入带位置向量的 `mg2 / mg3` 供精确子串短语过滤）。`redis-cache` 中的轻量归一化序列 `upseek:subseq:v{CurrentNormVersion}:{sha256_hex}`（直存纯 UTF-8 文本）与完整锚点文档 `upseek:subdoc:v{CurrentNormVersion}:{sha256_hex}` 均按归一化版本与 CAS 摘要不可变寻址，内容变更或版本升级天然穿透缓存，无需主动 `DEL` 失效。进程启动时由 `SyncSubtitles` / `SyncMeta` 静默补齐任何 `norm_version != CurrentNormVersion` 的历史条目。
 
 ---
 
@@ -266,18 +270,24 @@
 
 ## 5. 多模态检索与打分机制
 
-### 5.1 字幕检索：字符 n-gram 位置索引与连续子串统一打分
-* 查询串按空白切分为词项 $Q = [w_1, \dots, w_K]$，经 NFKC、小写折叠、OpenCC 单字繁转简与标点归一化后，在 Bleve `g1 / g2 / g3`（自定义 `RuneNGramTokenizer` 保留精确码点 `Position`）粗召回候选字幕轨文档；
-* 在 `SubtitleDoc.NormSeq` 中提取极大连续公共子串，按稀有度权重 $w(f) = |f| \cdot \text{IDF}(f)$ 与窗口内间距衰减公式计算 `hit.score` $\in (0, 1]$，经 `Anchors` 二分还原 `[start_sec, end_sec]` 与 $\le 80$ 字高亮 `snippet`。
+### 5.1 字幕检索：字符 n-gram BM25 分组粗召回与连续子串统一打分
+* 查询串按空白切分为词项 $Q = [w_1, \dots, w_K]$，经 NFKC、小写折叠、OpenCC 单字繁转简与标点归一化后，在 Bleve `g1 / g2 / g3`（开启 `BM25` 词频饱和，不存储字幕位置向量）执行**按查询词分组归一化**的粗召回（每个词项内部由高权重 `g3` 交集与低权重 `g2` 并集组成，并按子句数归一权重防止长修饰词淹没短核心词，取 Top-`C` 候选字幕轨，`C = search.subtitle.candidates`，默认 `300`）；
+* 算分阶段直接通过 `redis-cache` 单次 `MGet` 批量读取不可变键 `upseek:subseq:v{CurrentNormVersion}:{sha256_hex}` 中的纯文本 `NormSeq`（避免 JSON 反序列化全量 `Segments`，不维护进程内可变缓存），以基于查询首双字哈希索引的单趟线性扫描（与二维 LCP 动态规划表严格数学等价，零大矩阵分配）提取极大连续公共子串；窗口聚类（`gapMax = 20`）对主锚点与次片段统一施加词内断裂系数 `splitAlpha = 0.8` 并在窗口片段数 $\le 64$ 时枚举全部锚点配合加权区间调度计算 `hit.score` $\in (0, 1]$；截断 `Top-M`（`search.subtitle.m`，默认 `2000`）后再按需 `MGet` 入选字幕哈希对应的 `upseek:subdoc:v{CurrentNormVersion}:{sha256_hex}` 二分还原 `[start_sec, end_sec]` 与 $\le 80$ 字高亮 `snippet`（CJK 相邻段不插入多余空格）。
 
 ### 5.2 画面检索：无绝对阈值截断的 Top-K 召回与时间轴热力归组
 * 支持纯文本、纯图/裁剪子图、图文融合三种输入形态，查询向量缓存在 `redis-cache`（`upseek:emb:q:{ver}:{space}:{digest}`，配合 `singleflight`）；
 * **不下推 `score_threshold`、不设全局 `min_score` 绝对阈值**（实测依据见 `docs/plans/EXPERIMENTS_VISUAL.md`：图搜帧真命中余弦集中在 `0.53 ~ 0.77`、跨模态纯文搜帧与不同纹理场景存在显著余弦分布漂移，叠加 `turbo8` 量化近似误差及同创作者重复布景的平顶分布，全局固定阈值或断崖拒识必然导致已归档内容误判为 0 结果）；
 * 调用 Qdrant `/points/query`（下推 `video_item_id / creator_id / platform / pub_ts` 过滤，取 Top-K 候选点 `limit = search.visual.k`，默认 `1000`）；**由于 Master 在收尾与下架时严格保证 Qdrant 内每个视频仅有唯一当前有效点集，检索端无需回表核对版本代次**，直接按 `video_item_id` 原样归组全部命中簇（不丢弃片内低分伴随簇，交由前端时间轴热力条作为背景参照）并缓存至 `redis-cache`，当前分页的 20 条视频查一次 MySQL 补齐标题、`duration_sec`、`cover_hash` 与 `source_url` 元数据。
 
-### 5.3 结果归组、分页与 `meta` 多维关键词召回
-* 「台词片段」与「画面帧」均按 `video.score = max(hit.score)` 降序归组缓存前 `1,000` 条视频（TTL `5m`），每页 `20` 条切片分页；
-* 「视频条目」`q` 参数复用 Bleve `{video_item_id}:meta` 多值 `g1/g2/g3` 文档统一召回标题、分 P 标题、标签、`source_url` 以及 `Extractor.SearchTokens(source_url)`（离线索引 `BV ↔ av` 双形态词元与 YouTube ID；查询串中若含带追踪参数的平台 URL 亦自动提取核心 ID 词元匹配）。
+### 5.3 结果归组、分页、`meta` 召回与「综合」异构混排计分
+* 「台词片段」、「画面帧」与「综合」结果缓存（TTL `5m`）均将当前生效的候选规模参数（`candidates / m / k`）纳入缓存键，确保管理面调参即时穿透缓存；台词与画面帧按 `video.score = max(hit.score)` 降序归组，每页 `20` 条切片分页；
+* 「视频条目」`q` 参数复用 Bleve `{video_item_id}:meta`（共享 `g1/g2/g3` 文档频率词典，并在专用位置字段 `mg2/mg3` 上执行 `Score = "none"` 的精确短语交集召回）统一召回标题、分 P 标题、标签、`source_url` 以及 `Extractor.SearchTokens(source_url)`（离线索引 `BV ↔ av` 双形态词元与 YouTube ID；查询串中若含带追踪参数的平台 URL 亦自动提取核心 ID 词元匹配；不索引 `creator.name` 以保持内容召回纯粹性）；携带 `q` 且未显式指定时间/标题排序（`sort = ""` 或 `"relevance"`）时，默认按下方固有元数据通道（$C_{\text{id}}, C_{\text{title}}, C_{\text{tags}}$）相关性降序排列；
+* **「综合」异构混排与 `DisjunctionMax` 统一计分（`POST /api/v1/search/all`，零视觉推理开销）**：
+  * **平滑 IDF 与短字段无断窗打分**：语料库 IDF 采用平滑正数下界 $\text{IDF}(g) = \ln(1 + \frac{N + 1}{\text{df}(g) + 1})$（空索引时避免除零退化）；标题、标签与创作者名称等短结构化属性复用 `FindFragments` 与查询字符区间不重叠动态规划计算覆盖分 $S \in [0, 1]$，不套用长逐字稿专用的 `gapMax = 20` 断句截断；
+  * **各按自身固有字段计分**：
+    * **创作者项**（未限定 `creator_id` 且实体匹配度 $S_{\text{raw}} = F_1(R_q, P_e) \ge 0.5$ 时准入，其中 $R_q$ 为查询覆盖度、$P_e$ 为名称码点覆盖占比，防止短通用词命中长频道名误入综合流）：按名称/UID 完全匹配 `1.40`、名称前缀匹配 `1.25`、子串匹配 `1.05` 乘以 $S_{\text{raw}}$ 定分；
+    * **视频项**（合并 `{id}:meta` 与字幕召回候选，不掺杂 `creator.name`）：以带权通道 $C_{\text{id}} = 1.50 \cdot \mathbb{I}_{\text{id}}$、$C_{\text{title}} = 1.15 \cdot S_{\text{title}}$、$C_{\text{sub}} = 1.00 \cdot (S_{\text{sub}} + \min(0.06, 0.02 \ln N_{\text{hits}}))$、$C_{\text{tags}} = 0.85 \cdot S_{\text{tags}}$ 经 $S_{\text{video}} = \max_c C_c + 0.20 \sum_{c \neq c^*} C_c$ 合成，卡片附带视频状态元数据及前 `3` 条高亮台词时间窗；
+  * 混排结果集缓存至 `redis-cache`（TTL `5m`，上限 `1,000` 项），每页 `20` 项切片返回，并同步返回 `{videos, subtitles, creators}` 各细分维度命中总数。
 
 ---
 
@@ -445,9 +455,10 @@ CREATE TABLE sys_config (
 
 ### 6.4 核心 HTTP 与推理接口契约
 
-1. **封面与头像 `immutable` 流式接口（`VIEWER`）**：
+1. **封面与头像 `immutable` 流式接口与多模态检索接口（`VIEWER`）**：
    * `GET /api/v1/videos/{id}/cover?h={cover_hash}`、`GET /api/v1/creators/{id}/avatar?h={avatar_hash}`：
    * 服务端按资源 ID 回表读取当前 `cover_hash` / `avatar_hash` 并从 `upseek` 桶 `blobs/{h[:2]}/{h}` **流式转发（`io.Copy`）** `image/webp`；当查询参数 `h` 与当前哈希一致时，响应头固定为 **`Cache-Control: private, max-age=31536000, immutable`**（否则降级为 `private, no-cache`，彻底废除拼查询参数的伪造 `ETag` 逻辑；内容不变 URL 恒定零重验证，内容改变哈希必变立即穿透缓存）。
+   * `POST /api/v1/search/all`（纯 CPU 综合异构混排与细分计数）、`POST /api/v1/search/subtitle`（台词时间窗检索）、`POST /api/v1/search/visual`（按需视觉向量检索，统一挂载 `ratelimit.search`）。
 2. **创作者创建与纯字节分片上传接口（`MEMBER / ADMIN`）**：
    * `POST /api/v1/creators`：创建平台创作者（或粘贴主页/视频链接自动解析）与本地自定义创作者；
    * `POST /api/v1/uploads/init`：请求 `{"creator_id", "source_url?", "file_sha256", "total_size", "resume_session_id?"}` -> 响应 `{"session_id", "part_size", "total_parts", "missing_parts": [...], "instant": bool, "existing_video?": {...}}`；

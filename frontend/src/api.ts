@@ -173,6 +173,7 @@ export interface SubtitleHit {
 
 export interface SubtitleVideo {
   video_item_id: number
+  creator_id?: number
   title: string
   creator_name: string
   platform: string
@@ -193,6 +194,7 @@ export interface VisualHit {
 
 export interface VisualVideo {
   video_item_id: number
+  creator_id?: number
   title: string
   creator_name: string
   platform: string
@@ -202,6 +204,45 @@ export interface VisualVideo {
   media_status: TrackStatus
   score: number
   hits: VisualHit[]
+}
+
+export interface AllCounts {
+  videos: number
+  subtitles: number
+  creators: number
+}
+
+export interface AllVideoItem {
+  video_item_id: number
+  creator_id: number
+  creator_name: string
+  platform: string
+  ingest_mode: string
+  title: string
+  part_title: string
+  cover_hash: string
+  duration_sec: number
+  pub_time?: string | null
+  source_url: string
+  media_status: TrackStatus
+  matched_meta: boolean
+  hit_count: number
+  hits?: SubtitleHit[]
+}
+
+export interface AllItem {
+  kind: 'creator' | 'video'
+  score: number
+  creator?: Creator
+  video?: AllVideoItem
+}
+
+export interface AllSearchResult {
+  items: AllItem[]
+  total: number
+  counts: AllCounts
+  page: number
+  size: number
 }
 
 export interface Paged<T> {
@@ -407,12 +448,13 @@ export const api = {
     if (params.toUnix) query.set('to_unix', String(params.toUnix))
     return call<Paged<Video>>('/api/v1/videos?' + query.toString())
   },
-  creators: (params: { page?: number; size?: number; q?: string } = {}) => {
+  creators: (params: { page?: number; size?: number; q?: string; platform?: string } = {}) => {
     const query = new URLSearchParams({
       page: String(params.page ?? 1),
       size: String(params.size ?? 20),
     })
     if (params.q?.trim()) query.set('q', params.q.trim())
+    if (params.platform) query.set('platform', params.platform)
     return call<CreatorPage>('/api/v1/creators?' + query.toString())
   },
   creator: (id: number) => call<CreatorDetail>('/api/v1/creators/' + id),
@@ -502,6 +544,8 @@ export const api = {
   patchSysConfigs: (body: SysConfigPatch) =>
     call<{ items: SysConfigItem[] }>('/api/v1/config/sys', jsonInit(body, 'PATCH')),
 
+  searchAll: (body: { query: string; filters?: Record<string, unknown>; page?: number }) =>
+    call<AllSearchResult>('/api/v1/search/all', jsonInit(body)),
   searchSubtitle: (query: string, page = 1, filters: Record<string, unknown> = {}) =>
     call<Paged<SubtitleVideo>>('/api/v1/search/subtitle', jsonInit({ query, filters, page })),
   searchVisual: (body: { text?: string; image?: string; filters?: Record<string, unknown>; page?: number }) =>

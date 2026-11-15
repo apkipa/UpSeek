@@ -1,11 +1,22 @@
 package search
 
 import (
+	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"upseek/internal/subtitle"
 )
+
+// CurrentNormVersion is the subtitle normalization & Bleve layout version;
+// bumping it switches to subtitles_v{CurrentNormVersion}.bleve and namespaces
+// immutable CAS Redis subtitle caches.
+const CurrentNormVersion = 2
+
+// silenceBreakMs is the pause threshold (2.0s) above which adjacent cues are
+// separated by '\x00' so unrelated sentences across long silences do not fuse
+// into phantom CJK words or multi-minute windows (DESIGN_v2 §4.2.3).
+const silenceBreakMs = 2000
 
 // Anchor maps a normalized codepoint range back to its original subtitle cue.
 type Anchor struct {
@@ -23,37 +34,52 @@ type Doc struct {
 	Track       string             `json:"track"`
 	Hash        string             `json:"hash,omitempty"`
 	NormSeq     string             `json:"norm_seq"`
-	CaseMask    string             `json:"case_mask"`
 	Anchors     []Anchor           `json:"anchors"`
 	Segments    []subtitle.Segment `json:"segments"`
 }
 
-// BuildDoc normalizes each cue and records the anchors. Cues that normalize to
-// nothing (pure punctuation or whitespace) contribute no anchor.
+// BuildDoc stabilizes cue order by StartMs, normalizes each cue, and records
+// anchors. Cues that normalize to nothing (pure punctuation or whitespace)
+// contribute no anchor.
 func BuildDoc(videoID uint64, track string, segs []subtitle.Segment) Doc {
+	ordered := ensureSortedSegments(segs)
+
 	var (
-		b       strings.Builder
-		anchors = make([]Anchor, 0, len(segs))
-		mask    strings.Builder
-		pos     int
-		last    rune
-		have    bool
+		b         strings.Builder
+		anchors   = make([]Anchor, 0, len(ordered))
+		pos       int
+		last      rune
+		prevEndMs int64
+		prevSpk   string
+		have      bool
 	)
 
-	for idx, s := range segs {
-		text, caseMask := NormalizeWithCase(s.Text)
+	for idx, s := range ordered {
+		text := Normalize(s.Text)
 		if text == "" {
 			continue
 		}
 		first, _ := utf8.DecodeRuneInString(text)
-		if have && !isCJK(last) && !isCJK(first) {
-			b.WriteByte(' ')
-			mask.WriteByte('0')
-			pos++
+		if have {
+			dt := s.StartMs - prevEndMs
+			speakerBreak := prevSpk != "" && s.Spk != "" && s.Spk != prevSpk
+			switch {
+			case dt > silenceBreakMs:
+				pad := min(gapMax+1, max(1, int(dt/250)))
+				for range pad {
+					b.WriteByte(0)
+				}
+				pos += pad
+			case speakerBreak:
+				b.WriteByte(0)
+				pos++
+			case !isCJK(last) && !isCJK(first):
+				b.WriteByte(' ')
+				pos++
+			}
 		}
 		start := pos
 		b.WriteString(text)
-		mask.WriteString(caseMask)
 		pos += utf8.RuneCountInString(text)
 
 		anchors = append(anchors, Anchor{
@@ -65,8 +91,30 @@ func BuildDoc(videoID uint64, track string, segs []subtitle.Segment) Doc {
 			Spk:      s.Spk,
 		})
 		last, _ = utf8.DecodeLastRuneInString(text)
+		prevEndMs = max(s.EndMs, s.StartMs)
+		prevSpk = s.Spk
 		have = true
 	}
 
-	return Doc{VideoItemID: videoID, Track: track, NormSeq: b.String(), CaseMask: mask.String(), Anchors: anchors, Segments: segs}
+	return Doc{
+		VideoItemID: videoID,
+		Track:       track,
+		NormSeq:     b.String(),
+		Anchors:     anchors,
+		Segments:    ordered,
+	}
+}
+
+func ensureSortedSegments(segs []subtitle.Segment) []subtitle.Segment {
+	for i := 1; i < len(segs); i++ {
+		if segs[i].StartMs < segs[i-1].StartMs {
+			cp := make([]subtitle.Segment, len(segs))
+			copy(cp, segs)
+			sort.SliceStable(cp, func(a, b int) bool {
+				return cp[a].StartMs < cp[b].StartMs
+			})
+			return cp
+		}
+	}
+	return segs
 }

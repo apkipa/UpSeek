@@ -23,7 +23,7 @@ func loadVideoRows(ctx context.Context, database *db.DB, ids []uint64, f *Filter
 		args = append(args, id)
 	}
 
-	sqlText := "SELECT v.id, v.title, v.cover_hash, COALESCE(c.name, ''), COALESCE(c.platform, 'other'), " +
+	sqlText := "SELECT v.id, v.creator_id, v.title, v.cover_hash, COALESCE(c.name, ''), COALESCE(c.platform, 'other'), " +
 		"v.duration_sec, v.source_url, v.cc_status, v.cc_hash, v.asr_status, v.asr_hash, v.media_status" +
 		db.VideoJoin + " WHERE v.id IN (" + placeholders + ")"
 	if f != nil {
@@ -58,7 +58,7 @@ func loadVideoRows(ctx context.Context, database *db.DB, ids []uint64, f *Filter
 			ccHash    []byte
 			asrHash   []byte
 		)
-		if err := rows.Scan(&v.id, &v.title, &coverHash, &v.creator, &v.platform,
+		if err := rows.Scan(&v.id, &v.creatorID, &v.title, &coverHash, &v.creator, &v.platform,
 			&v.durationSec, &v.sourceURL, &v.ccStatus, &ccHash, &v.asrStatus, &asrHash, &v.mediaStatus); err != nil {
 			return nil, fmt.Errorf("scan video row: %w", err)
 		}

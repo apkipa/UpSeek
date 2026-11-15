@@ -34,6 +34,23 @@ func (s *Server) searchVisual(c *gin.Context) {
 	c.JSON(http.StatusOK, res)
 }
 
+// searchAll runs CPU-only heterogeneous fusion across creators, video metadata,
+// and subtitle tracks without invoking visual embeddings (DESIGN_v2 §5.3).
+func (s *Server) searchAll(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
+	var req search.AllRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		fail(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	res, err := s.search.QueryAll(c.Request.Context(), req)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "search_error")
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}
+
 // searchSubtitle scores every candidate track with the §5.1 formula and groups
 // the hits by video.
 func (s *Server) searchSubtitle(c *gin.Context) {

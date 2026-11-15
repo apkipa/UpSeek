@@ -136,6 +136,9 @@ func ratelimitField(scope, name string, pick func(ratelimit.Rule) int, min int) 
 // reads them. Keys owned by the AI provider endpoints (ai.*) are deliberately
 // absent: they validate and probe a remote endpoint instead of a scalar shape.
 var sysKeys = []sysKey{
+	{Key: "search.subtitle.candidates", Fields: []sysField{
+		{Name: "c", Kind: kindInt, HasMin: true, Min: 50, HasMax: true, Max: 5000, Step: 1, Default: search.DefaultCandidateDocs},
+	}},
 	{Key: "search.subtitle.m", Fields: []sysField{
 		{Name: "m", Kind: kindInt, HasMin: true, Min: 1, Step: 1, Default: search.DefaultMaxHits},
 	}},

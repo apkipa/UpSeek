@@ -105,6 +105,28 @@ wait_port() {
   printf ' ok\n'
 }
 
+wait_healthy() {
+  local svc="$1" timeout="${2:-180}" start=$SECONDS cid health
+  printf '  waiting for %-12s healthy' "$svc"
+  while :; do
+    cid="$( "${COMPOSE[@]}" ps -q "$svc" 2>/dev/null || true )"
+    if [[ -n "$cid" ]]; then
+      health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" 2>/dev/null || true)"
+      case "$health" in
+        healthy|none) printf ' ok\n'; return 0 ;;
+        unhealthy) printf ' unhealthy\n'; "${COMPOSE[@]}" logs --tail=80 "$svc" || true; return 1 ;;
+      esac
+    fi
+    if ((SECONDS - start >= timeout)); then
+      printf ' timeout\n'
+      "${COMPOSE[@]}" logs --tail=80 "$svc" || true
+      return 1
+    fi
+    printf '.'
+    sleep 1
+  done
+}
+
 wait_init() {
   local svc="$1" timeout="${2:-180}" start=$SECONDS cid state
   printf '  waiting for %-12s init' "$svc"
@@ -128,10 +150,32 @@ wait_init() {
 }
 
 ensure_init() {
-  local svc="$1" timeout="${2:-180}"
+  local svc="$1" timeout="${2:-180}" cid state fin fin_ts f mtime stale=0
+  shift $(( $# >= 2 ? 2 : 1 ))
+  if (($#)); then
+    cid="$( "${COMPOSE[@]}" ps -a -q "$svc" 2>/dev/null || true )"
+    if [[ -n "$cid" ]]; then
+      state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$cid" 2>/dev/null || true)"
+      if [[ "$state" == "exited 0" ]]; then
+        fin="$(docker inspect -f '{{.State.FinishedAt}}' "$cid" 2>/dev/null || true)"
+        fin_ts="$(date -d "$fin" +%s 2>/dev/null || echo 0)"
+        for f in "$@"; do
+          mtime="$(stat -c '%Y' "$f" 2>/dev/null || echo 0)"
+          if (( mtime > fin_ts )); then
+            stale=1
+            break
+          fi
+        done
+      fi
+    fi
+    if ((stale)); then
+      printf '  %-12s config updated; re-running init\n' "$svc"
+      "${COMPOSE[@]}" up -d --no-deps --force-recreate "$svc" >/dev/null 2>&1 || return 1
+    fi
+  fi
   if wait_init "$svc" "$timeout"; then return 0; fi
   printf '  %-12s init failed; retrying once\n' "$svc"
-  "${COMPOSE[@]}" up -d --force-recreate "$svc" >/dev/null 2>&1 || return 1
+  "${COMPOSE[@]}" up -d --no-deps --force-recreate "$svc" >/dev/null 2>&1 || return 1
   wait_init "$svc" "$timeout"
 }
 
@@ -254,8 +298,12 @@ if ((INFRA)); then
   wait_port 6333 qdrant || die "qdrant 未就绪"
   wait_port 8333 seaweedfs || die "seaweedfs 未就绪"
   wait_port 8081 rocketmq || die "rocketmq 未就绪"
-  ensure_init s3-init || die "s3-init 失败"
-  ensure_init rocketmq-init || die "rocketmq-init 失败"
+  wait_healthy rmqbroker || die "rmqbroker 路由注册未就绪"
+  ensure_init s3-init 180 "$ROOT/deploy/seaweedfs/lifecycle.json" || die "s3-init 失败"
+  ensure_init rocketmq-init 180 \
+    "$ROOT/deploy/rocketmq/init.sh" \
+    "$ROOT/deploy/rocketmq/topics.json" \
+    "$ROOT/deploy/rocketmq/groups.json" || die "rocketmq-init 失败"
 fi
 
 if ((INFERENCE)); then

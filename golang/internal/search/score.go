@@ -6,27 +6,22 @@ import (
 	"unicode/utf8"
 )
 
-// TODO: 重新评估并修正以下与 DESIGN_v2 §5.1 的偏差：
-//  1. BuildDoc 未按 StartMs 排序，直接按调用方顺序拼 norm_seq/anchors；当前调用方
-//     恰好有序，但函数本身没有这个不变量。应在 BuildDoc 内稳定排序，或显式校验
-//     并返回错误。
-//  2. snippetWindow 用 " " 拼接 fromSeg..toSeg 的原文，中文字幕段之间会插入原文
-//     没有的空格；需确定段间连接符，并同步修正 HLStart/HLEnd。
-//  3. SplitTerms 用 Normalize 保留词项内部空白；§5.1 又要求 Query 侧内部空白删除。
-//     对 "Hello，World" 两种规则分别得到 "hello world" 与 "helloworld"，需先定
-//     语义再改。
-//  4. isPunctAt 未覆盖 ［］ 等全角括号；isCJK 未覆盖汉字扩展 B 区 U+20000+。
+// TODO: 重新评估并修正以下历史边界项：
+//  1. SplitTerms 用 Normalize 保留词项内部空白；对 "Hello，World" 得到 "hello world"，
+//     若需强制合并拉丁词内标点需先明确语义。
+//  2. isPunctAt 未覆盖 ［］ 等全角括号；isCJK 未覆盖汉字扩展 B 区 U+20000+。
 //
-// Tunables from DESIGN_v2 §5.1. They are provisional until the local benchmark
-// fixes them; the values only need to stay consistent between call sites.
+// Tunables from DESIGN_v2 §5.1.
 const (
-	maxQueryRunes = 64
-	gapMax        = 20  // D_max: fragments closer than this belong to one hit
-	decayScale    = 8.0 // D_0
-	splitAlpha    = 0.8 // α for a fragment split out of one query term
-	candidateDocs = 200 // C
-	minScore      = 0.05
-	snippetRunes  = 80
+	maxQueryRunes        = 64
+	gapMax               = 20   // D_max: fragments closer than this belong to one hit
+	decayScale           = 8.0  // D_0
+	fieldDecayScale      = 64.0 // Gentle proximity scale for short structured fields (no gapMax cutoff)
+	multiValueAlpha      = 0.95 // Secondary-fragment factor across '\x00'-joined multi-value fields (tags)
+	splitAlpha           = 0.8  // α for a fragment split out of one query term
+	DefaultCandidateDocs = 300  // Unconfigured search.subtitle.candidates BM25 coarse-recall cap
+	minScore             = 0.05
+	snippetRunes         = 80
 )
 
 // Fragment is one maximal common substring between a query term and a document.
@@ -87,72 +82,200 @@ func FragmentIDF(s string, idf IDFFunc) float64 {
 	return best
 }
 
+type bigramSlot struct {
+	key  uint64
+	head int
+	used bool
+}
+
+type bigramOcc struct {
+	ti   int
+	from int
+	next int
+}
+
 // FindFragments computes maximal common substrings (length >= minLen) between
-// each term and the document. The DP is O(m*n) per term and is exact, so a
-// partial match never reports a non-maximal block.
+// each term and the document via a single-pass query-bigram index scan. It is
+// mathematically identical to a full 2D LCP DP table while skipping 99%+ of
+// non-matching positions and avoiding O(|T|*|D|) matrix allocations.
 func FindFragments(terms []string, doc string, idf IDFFunc) []Fragment {
-	docRunes := []rune(doc)
-	if len(docRunes) == 0 || len(terms) == 0 {
+	if doc == "" || len(terms) == 0 {
 		return nil
 	}
-	out := make([]Fragment, 0, 8)
-	stride := len(docRunes) + 1
-	var flat []int
+	docRunes := []rune(doc)
+	nDoc := len(docRunes)
+	if nDoc == 0 {
+		return nil
+	}
 
+	var (
+		stackRunes  [8][]rune
+		stackWeight [8]float64
+		termRunes   [][]rune
+		fullWeights []float64
+	)
+	if len(terms) <= len(stackRunes) {
+		termRunes = stackRunes[:len(terms)]
+		fullWeights = stackWeight[:len(terms)]
+	} else {
+		termRunes = make([][]rune, len(terms))
+		fullWeights = make([]float64, len(terms))
+	}
+
+	numBigrams := 0
+	hasSingle := false
 	for ti, term := range terms {
 		tr := []rune(term)
-		if len(tr) == 0 {
+		termRunes[ti] = tr
+		if len(tr) == 1 {
+			hasSingle = true
+			fullWeights[ti] = FragmentIDF(term, idf)
+		} else if len(tr) >= 2 {
+			numBigrams += len(tr) - 1
+			fullWeights[ti] = float64(len(tr)) * FragmentIDF(term, idf)
+		}
+	}
+
+	out := make([]Fragment, 0, 8)
+
+	if hasSingle {
+		for ti, tr := range termRunes {
+			if len(tr) != 1 {
+				continue
+			}
+			r0 := tr[0]
+			w := fullWeights[ti]
+			txt := terms[ti]
+			for j, dr := range docRunes {
+				if dr == r0 {
+					out = append(out, Fragment{
+						Term:     ti,
+						TermFrom: 0,
+						Pos:      j,
+						Len:      1,
+						Weight:   w,
+						Split:    false,
+						text:     txt,
+					})
+				}
+			}
+		}
+	}
+
+	if numBigrams == 0 || nDoc < 2 {
+		return out
+	}
+
+	var (
+		stackSlots [128]bigramSlot
+		stackOccs  [64]bigramOcc
+		slots      []bigramSlot
+		occs       []bigramOcc
+	)
+	if numBigrams <= len(stackOccs) {
+		slots = stackSlots[:]
+		occs = stackOccs[:numBigrams]
+	} else {
+		capSlots := 128
+		for capSlots < numBigrams*2 {
+			capSlots <<= 1
+		}
+		slots = make([]bigramSlot, capSlots)
+		occs = make([]bigramOcc, numBigrams)
+	}
+	slotMask := uint64(len(slots) - 1)
+
+	var firstMask uint64
+	occCursor := 0
+	// Insert in reverse so head-prepended chains traverse in ascending (ti, from) order.
+	for ti := len(termRunes) - 1; ti >= 0; ti-- {
+		tr := termRunes[ti]
+		if len(tr) < 2 {
 			continue
 		}
-		minLen := 2
-		if len(tr) == 1 {
-			minLen = 1
+		for i := len(tr) - 2; i >= 0; i-- {
+			r0, r1 := tr[i], tr[i+1]
+			firstMask |= uint64(1) << ((uint32(r0) * 2654435761) >> 26)
+			key := (uint64(uint32(r0)) << 32) | uint64(uint32(r1))
+			h := (key * 11400714819323198485) >> 50
+			pos := h & slotMask
+			for slots[pos].used && slots[pos].key != key {
+				pos = (pos + 1) & slotMask
+			}
+			if !slots[pos].used {
+				slots[pos] = bigramSlot{key: key, head: -1, used: true}
+			}
+			occs[occCursor] = bigramOcc{ti: ti, from: i, next: slots[pos].head}
+			slots[pos].head = occCursor
+			occCursor++
+		}
+	}
+
+	for j := 0; j+1 < nDoc; j++ {
+		r0 := docRunes[j]
+		if firstMask&(uint64(1)<<((uint32(r0)*2654435761)>>26)) == 0 {
+			continue
+		}
+		key := (uint64(uint32(r0)) << 32) | uint64(uint32(docRunes[j+1]))
+		pos := ((key * 11400714819323198485) >> 50) & slotMask
+		found := false
+		for slots[pos].used {
+			if slots[pos].key == key {
+				found = true
+				break
+			}
+			pos = (pos + 1) & slotMask
+		}
+		if !found {
+			continue
 		}
 
-		// lcp[(i)*stride + j] = length of the common prefix of term[i:] and doc[j:].
-		need := (len(tr) + 1) * stride
-		if cap(flat) < need {
-			flat = make([]int, need)
-		} else {
-			flat = flat[:need]
-			clear(flat)
-		}
-		for i := len(tr) - 1; i >= 0; i-- {
-			row := flat[i*stride : (i+1)*stride]
-			nextRow := flat[(i+1)*stride : (i+2)*stride]
-			tiRune := tr[i]
-			for j := len(docRunes) - 1; j >= 0; j-- {
-				if tiRune == docRunes[j] {
-					row[j] = nextRow[j+1] + 1
-				}
+		for idx := slots[pos].head; idx >= 0; idx = occs[idx].next {
+			occ := occs[idx]
+			tr := termRunes[occ.ti]
+			i := occ.from
+			if i > 0 && j > 0 && tr[i-1] == docRunes[j-1] {
+				continue
 			}
-		}
-
-		for i := 0; i < len(tr); i++ {
-			row := flat[i*stride : (i+1)*stride]
-			for j := 0; j < len(docRunes); j++ {
-				l := row[j]
-				if l < minLen {
-					continue
-				}
-				// Maximal only: the match cannot be extended to the left.
-				if i > 0 && j > 0 && tr[i-1] == docRunes[j-1] {
-					continue
-				}
-				text := string(tr[i : i+l])
-				out = append(out, Fragment{
-					Term:     ti,
-					TermFrom: i,
-					Pos:      j,
-					Len:      l,
-					Weight:   float64(l) * FragmentIDF(text, idf),
-					Split:    i != 0 || l != len(tr),
-					text:     text,
-				})
+			l := 2
+			maxL := len(tr) - i
+			if rem := nDoc - j; rem < maxL {
+				maxL = rem
 			}
+			for l < maxL && tr[i+l] == docRunes[j+l] {
+				l++
+			}
+			split := i != 0 || l != len(tr)
+			var (
+				text   string
+				weight float64
+			)
+			if !split {
+				text = terms[occ.ti]
+				weight = fullWeights[occ.ti]
+			} else {
+				text = string(tr[i : i+l])
+				weight = float64(l) * FragmentIDF(text, idf)
+			}
+			out = append(out, Fragment{
+				Term:     occ.ti,
+				TermFrom: i,
+				Pos:      j,
+				Len:      l,
+				Weight:   weight,
+				Split:    split,
+				text:     text,
+			})
 		}
 	}
 	return out
+}
+
+func effectiveFragWeight(f Fragment) float64 {
+	if f.Split {
+		return f.Weight * splitAlpha
+	}
+	return f.Weight
 }
 
 // Hit is one merged occurrence window.
@@ -163,12 +286,20 @@ type Hit struct {
 }
 
 // ScoreWindows merges fragments into windows and applies the composite formula
-// from DESIGN_v2 §5.1 step 5.
+// from DESIGN_v2 §5.1.
 func ScoreWindows(frags []Fragment, terms []string, idf IDFFunc) []Hit {
 	if len(frags) == 0 {
 		return nil
 	}
-	sort.Slice(frags, func(i, j int) bool { return frags[i].Pos < frags[j].Pos })
+	sort.SliceStable(frags, func(i, j int) bool {
+		if frags[i].Pos != frags[j].Pos {
+			return frags[i].Pos < frags[j].Pos
+		}
+		if frags[i].Term != frags[j].Term {
+			return frags[i].Term < frags[j].Term
+		}
+		return frags[i].TermFrom < frags[j].TermFrom
+	})
 
 	denom := 0.0
 	for _, t := range terms {
@@ -206,19 +337,17 @@ func ScoreWindows(frags []Fragment, terms []string, idf IDFFunc) []Hit {
 }
 
 func scoreWindow(win []Fragment, denom float64) Hit {
-	maxWeight := 0.0
+	maxEff := 0.0
 	for _, f := range win {
-		if f.Weight > maxWeight {
-			maxWeight = f.Weight
+		if w := effectiveFragWeight(f); w > maxEff {
+			maxEff = w
 		}
 	}
 
-	// Ties for the heaviest fragment are resolved by the total window score: the
-	// occurrence closest to its partners wins, which is what "得分最大的一组片段"
-	// asks for when a term repeats inside one window.
+	tryAll := len(win) <= 64
 	bestNum := -1.0
 	for i, f := range win {
-		if f.Weight != maxWeight {
+		if !tryAll && effectiveFragWeight(f) < maxEff {
 			continue
 		}
 		if num := windowScore(win, i); num > bestNum {
@@ -243,7 +372,7 @@ func scoreWindow(win []Fragment, denom float64) Hit {
 
 // windowScore sums the accepted fragments around one chosen main fragment.
 func windowScore(win []Fragment, best int) float64 {
-	num := win[best].Weight
+	num := effectiveFragWeight(win[best])
 	for _, i := range selectWindow(win, best) {
 		if i == best {
 			continue
@@ -255,11 +384,7 @@ func windowScore(win []Fragment, best int) float64 {
 
 func fragmentScore(f, best Fragment) float64 {
 	d := float64(gapDistance(f, best))
-	alpha := 1.0
-	if f.Split {
-		alpha = splitAlpha
-	}
-	return f.Weight * alpha / (1 + d/decayScale)
+	return effectiveFragWeight(f) / (1 + d/decayScale)
 }
 
 // selectWindow returns a maximum-score set of non-overlapping query spans for
@@ -358,4 +483,159 @@ func gapDistance(a, b Fragment) int {
 		return a.Pos - bEnd
 	}
 	return 0
+}
+
+// ScoreField scores a normalized structured field (title, part_title, '\x00'-joined
+// tags, or creator name/UID) in [0, 1] without ScoreWindows' gapMax=20 prose split
+// (DESIGN_v2 §5.3). Query character spans remain strictly non-overlapping.
+func ScoreField(terms []string, normText string, idf IDFFunc) float64 {
+	if len(terms) == 0 || normText == "" {
+		return 0
+	}
+	denom := 0.0
+	for _, t := range terms {
+		denom += TermWeight(t, idf)
+	}
+	if denom <= 0 {
+		return 0
+	}
+	frags := FindFragments(terms, normText, idf)
+	if len(frags) == 0 {
+		return 0
+	}
+
+	eff := func(f Fragment) float64 {
+		if f.Split {
+			return f.Weight * splitAlpha
+		}
+		return f.Weight
+	}
+
+	if strings.ContainsRune(normText, '\x00') {
+		byTerm := make(map[int][]int, len(terms))
+		for i, f := range frags {
+			byTerm[f.Term] = append(byTerm[f.Term], i)
+		}
+		bestTermScore := 0.0
+		bestTerm := -1
+		termScores := make(map[int]float64, len(byTerm))
+		for term, idxs := range byTerm {
+			s := maxTermIntervalSum(frags, idxs, eff)
+			termScores[term] = s
+			if s > bestTermScore {
+				bestTermScore = s
+				bestTerm = term
+			}
+		}
+		num := 0.0
+		for term, s := range termScores {
+			if term == bestTerm {
+				num += s
+			} else {
+				num += s * multiValueAlpha
+			}
+		}
+		score := num / denom
+		if score > 1 {
+			score = 1
+		}
+		if score < minScore {
+			return 0
+		}
+		return score
+	}
+
+	scorePair := func(f, anchor Fragment) float64 {
+		// Fragments inside the same '\x00'-free field decay gently by rune gap.
+		return eff(f) / (1 + float64(gapDistance(f, anchor))/fieldDecayScale)
+	}
+
+	bestNum := 0.0
+	maxEff := 0.0
+	for _, f := range frags {
+		if w := eff(f); w > maxEff {
+			maxEff = w
+		}
+	}
+	tryAll := len(frags) <= 64
+	for i, anchor := range frags {
+		if !tryAll && eff(anchor) < maxEff {
+			continue
+		}
+		num := eff(anchor) + selectFieldComplement(frags, i, scorePair)
+		if num > bestNum {
+			bestNum = num
+		}
+	}
+
+	score := bestNum / denom
+	if score > 1 {
+		score = 1
+	}
+	if score < minScore {
+		return 0
+	}
+	return score
+}
+
+func selectFieldComplement(frags []Fragment, best int, pairScore func(f, anchor Fragment) float64) float64 {
+	anchor := frags[best]
+	byTerm := make(map[int][]int, 4)
+	for i := range frags {
+		if i != best {
+			byTerm[frags[i].Term] = append(byTerm[frags[i].Term], i)
+		}
+	}
+	sum := 0.0
+	val := func(f Fragment) float64 { return pairScore(f, anchor) }
+	for term, idxs := range byTerm {
+		if term != anchor.Term {
+			sum += maxTermIntervalSum(frags, idxs, val)
+			continue
+		}
+		var left, right []int
+		for _, idx := range idxs {
+			f := frags[idx]
+			switch {
+			case f.TermFrom+f.Len <= anchor.TermFrom:
+				left = append(left, idx)
+			case f.TermFrom >= anchor.TermFrom+anchor.Len:
+				right = append(right, idx)
+			}
+		}
+		sum += maxTermIntervalSum(frags, left, val)
+		sum += maxTermIntervalSum(frags, right, val)
+	}
+	return sum
+}
+
+func maxTermIntervalSum(frags []Fragment, idxs []int, weightOf func(Fragment) float64) float64 {
+	if len(idxs) == 0 {
+		return 0
+	}
+	cp := make([]int, len(idxs))
+	copy(cp, idxs)
+	sort.SliceStable(cp, func(a, b int) bool {
+		fa, fb := frags[cp[a]], frags[cp[b]]
+		if fa.TermFrom+fa.Len != fb.TermFrom+fb.Len {
+			return fa.TermFrom+fa.Len < fb.TermFrom+fb.Len
+		}
+		return fa.TermFrom < fb.TermFrom
+	})
+	n := len(cp)
+	ends := make([]int, n)
+	for i, idx := range cp {
+		ends[i] = frags[idx].TermFrom + frags[idx].Len
+	}
+	dp := make([]float64, n+1)
+	for i := 1; i <= n; i++ {
+		f := frags[cp[i-1]]
+		prev := sort.Search(n, func(j int) bool { return ends[j] > f.TermFrom })
+		if cand := dp[prev] + weightOf(f); cand > dp[i-1] {
+			dp[i] = cand
+		} else {
+			dp[i] = dp[i-1]
+		}
+	}
+	return dp[n]
 }

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/blevesearch/bleve/v2"
 	"github.com/blevesearch/bleve/v2/search/query"
@@ -59,6 +60,7 @@ type HitView struct {
 
 type VideoResult struct {
 	VideoItemID uint64    `json:"video_item_id"`
+	CreatorID   uint64    `json:"creator_id"`
 	Title       string    `json:"title"`
 	CreatorName string    `json:"creator_name"`
 	Platform    string    `json:"platform"`
@@ -87,7 +89,23 @@ type Service struct {
 }
 
 func NewService(idx bleve.Index, database *db.DB, bl *blob.Client, cache *redis.Client, cfg *db.SysConfig, extractors *extractor.Registry) *Service {
-	return &Service{idx: idx, db: database, blob: bl, cache: cache, cfg: cfg, extractors: extractors}
+	return &Service{
+		idx:        idx,
+		db:         database,
+		blob:       bl,
+		cache:      cache,
+		cfg:        cfg,
+		extractors: extractors,
+	}
+}
+
+// candidateDocs reads search.subtitle.candidates on each query so the BM25
+// coarse-recall window is hot-configurable.
+func (s *Service) candidateDocs(ctx context.Context) int {
+	if s.cfg != nil {
+		return s.cfg.Int(ctx, "search.subtitle.candidates", "c", DefaultCandidateDocs)
+	}
+	return DefaultCandidateDocs
 }
 
 // maxHits reads search.subtitle.m on each query: the Top-M window applies to
@@ -101,6 +119,7 @@ func (s *Service) maxHits(ctx context.Context) int {
 
 type videoRow struct {
 	id          uint64
+	creatorID   uint64
 	title       string
 	coverHash   string
 	creator     string
@@ -148,7 +167,7 @@ func (s *Service) Query(ctx context.Context, req Request) (Result, error) {
 
 // groups returns the cached grouped list, computing it on a miss.
 func (s *Service) groups(ctx context.Context, terms []string, f Filters) ([]subtitleGroup, error) {
-	key := s.cacheKey(terms, f)
+	key := s.cacheKey(ctx, terms, f)
 	if s.cache != nil {
 		if raw, err := s.cache.Get(ctx, key).Bytes(); err == nil {
 			var groups []subtitleGroup
@@ -186,6 +205,7 @@ func (s *Service) attachMeta(ctx context.Context, groups []subtitleGroup) ([]Vid
 			}
 			return VideoResult{
 				VideoItemID: g.VideoItemID,
+				CreatorID:   v.creatorID,
 				Title:       v.title,
 				CreatorName: v.creator,
 				Platform:    v.platform,
@@ -199,11 +219,17 @@ func (s *Service) attachMeta(ctx context.Context, groups []subtitleGroup) ([]Vid
 		})
 }
 
-func (s *Service) cacheKey(terms []string, f Filters) string {
+func (s *Service) cacheKey(ctx context.Context, terms []string, f Filters) string {
 	digest := sha256.Sum256([]byte(strings.Join(terms, " ")))
 	filters, _ := json.Marshal(f)
 	fdigest := sha256.Sum256(filters)
-	return "upseek:search:subtitle:" + hex.EncodeToString(digest[:]) + ":" + hex.EncodeToString(fdigest[:])
+	return fmt.Sprintf(
+		"upseek:search:subtitle:%d:%d:%s:%s",
+		s.candidateDocs(ctx),
+		s.maxHits(ctx),
+		hex.EncodeToString(digest[:]),
+		hex.EncodeToString(fdigest[:]),
+	)
 }
 
 // filterQuery turns the API filters into Bleve conjuncts so recall is not
@@ -268,7 +294,7 @@ func (s *Service) recallVideo(_ context.Context, videoID uint64, track string) [
 }
 
 func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]subtitleGroup, error) {
-	ids, err := s.recall(ctx, terms, candidateDocs, f)
+	ids, err := s.recall(ctx, terms, s.candidateDocs(ctx), f)
 	if err != nil {
 		return nil, err
 	}
@@ -320,13 +346,10 @@ func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]sub
 	defer func() { _ = reader.Close() }()
 	idf := s.idfFunc(ctx, reader)
 
-	// §5.1 keeps only the Top-M hits before grouping; the cap is per request and
-	// reads search.subtitle.m so it stays hot-configurable.
-	type scoredHit struct {
-		videoID uint64
-		view    HitView
-	}
-	var scored []scoredHit
+	// §5.1 scores lightweight NormSeq strings first via a single Redis MGet on
+	// immutable CAS keys, keeps only Top-M hits, and lazily loads Anchors+Segments
+	// for surviving tracks.
+	ready := make([]readyTrack, 0, len(refs))
 	for _, ref := range refs {
 		v, ok := videos[ref.videoID]
 		if !ok {
@@ -339,35 +362,59 @@ func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]sub
 		if status != "READY" || hashHex == "" {
 			continue
 		}
-		doc, err := s.loadDoc(ctx, ref.videoID, ref.track, hashHex)
-		if err != nil {
-			continue
-		}
-		frags := FindFragments(terms, doc.NormSeq, idf)
-		for _, h := range ScoreWindows(frags, terms, idf) {
-			view, ok := s.toView(doc, h)
-			if !ok {
-				continue
-			}
-			view.Track = ref.track
-			scored = append(scored, scoredHit{videoID: ref.videoID, view: view})
-		}
+		ready = append(ready, readyTrack{videoID: ref.videoID, track: ref.track, hashHex: hashHex})
 	}
-	sort.SliceStable(scored, func(i, j int) bool { return scored[i].view.Score > scored[j].view.Score })
-	if limit := s.maxHits(ctx); limit > 0 && len(scored) > limit {
-		scored = scored[:limit]
+	if len(ready) == 0 {
+		return []subtitleGroup{}, nil
 	}
 
-	byVideo := make(map[uint64]*subtitleGroup)
-	for _, sh := range scored {
-		res, ok := byVideo[sh.videoID]
-		if !ok {
-			res = &subtitleGroup{VideoItemID: sh.videoID}
-			byVideo[sh.videoID] = res
+	seqs, preloadedDocs := s.loadNormSeqs(ctx, ready)
+
+	var pending []pendingHit
+	for _, rt := range ready {
+		normSeq, ok := seqs[rt.hashHex]
+		if !ok || normSeq == "" {
+			continue
 		}
-		res.Hits = append(res.Hits, sh.view)
-		if sh.view.Score > res.Score {
-			res.Score = sh.view.Score
+		frags := FindFragments(terms, normSeq, idf)
+		for _, h := range ScoreWindows(frags, terms, idf) {
+			pending = append(pending, pendingHit{
+				videoID: rt.videoID,
+				track:   rt.track,
+				hashHex: rt.hashHex,
+				hit:     h,
+			})
+		}
+	}
+	if len(pending) == 0 {
+		return []subtitleGroup{}, nil
+	}
+	sort.SliceStable(pending, func(i, j int) bool { return pending[i].hit.Score > pending[j].hit.Score })
+	if limit := s.maxHits(ctx); limit > 0 && len(pending) > limit {
+		pending = pending[:limit]
+	}
+
+	survivingDocs := s.loadSurvivingDocs(ctx, pending, preloadedDocs)
+
+	byVideo := make(map[uint64]*subtitleGroup)
+	for _, ph := range pending {
+		doc, ok := survivingDocs[ph.hashHex]
+		if !ok {
+			continue
+		}
+		view, ok := s.toView(doc, ph.hit)
+		if !ok {
+			continue
+		}
+		view.Track = ph.track
+		res, ok := byVideo[ph.videoID]
+		if !ok {
+			res = &subtitleGroup{VideoItemID: ph.videoID}
+			byVideo[ph.videoID] = res
+		}
+		res.Hits = append(res.Hits, view)
+		if view.Score > res.Score {
+			res.Score = view.Score
 		}
 	}
 
@@ -386,14 +433,13 @@ func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]sub
 	return groups, nil
 }
 
-// RemoveVideo drops both track documents and their cached SubtitleDocs.
-func (s *Service) RemoveVideo(ctx context.Context, videoID uint64) error {
+// RemoveVideo drops both subtitle track documents and the metadata document
+// from Bleve. Redis subtitle caches are content-addressed by (NormVersion, SHA-256)
+// and therefore never go stale.
+func (s *Service) RemoveVideo(_ context.Context, videoID uint64) error {
 	for _, track := range []string{"cc", "asr", MetaTrack} {
 		if err := Remove(s.idx, videoID, track); err != nil {
 			return fmt.Errorf("RemoveVideo: %w", err)
-		}
-		if s.cache != nil {
-			_ = s.cache.Del(ctx, fmt.Sprintf("upseek:subdoc:%d:%s", videoID, track)).Err()
 		}
 	}
 	return nil
@@ -411,7 +457,7 @@ func termQuery(field, value string) query.Query {
 // the index exists to avoid.
 const (
 	maxMetaIDs      = 20000
-	metaSchemaDocID = "_schema:meta_v2"
+	metaSchemaDocID = "_schema:meta_v3"
 )
 
 // IndexMeta writes the recall-only document for one video, covering title,
@@ -486,7 +532,13 @@ func (s *Service) SplitMetaTerms(rawQuery string) []string {
 // exact here because RuneNGramTokenizer stores one position per rune offset,
 // whereas a plain OR of grams also matches scattered fragments.
 func (s *Service) RecallMeta(ctx context.Context, terms []string) ([]uint64, error) {
-	clause := make([]query.Query, 0, len(terms)+1)
+	return s.RecallMetaFiltered(ctx, terms, Filters{})
+}
+
+// RecallMetaFiltered pushes creator/platform/date filters directly into Bleve
+// alongside the phrase n-gram conjunction on {id}:meta documents.
+func (s *Service) RecallMetaFiltered(ctx context.Context, terms []string, f Filters) ([]uint64, error) {
+	clause := make([]query.Query, 0, len(terms)+2)
 	for _, t := range terms {
 		r := []rune(t)
 		switch {
@@ -497,20 +549,26 @@ func (s *Service) RecallMeta(ctx context.Context, terms []string) ([]uint64, err
 			q.SetField("g1")
 			clause = append(clause, q)
 		case len(r) == 2:
-			clause = append(clause, bleve.NewPhraseQuery([]string{string(r)}, "g2"))
+			clause = append(clause, bleve.NewPhraseQuery([]string{string(r)}, "mg2"))
 		default:
 			grams := make([]string, 0, len(r)-2)
 			for i := 0; i+3 <= len(r); i++ {
 				grams = append(grams, string(r[i:i+3]))
 			}
-			clause = append(clause, bleve.NewPhraseQuery(grams, "g3"))
+			clause = append(clause, bleve.NewPhraseQuery(grams, "mg3"))
 		}
 	}
 	if len(clause) == 0 {
 		return nil, nil
 	}
-	req := bleve.NewSearchRequestOptions(
-		bleve.NewConjunctionQuery(append(clause, termQuery("track", MetaTrack))...), maxMetaIDs, 0, false)
+	clause = append(clause, termQuery("track", MetaTrack))
+	var fNoTrack = f
+	fNoTrack.Track = ""
+	if m := filterQuery(fNoTrack); m != nil {
+		clause = append(clause, m)
+	}
+	req := bleve.NewSearchRequestOptions(bleve.NewConjunctionQuery(clause...), maxMetaIDs, 0, false)
+	req.Score = "none"
 	res, err := s.idx.SearchInContext(ctx, req)
 	if err != nil {
 		return nil, err
@@ -587,44 +645,100 @@ func (s *Service) SyncMeta(ctx context.Context) (int, error) {
 	return n, nil
 }
 
+func buildSubtitleTermQuery(t string) query.Query {
+	r := []rune(t)
+	switch len(r) {
+	case 0:
+		return nil
+	case 1:
+		q := bleve.NewTermQuery(string(r))
+		q.SetField("g1")
+		q.SetBoost(1.0)
+		return q
+	case 2:
+		q := bleve.NewTermQuery(string(r))
+		q.SetField("g2")
+		q.SetBoost(2.0)
+		return q
+	default:
+		// Per-term normalized clauses: high-boost g3 conjunction + low-boost g2
+		// disjunction fallback, keeping total boost O(1) across short and long terms.
+		g3Seen := make(map[string]struct{}, len(r)-2)
+		g3List := make([]string, 0, len(r)-2)
+		for i := 0; i+3 <= len(r); i++ {
+			g := string(r[i : i+3])
+			if _, dup := g3Seen[g]; !dup {
+				g3Seen[g] = struct{}{}
+				g3List = append(g3List, g)
+			}
+		}
+		g3Boost := 2.5 / float64(len(g3List))
+		g3Qs := make([]query.Query, 0, len(g3List))
+		for _, g := range g3List {
+			q := bleve.NewTermQuery(g)
+			q.SetField("g3")
+			q.SetBoost(g3Boost)
+			g3Qs = append(g3Qs, q)
+		}
+		var fullQ query.Query
+		if len(g3Qs) == 1 {
+			fullQ = g3Qs[0]
+		} else {
+			fullQ = bleve.NewConjunctionQuery(g3Qs...)
+		}
+
+		g2Seen := make(map[string]struct{}, len(r)-1)
+		g2List := make([]string, 0, len(r)-1)
+		for i := 0; i+2 <= len(r); i++ {
+			g := string(r[i : i+2])
+			if _, dup := g2Seen[g]; !dup {
+				g2Seen[g] = struct{}{}
+				g2List = append(g2List, g)
+			}
+		}
+		g2Boost := 1.0 / float64(len(g2List))
+		g2Qs := make([]query.Query, 0, len(g2List))
+		for _, g := range g2List {
+			q := bleve.NewTermQuery(g)
+			q.SetField("g2")
+			q.SetBoost(g2Boost)
+			g2Qs = append(g2Qs, q)
+		}
+		return bleve.NewDisjunctionQuery(fullQ, bleve.NewDisjunctionQuery(g2Qs...))
+	}
+}
+
 func (s *Service) recall(ctx context.Context, terms []string, limit int, f Filters) ([]string, error) {
 	if f.VideoItemID != nil {
 		return s.recallVideo(ctx, *f.VideoItemID, f.Track), nil
 	}
-	seen := make(map[string]struct{})
-	var clause []query.Query
-	add := func(term, field string) {
-		if _, ok := seen[field+term]; ok {
-			return
-		}
-		seen[field+term] = struct{}{}
-		q := bleve.NewTermQuery(term)
-		q.SetField(field)
-		clause = append(clause, q)
-	}
+	seenTerms := make(map[string]struct{}, len(terms))
+	termClauses := make([]query.Query, 0, len(terms))
 	for _, t := range terms {
-		r := []rune(t)
-		switch {
-		case len(r) == 1:
-			add(string(r), "g1")
-		default:
-			for i := 0; i+2 <= len(r); i++ {
-				add(string(r[i:i+2]), "g2")
-			}
-			for i := 0; i+3 <= len(r); i++ {
-				add(string(r[i:i+3]), "g3")
-			}
+		if _, dup := seenTerms[t]; dup {
+			continue
+		}
+		seenTerms[t] = struct{}{}
+		if q := buildSubtitleTermQuery(t); q != nil {
+			termClauses = append(termClauses, q)
 		}
 	}
-	if len(clause) == 0 {
+	if len(termClauses) == 0 {
 		return nil, nil
+	}
+
+	var textQ query.Query
+	if len(termClauses) == 1 {
+		textQ = termClauses[0]
+	} else {
+		textQ = bleve.NewDisjunctionQuery(termClauses...)
 	}
 
 	// The track restriction is part of the query, not a post-filter: meta
 	// documents carry title text under the same n-gram fields, and a hit there
 	// would be scored against a transcript it does not belong to.
 	tracks := bleve.NewDisjunctionQuery(termQuery("track", "asr"), termQuery("track", "cc"))
-	final := query.Query(bleve.NewConjunctionQuery(bleve.NewDisjunctionQuery(clause...), tracks))
+	final := query.Query(bleve.NewConjunctionQuery(textQ, tracks))
 	if m := filterQuery(f); m != nil {
 		final = bleve.NewConjunctionQuery(final, m)
 	}
@@ -655,6 +769,9 @@ func (s *Service) newReader() (index.IndexReader, error) {
 }
 
 func (s *Service) idfFunc(ctx context.Context, reader index.IndexReader) IDFFunc {
+	if reader == nil {
+		return func(string, int) float64 { return 1 }
+	}
 	total, _ := reader.DocCount()
 	fields := [...]string{"", "g1", "g2", "g3"}
 	type key struct {
@@ -670,26 +787,159 @@ func (s *Service) idfFunc(ctx context.Context, reader index.IndexReader) IDFFunc
 		if v, ok := memo[k]; ok {
 			return v
 		}
-		tfr, err := reader.TermFieldReader(ctx, []byte(term), fields[n], false, false, false)
-		if err != nil {
-			memo[k] = 0
-			return 0
+		var df uint64
+		if tfr, err := reader.TermFieldReader(ctx, []byte(term), fields[n], false, false, false); err == nil {
+			df = tfr.Count()
+			_ = tfr.Close()
 		}
-		df := tfr.Count()
-		_ = tfr.Close()
-		v := math.Log(1 + float64(total)/(float64(df)+1))
+		// Add +1 to total so an empty Bleve index (total=0, e.g. creators exist
+		// before any video finishes indexing) still yields a positive ln(2) weight.
+		v := math.Log(1 + float64(total+1)/(float64(df)+1))
 		memo[k] = v
 		return v
 	}
 }
 
-// loadDoc reads the CAS subtitle object, caching the parsed doc in redis-cache.
-func (s *Service) loadDoc(ctx context.Context, videoID uint64, track, hashHex string) (Doc, error) {
-	key := fmt.Sprintf("upseek:subdoc:%d:%s", videoID, track)
+type readyTrack struct {
+	videoID uint64
+	track   string
+	hashHex string
+}
+
+type pendingHit struct {
+	videoID uint64
+	track   string
+	hashHex string
+	hit     Hit
+}
+
+func subseqCacheKey(hashHex string) string {
+	return fmt.Sprintf("upseek:subseq:v%d:%s", CurrentNormVersion, hashHex)
+}
+
+func subdocCacheKey(hashHex string) string {
+	return fmt.Sprintf("upseek:subdoc:v%d:%s", CurrentNormVersion, hashHex)
+}
+
+// TODO: 若后续高并发检索场景下需进一步消除本地 Redis MGet 的单次网络往返，可引入
+// github.com/maypok86/otter 按字节权重（cost = len(normSeq)，如 32 MiB 上限）挂一层只读
+// 进程内 L1 缓存；直接复用不可变键 (CurrentNormVersion, hashHex)，天然免主动失效，切勿手写锁链表 LRU。
+//
+// loadNormSeqs resolves pure UTF-8 NormSeq strings for candidate scoring via a
+// single Redis MGet on immutable CAS keys (upseek:subseq:v{ver}:{sha256}),
+// falling back to loadDoc on cold misses.
+func (s *Service) loadNormSeqs(ctx context.Context, ready []readyTrack) (map[string]string, map[string]Doc) {
+	unique := make([]readyTrack, 0, len(ready))
+	seen := make(map[string]struct{}, len(ready))
+	for _, rt := range ready {
+		if _, dup := seen[rt.hashHex]; dup {
+			continue
+		}
+		seen[rt.hashHex] = struct{}{}
+		unique = append(unique, rt)
+	}
+
+	seqs := make(map[string]string, len(unique))
+	docs := make(map[string]Doc)
+	var cold []readyTrack
+	if s.cache != nil && len(unique) > 0 {
+		keys := make([]string, len(unique))
+		for i, rt := range unique {
+			keys[i] = subseqCacheKey(rt.hashHex)
+		}
+		if vals, err := s.cache.MGet(ctx, keys...).Result(); err == nil && len(vals) == len(unique) {
+			for i, rt := range unique {
+				raw, ok := vals[i].(string)
+				if !ok || raw == "" {
+					cold = append(cold, rt)
+					continue
+				}
+				seqs[rt.hashHex] = raw
+			}
+		} else {
+			cold = unique
+		}
+	} else {
+		cold = unique
+	}
+
+	for _, rt := range cold {
+		doc, err := s.loadDoc(ctx, rt.videoID, rt.track, rt.hashHex)
+		if err != nil {
+			continue
+		}
+		seqs[rt.hashHex] = doc.NormSeq
+		docs[rt.hashHex] = doc
+	}
+	return seqs, docs
+}
+
+func (s *Service) loadSurvivingDocs(ctx context.Context, pending []pendingHit, preloaded map[string]Doc) map[string]Doc {
+	out := make(map[string]Doc, len(preloaded)+16)
+	for h, d := range preloaded {
+		out[h] = d
+	}
+	var misses []readyTrack
+	seen := make(map[string]struct{}, len(pending))
+	for _, ph := range pending {
+		if _, ok := out[ph.hashHex]; ok {
+			continue
+		}
+		if _, ok := seen[ph.hashHex]; ok {
+			continue
+		}
+		seen[ph.hashHex] = struct{}{}
+		misses = append(misses, readyTrack{videoID: ph.videoID, track: ph.track, hashHex: ph.hashHex})
+	}
+	if len(misses) == 0 {
+		return out
+	}
+
+	var cold []readyTrack
 	if s.cache != nil {
-		if raw, err := s.cache.Get(ctx, key).Bytes(); err == nil {
+		keys := make([]string, len(misses))
+		for i, rt := range misses {
+			keys[i] = subdocCacheKey(rt.hashHex)
+		}
+		if vals, err := s.cache.MGet(ctx, keys...).Result(); err == nil && len(vals) == len(misses) {
+			for i, rt := range misses {
+				raw, ok := vals[i].(string)
+				if !ok || raw == "" {
+					cold = append(cold, rt)
+					continue
+				}
+				var d Doc
+				if json.Unmarshal([]byte(raw), &d) != nil {
+					cold = append(cold, rt)
+					continue
+				}
+				out[rt.hashHex] = d
+			}
+		} else {
+			cold = misses
+		}
+	} else {
+		cold = misses
+	}
+
+	for _, rt := range cold {
+		if d, err := s.loadDoc(ctx, rt.videoID, rt.track, rt.hashHex); err == nil {
+			out[rt.hashHex] = d
+		}
+	}
+	return out
+}
+
+// loadDoc reads the CAS subtitle object and caches both the raw UTF-8 NormSeq
+// string and full Doc under immutable (NormVersion, SHA-256) keys in redis-cache.
+func (s *Service) loadDoc(ctx context.Context, videoID uint64, track, hashHex string) (Doc, error) {
+	docKey := subdocCacheKey(hashHex)
+	seqKey := subseqCacheKey(hashHex)
+	if s.cache != nil {
+		if raw, err := s.cache.Get(ctx, docKey).Bytes(); err == nil {
 			var d Doc
-			if json.Unmarshal(raw, &d) == nil && (d.Hash == "" || d.Hash == hashHex) {
+			if json.Unmarshal(raw, &d) == nil {
+				_ = s.cache.Set(ctx, seqKey, d.NormSeq, 24*time.Hour).Err()
 				return d, nil
 			}
 		}
@@ -705,8 +955,9 @@ func (s *Service) loadDoc(ctx context.Context, videoID uint64, track, hashHex st
 	d := BuildDoc(videoID, track, segs)
 	d.Hash = hashHex
 	if s.cache != nil {
+		_ = s.cache.Set(ctx, seqKey, d.NormSeq, 24*time.Hour).Err()
 		if enc, err := json.Marshal(d); err == nil {
-			_ = s.cache.Set(ctx, key, enc, 24*time.Hour).Err()
+			_ = s.cache.Set(ctx, docKey, enc, 24*time.Hour).Err()
 		}
 	}
 	return d, nil
@@ -731,8 +982,26 @@ func (s *Service) toView(doc Doc, h Hit) (HitView, bool) {
 	}, true
 }
 
+func joinCueText(left, right string) string {
+	left = strings.TrimSpace(left)
+	right = strings.TrimSpace(right)
+	if left == "" {
+		return right
+	}
+	if right == "" {
+		return left
+	}
+	last, _ := utf8.DecodeLastRuneInString(left)
+	first, _ := utf8.DecodeRuneInString(right)
+	if isCJK(last) || isCJK(first) {
+		return left + right
+	}
+	return left + " " + right
+}
+
 // snippetWindow returns up to 80 runes of context on each side of the hit and
-// the highlight offsets inside the result (§5.1 step 6).
+// the highlight offsets inside the result (§5.1). Adjacent CJK cues join without
+// inserting spurious ASCII spaces.
 func snippetWindow(doc Doc, fromSeg, toSeg int) (string, int, int) {
 	if fromSeg < 0 || fromSeg >= len(doc.Segments) {
 		return "", 0, 0
@@ -743,36 +1012,49 @@ func snippetWindow(doc Doc, fromSeg, toSeg int) (string, int, int) {
 
 	before := ""
 	for i := fromSeg - 1; i >= 0; i-- {
-		before = strings.TrimSpace(doc.Segments[i].Text + " " + before)
+		before = joinCueText(doc.Segments[i].Text, before)
 		if r := []rune(before); len(r) > snippetRunes {
 			before = string(r[len(r)-snippetRunes:])
 			break
 		}
 	}
-	parts := make([]string, 0, toSeg-fromSeg+1)
+	hit := ""
 	for i := fromSeg; i <= toSeg; i++ {
-		parts = append(parts, doc.Segments[i].Text)
+		hit = joinCueText(hit, doc.Segments[i].Text)
 	}
-	hit := strings.Join(parts, " ")
 
 	after := ""
 	for i := toSeg + 1; i < len(doc.Segments); i++ {
-		after = strings.TrimSpace(after + " " + doc.Segments[i].Text)
+		after = joinCueText(after, doc.Segments[i].Text)
 		if r := []rune(after); len(r) >= snippetRunes {
 			after = string(r[:snippetRunes])
 			break
 		}
 	}
 
-	out := before
-	if out != "" {
-		out += " "
+	prefix := before
+	if prefix != "" && hit != "" {
+		last, _ := utf8.DecodeLastRuneInString(prefix)
+		first, _ := utf8.DecodeRuneInString(hit)
+		if !isCJK(last) && !isCJK(first) {
+			prefix += " "
+		}
 	}
-	hlStart := len([]rune(out))
-	out += hit
-	hlEnd := hlStart + len([]rune(hit))
+	hlStart := utf8.RuneCountInString(prefix)
+	out := prefix + hit
+	hlEnd := hlStart + utf8.RuneCountInString(hit)
 	if after != "" {
-		out += " " + after
+		if out == "" {
+			out = after
+		} else {
+			last, _ := utf8.DecodeLastRuneInString(out)
+			first, _ := utf8.DecodeRuneInString(after)
+			if !isCJK(last) && !isCJK(first) {
+				out += " " + after
+			} else {
+				out += after
+			}
+		}
 	}
 	return out, hlStart, hlEnd
 }
