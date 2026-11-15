@@ -24,7 +24,9 @@ services:
     volumes: [mysql_data:/var/lib/mysql]
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-pupseek"]
-      interval: 5s
+      interval: 15s
+      start_period: 30s
+      start_interval: 500ms
       timeout: 3s
       retries: 30
 
@@ -40,7 +42,9 @@ services:
     volumes: [redis_data:/data]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
+      interval: 15s
+      start_period: 10s
+      start_interval: 500ms
       timeout: 3s
       retries: 30
 
@@ -52,7 +56,9 @@ services:
     ports: ["6381:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
+      interval: 15s
+      start_period: 10s
+      start_interval: 500ms
       timeout: 3s
       retries: 30
 
@@ -63,7 +69,9 @@ services:
     volumes: [qdrant_data:/qdrant/storage]
     healthcheck:
       test: ["CMD-SHELL", "bash -c ':> /dev/tcp/localhost/6333' || exit 1"]
-      interval: 5s
+      interval: 15s
+      start_period: 15s
+      start_interval: 500ms
       timeout: 3s
       retries: 30
 
@@ -79,6 +87,7 @@ services:
     # 卷按 (collection,ttl,replication) 严格分类，PUT/Multipart 会申请不同卷类；
     # 默认 max=8 一次组合分裂即耗尽 → "No writable volumes"。槽位惰性分配，放宽到 100。
     restart: "no"
+    stop_grace_period: 3s
     ports: ["9333:9333", "8080:8080", "8888:8888", "8333:8333"]  # TODO(1): 0.0.0.0 暴露，改 127.0.0.1 绑定
     volumes:
       - seaweed_data:/data
@@ -88,7 +97,9 @@ services:
       # 探 9333 会在 raft 选主完成前就报 healthy，s3-init 随后抢跑并失败。
       # S3 是签名端点，未签名请求一律 403，所以用 TCP 探测而非 HTTP 状态码。
       test: ["CMD-SHELL", "nc -z 127.0.0.1 8333"]
-      interval: 2s
+      interval: 15s
+      start_period: 20s
+      start_interval: 500ms
       timeout: 3s
       retries: 60
 
@@ -103,7 +114,9 @@ services:
     restart: "no"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:23646/ >/dev/null 2>&1 || exit 1"]
-      interval: 2s
+      interval: 15s
+      start_period: 15s
+      start_interval: 500ms
       timeout: 3s
       retries: 60
 
@@ -139,13 +152,22 @@ services:
   rmqnamesrv:
     image: apache/rocketmq:5.5.0
     user: root  # 同 rmqbroker：以 root 运行，JVM user.home=/root，日志落 /root/logs
-    command: sh mqnamesrv
+    # mqnamesrv/runserver.sh 未用 exec，直接跑会导致 PID 1 sh 吞掉 SIGTERM、stop 硬等 10s SIGKILL。
+    command:
+      - sh
+      - -c
+      - >-
+        sh mqnamesrv & pid=$$!;
+        trap 'sh mqshutdown namesrv >/dev/null 2>&1 || true; wait "$$pid"' TERM INT;
+        wait "$$pid"
     restart: "no"
     ports: ["9876:9876"]
     volumes: [rmq_namesrv_logs:/root/logs]
     healthcheck:
       test: ["CMD-SHELL", "bash -c ':> /dev/tcp/localhost/9876' || exit 1"]
-      interval: 2s
+      interval: 15s
+      start_period: 15s
+      start_interval: 500ms
       timeout: 3s
       retries: 60
 
@@ -155,21 +177,41 @@ services:
                 # 镜像默认用户 rocketmq(uid=3000) 写 store/lock 被拒 → 以 root 运行绕过
     depends_on:
       rmqnamesrv: {condition: service_healthy}
-    command: sh mqbroker -n rmqnamesrv:9876 -c /home/rocketmq/broker.conf
+    # 启动前向 broker.log 追加 === BOOT === 分隔本轮生命周期，供轻量健康检查判定本轮注册完成；
+    # 同时转发 SIGTERM 到 mqshutdown broker，避免每次 stop 触发 SIGKILL 留下 store/abort 异常恢复。
+    command:
+      - sh
+      - -c
+      - >-
+        mkdir -p /root/logs/rocketmqlogs &&
+        printf '=== BOOT ===\n' >> /root/logs/rocketmqlogs/broker.log &&
+        sh mqbroker -n rmqnamesrv:9876 -c /home/rocketmq/broker.conf & pid=$$!;
+        trap 'sh mqshutdown broker >/dev/null 2>&1 || true; wait "$$pid"' TERM INT;
+        wait "$$pid"
     restart: "no"
+    # Broker 优雅停机需等 PopBufferMerge + 8 个 PopRevive 线程退出并清理 store/abort（实测 ~11–13s），
+    # 默认 10s 会被提前 SIGKILL 导致下次启动触发异常恢复。
+    stop_grace_period: 20s
     ports: ["10909:10909", "10911:10911"]
     volumes:
       - rmq_broker_logs:/root/logs
       - rmq_broker_store:/home/rocketmq/store
       - ./deploy/rocketmq/broker.conf:/home/rocketmq/broker.conf:ro
     healthcheck:
-      # 判据必须是「已在 namesrv 注册」：rocketmq-init 与 rmqproxy 均经 namesrv 解析集群，
-      # 注册前调用会报 clusterName not exists。注意 `mqadmin clusterList` 在集群为空时也退出 0
-      # （只打表头），只看退出码等于没判，必须 grep 集群名。首次注册由 BrokerController 的定时任务完成
-      # （硬编码 10s 初始延迟，实测启动后 11–13s 才可见），这一步天然要等。
-      test: ["CMD-SHELL", "sh mqadmin clusterList -n rmqnamesrv:9876 2>/dev/null | grep -q DefaultCluster || exit 1"]
-      interval: 2s
-      timeout: 10s
+      # 判据必须是「本轮启动已在 namesrv 完成注册」：rocketmq-init 与 rmqproxy（启动建
+      # DefaultHeartBeatSyncerTopic）均经 namesrv 解析 DefaultCluster。首次注册由 BrokerController
+      # 定时任务触发（硬编码 10s 初始延迟）。用 :10911 TCP + broker.log 本轮注册日志替代
+      # `sh mqadmin clusterList`（每次拉起 -Xms1g JVM + Netty shutdownGracefully 固定等 2s）。
+      test:
+        - CMD-SHELL
+        - >-
+          bash -c ':> /dev/tcp/127.0.0.1/10911' 2>/dev/null &&
+          awk '/^=== BOOT ===$$/{ok=0} /Registering current broker to name server completed/{ok=1} END{exit !ok}'
+          /root/logs/rocketmqlogs/broker.log
+      interval: 15s
+      start_period: 25s
+      start_interval: 500ms
+      timeout: 3s
       retries: 60
 
   # 5.x gRPC POP(SimpleConsumer) 入口由独立 rmqproxy（Cluster Mode，:8081）提供，
@@ -181,13 +223,23 @@ services:
       rmqbroker: {condition: service_healthy}
     environment:
       NAMESRV_ADDR: rmqnamesrv:9876
-    command: sh mqproxy -n rmqnamesrv:9876
+    command:
+      - sh
+      - -c
+      - >-
+        sh mqproxy -n rmqnamesrv:9876 & pid=$$!;
+        trap 'sh mqshutdown proxy >/dev/null 2>&1 || true; wait "$$pid"' TERM INT;
+        wait "$$pid"
     restart: "no"
+    # 无状态转发层，默认 grpcShutdownTimeSeconds=30s 会拖慢本地停机。
+    stop_grace_period: 3s
     ports: ["8081:8081"]
     volumes: [rmq_proxy_logs:/root/logs]
     healthcheck:
       test: ["CMD-SHELL", "bash -c ':> /dev/tcp/localhost/8081' || exit 1"]
-      interval: 2s
+      interval: 15s
+      start_period: 15s
+      start_interval: 500ms
       timeout: 3s
       retries: 60
 

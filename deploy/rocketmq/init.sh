@@ -51,7 +51,7 @@ retry_mqadmin() {
 # 走 -c（经 namesrv 解析集群）而不是直连 -b rmqbroker:10911：直连虽可省掉 broker 首次
 # 注册前的等待，但会在 broker 尚未注册时建 topic，且只有单 broker 才成立。注册延迟本身
 # （BrokerController 定时注册任务硬编码 10s 初始延迟）是 5.5 的既有行为，这里选择接受它，
-# 由 compose 的 broker 健康检查（mqadmin clusterList）保证「注册已完成」后才跑本脚本。
+# 由 compose 的 broker 健康检查（:10911 TCP + broker.log 本轮注册日志）保证「注册已完成」后才跑本脚本。
 #
 # topics.json 里 UPSEEK_RETRY_TASK 的属性写成 "+message.type"：AttributeUtil 在建/改两条路径
 # 都把 attributes 当补丁指令解析（仅接受 "+"/"-" 前缀，裸键分别报 "only add attribute is

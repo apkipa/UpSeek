@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# UpSeek 本地一键启动：compose 中间件 -> ASR/视觉推理 -> Go 后端 -> Vite。
+# UpSeek 本地一键启动：compose 中间件 -> ASR/视觉推理 + Vite -> Go 后端。
 # Ctrl+C 按启动的逆序停止；默认连 compose 中间件一起 stop（--keep-infra 可保留）。
 set -Eeuo pipefail
 
@@ -21,7 +21,7 @@ usage() {
   cat <<'EOF'
 Usage: ./dev.sh [options]
 
-启动顺序：compose 中间件 -> ASR/视觉推理 -> Go 后端 -> Vite。
+启动顺序：compose 中间件 -> ASR/视觉推理 + Vite -> Go 后端。
 Ctrl+C 停止所有应用进程；默认随后执行 docker compose stop。
 
 Options:
@@ -120,7 +120,7 @@ cleanup() {
 
   if ((COMPOSE_STARTED && !KEEP_INFRA)); then
     printf '==> stopping middleware\n'
-    "${COMPOSE[@]}" stop -t 10 >/dev/null 2>&1 || true
+    "${COMPOSE[@]}" stop >/dev/null 2>&1 || true
   fi
   printf '==> stopped\n'
 }
@@ -145,86 +145,107 @@ check_port_free() {
 }
 
 wait_port() {
-  local port="$1" name="$2" timeout="${3:-180}" start=$SECONDS
-  printf '  waiting for %-12s :%s' "$name" "$port"
+  local port="$1" name="$2" timeout="${3:-180}" start=$SECONDS announced=0
   while ! port_in_use "$port"; do
+    if ((!announced)); then
+      printf '  waiting for %-12s :%s ...\n' "$name" "$port"
+      announced=1
+    fi
     if ((SECONDS - start >= timeout)); then
-      printf ' timeout\n'
+      printf '  timeout:    %-12s :%s\n' "$name" "$port"
       return 1
     fi
-    printf '.'
-    sleep 1
+    sleep 0.2
   done
-  printf ' ok\n'
+  printf '  ready:      %-12s :%s\n' "$name" "$port"
 }
 
 wait_healthy() {
-  local svc="$1" timeout="${2:-180}" start=$SECONDS cid health
-  printf '  waiting for %-12s healthy' "$svc"
+  local svc="$1" timeout="${2:-180}" start=$SECONDS announced=0 cid health
   while :; do
     cid="$( "${COMPOSE[@]}" ps -q "$svc" 2>/dev/null || true )"
     if [[ -n "$cid" ]]; then
       health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" 2>/dev/null || true)"
       case "$health" in
-        healthy|none) printf ' ok\n'; return 0 ;;
-        unhealthy) printf ' unhealthy\n'; "${COMPOSE[@]}" logs --tail=80 "$svc" || true; return 1 ;;
+        healthy|none) printf '  ready:      %-12s healthy\n' "$svc"; return 0 ;;
+        unhealthy) printf '  unhealthy:  %-12s\n' "$svc"; "${COMPOSE[@]}" logs --tail=80 "$svc" || true; return 1 ;;
       esac
     fi
+    if ((!announced)); then
+      printf '  waiting for %-12s healthy ...\n' "$svc"
+      announced=1
+    fi
     if ((SECONDS - start >= timeout)); then
-      printf ' timeout\n'
+      printf '  timeout:    %-12s healthy\n' "$svc"
       "${COMPOSE[@]}" logs --tail=80 "$svc" || true
       return 1
     fi
-    printf '.'
-    sleep 1
+    sleep 0.2
   done
 }
 
 wait_init() {
-  local svc="$1" timeout="${2:-180}" start=$SECONDS cid state
-  printf '  waiting for %-12s init' "$svc"
+  local svc="$1" timeout="${2:-180}" start=$SECONDS announced=0 cid state
   while :; do
     cid="$( "${COMPOSE[@]}" ps -a -q "$svc" 2>/dev/null || true )"
     if [[ -n "$cid" ]]; then
       state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$cid" 2>/dev/null || true)"
       case "$state" in
-        "exited 0") printf ' ok\n'; return 0 ;;
-        exited*) printf ' failed (%s)\n' "$state"; "${COMPOSE[@]}" logs --tail=80 "$svc" || true; return 1 ;;
+        "exited 0") printf '  ready:      %-12s init\n' "$svc"; return 0 ;;
+        exited*) printf '  failed:     %-12s init (%s)\n' "$svc" "$state"; "${COMPOSE[@]}" logs --tail=80 "$svc" || true; return 1 ;;
       esac
     fi
+    if ((!announced)); then
+      printf '  waiting for %-12s init ...\n' "$svc"
+      announced=1
+    fi
     if ((SECONDS - start >= timeout)); then
-      printf ' timeout\n'
+      printf '  timeout:    %-12s init\n' "$svc"
       "${COMPOSE[@]}" logs --tail=80 "$svc" || true
       return 1
     fi
-    printf '.'
-    sleep 1
+    sleep 0.2
   done
 }
 
+init_up_to_date() {
+  local svc="$1" backing_svc="$2" cid state fin fin_ts backing_cid backing_created backing_ts f mtime
+  shift 2
+  cid="$( "${COMPOSE[@]}" ps -a -q "$svc" 2>/dev/null || true )"
+  [[ -n "$cid" ]] || return 1
+  state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$cid" 2>/dev/null || true)"
+  [[ "$state" == "exited 0" ]] || return 1
+  fin="$(docker inspect -f '{{.State.FinishedAt}}' "$cid" 2>/dev/null || true)"
+  fin_ts="$(date -d "$fin" +%s 2>/dev/null || echo 0)"
+  (( fin_ts > 0 )) || return 1
+  if [[ -n "$backing_svc" ]]; then
+    backing_cid="$( "${COMPOSE[@]}" ps -a -q "$backing_svc" 2>/dev/null || true )"
+    [[ -n "$backing_cid" ]] || return 1
+    backing_created="$(docker inspect -f '{{.Created}}' "$backing_cid" 2>/dev/null || true)"
+    backing_ts="$(date -d "$backing_created" +%s 2>/dev/null || echo 0)"
+    (( backing_ts > 0 && backing_ts <= fin_ts )) || return 1
+  fi
+  for f in "$@"; do
+    mtime="$(stat -c '%Y' "$f" 2>/dev/null || echo 0)"
+    (( mtime <= fin_ts )) || return 1
+  done
+  return 0
+}
+
 ensure_init() {
-  local svc="$1" timeout="${2:-180}" cid state fin fin_ts f mtime stale=0
-  shift $(( $# >= 2 ? 2 : 1 ))
-  if (($#)); then
-    cid="$( "${COMPOSE[@]}" ps -a -q "$svc" 2>/dev/null || true )"
-    if [[ -n "$cid" ]]; then
-      state="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$cid" 2>/dev/null || true)"
-      if [[ "$state" == "exited 0" ]]; then
-        fin="$(docker inspect -f '{{.State.FinishedAt}}' "$cid" 2>/dev/null || true)"
-        fin_ts="$(date -d "$fin" +%s 2>/dev/null || echo 0)"
-        for f in "$@"; do
-          mtime="$(stat -c '%Y' "$f" 2>/dev/null || echo 0)"
-          if (( mtime > fin_ts )); then
-            stale=1
-            break
-          fi
-        done
-      fi
-    fi
-    if ((stale)); then
-      printf '  %-12s config updated; re-running init\n' "$svc"
-      "${COMPOSE[@]}" up -d --no-deps --force-recreate "$svc" >/dev/null 2>&1 || return 1
-    fi
+  local svc="$1" backing_svc="$2" timeout="${3:-180}" cid status
+  shift 3
+  if init_up_to_date "$svc" "$backing_svc" "$@"; then
+    printf '  ready:      %-12s init (up-to-date)\n' "$svc"
+    return 0
+  fi
+  cid="$( "${COMPOSE[@]}" ps -a -q "$svc" 2>/dev/null || true )"
+  status=""
+  if [[ -n "$cid" ]]; then
+    status="$(docker inspect -f '{{.State.Status}}' "$cid" 2>/dev/null || true)"
+  fi
+  if [[ "$status" != "running" ]]; then
+    "${COMPOSE[@]}" up -d --no-deps --force-recreate "$svc" >/dev/null 2>&1 || return 1
   fi
   if wait_init "$svc" "$timeout"; then return 0; fi
   printf '  %-12s init failed; retrying once\n' "$svc"
@@ -266,23 +287,29 @@ ensure_node() {
 }
 
 wait_http() {
-  local name="$1" url="$2" pid="$3" timeout="$4" start=$SECONDS
-  printf '  waiting for %-9s %s' "$name" "$url"
+  local name="$1" url="$2" pid="$3" timeout="$4" start=$SECONDS announced=0
   while :; do
-    if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then
-      printf ' ok\n'
+    if curl -fsS --max-time 1 "$url" >/dev/null 2>&1; then
+      printf '  ready:      %-12s %s\n' "$name" "$url"
       return 0
     fi
     if ! service_alive "$pid"; then
-      printf ' exited\n'
+      printf '  exited:     %-12s %s\n' "$name" "$url"
       return 1
+    fi
+    if [[ "$name" == "backend" && -s "$ROOT/golang/build-errors.log" ]]; then
+      printf '  build failed: %s\n' "$name"
+      return 1
+    fi
+    if ((!announced)); then
+      printf '  waiting for %-12s %s ...\n' "$name" "$url"
+      announced=1
     fi
     if ((SECONDS - start >= timeout)); then
-      printf ' timeout\n'
+      printf '  timeout:    %-12s %s\n' "$name" "$url"
       return 1
     fi
-    printf '.'
-    sleep 1
+    sleep 0.2
   done
 }
 
@@ -334,42 +361,80 @@ check_port_free 8090 backend
 ((INFERENCE)) && check_port_free 8102 visual
 ((FRONTEND)) && check_port_free 5173 frontend
 
+# 第一阶段：先启动 Docker 中间件（此时无后台应用日志抢终端，Compose 原生交互动画保持干净）；
+# 仅在未初始化或配置变更时附带 s3-init / rocketmq-init，热启动跳过重复跑 mqadmin。
 if ((INFRA)); then
   printf '==> starting middleware\n'
   COMPOSE_STARTED=1
-  "${COMPOSE[@]}" up -d
+  UP_SVCS=(
+    mysql redis-core redis-cache qdrant
+    seaweedfs seaweedfs-admin seaweedfs-worker
+    rmqnamesrv rmqbroker rmqproxy
+  )
+  if ! init_up_to_date s3-init seaweedfs "$ROOT/deploy/seaweedfs/lifecycle.json"; then
+    UP_SVCS+=(s3-init)
+  fi
+  if ! init_up_to_date rocketmq-init rmqbroker \
+    "$ROOT/deploy/rocketmq/init.sh" \
+    "$ROOT/deploy/rocketmq/topics.json" \
+    "$ROOT/deploy/rocketmq/groups.json"; then
+    UP_SVCS+=(rocketmq-init)
+  fi
+  "${COMPOSE[@]}" up -d "${UP_SVCS[@]}"
   wait_port 3307 mysql || die "mysql 未就绪"
   wait_port 6380 redis-core || die "redis-core 未就绪"
   wait_port 6381 redis-cache || die "redis-cache 未就绪"
   wait_port 6333 qdrant || die "qdrant 未就绪"
-  wait_port 8333 seaweedfs || die "seaweedfs 未就绪"
+  wait_healthy seaweedfs || die "seaweedfs 未就绪"
+  wait_port 8333 seaweedfs || die "seaweedfs 端口未就绪"
+  ensure_init s3-init seaweedfs 180 "$ROOT/deploy/seaweedfs/lifecycle.json" || die "s3-init 失败"
   wait_healthy rmqbroker || die "rmqbroker 路由注册未就绪"
   wait_healthy rmqproxy || die "rmqproxy 未就绪"
   wait_port 8081 rocketmq || die "rocketmq 未就绪"
-  ensure_init s3-init 180 "$ROOT/deploy/seaweedfs/lifecycle.json" || die "s3-init 失败"
-  ensure_init rocketmq-init 180 \
+  ensure_init rocketmq-init rmqbroker 180 \
     "$ROOT/deploy/rocketmq/init.sh" \
     "$ROOT/deploy/rocketmq/topics.json" \
     "$ROOT/deploy/rocketmq/groups.json" || die "rocketmq-init 失败"
 fi
 
+# 第二阶段：并发拉起无相互依赖的 ASR / 视觉推理与 Vite 前端（实时日志直出）。
 if ((INFERENCE)); then
   if [[ ! -x "$ROOT/python/.venv/bin/python" ]]; then
     printf '==> syncing python environment\n'
     ( cd "$ROOT/python" && uv sync )
   fi
   ( cd "$ROOT/python" && uv run --no-sync python -m upseek_inference.models ) || die "推理模型未就绪"
+fi
 
+if ((FRONTEND)) && [[ ! -d "$ROOT/frontend/node_modules" ]]; then
+  printf '==> installing frontend dependencies\n'
+  ( cd "$ROOT/frontend" && pnpm install --frozen-lockfile )
+fi
+
+if ((INFERENCE)); then
   printf '==> starting inference\n'
   start_service asr "$ROOT/python" uv run --no-sync python -m upseek_inference.serve asr --port 8101
   asr_pid=$LAST_PID
   start_service visual "$ROOT/python" uv run --no-sync python -m upseek_inference.serve visual --port 8102
   visual_pid=$LAST_PID
+fi
 
+if ((FRONTEND)); then
+  printf '==> starting frontend\n'
+  start_service frontend "$ROOT/frontend" pnpm run dev --host 127.0.0.1
+  frontend_pid=$LAST_PID
+fi
+
+if ((INFERENCE)); then
   wait_http asr http://127.0.0.1:8101/readyz "$asr_pid" 600 || die "ASR 未就绪"
   wait_http visual http://127.0.0.1:8102/readyz "$visual_pid" 600 || die "视觉服务未就绪"
 fi
+if ((FRONTEND)); then
+  wait_http frontend http://127.0.0.1:5173/ "$frontend_pid" 120 || die "前端未就绪"
+fi
 
+# 第三阶段：启动 Go 后端。
+rm -f "$ROOT/golang/build-errors.log"
 if ((RELOAD)); then
   printf '==> starting backend (air, live reload)\n'
   start_service backend "$ROOT/golang" "$AIR_BIN" -c .air.toml
@@ -380,17 +445,6 @@ else
 fi
 backend_pid=$LAST_PID
 wait_http backend http://127.0.0.1:8090/readyz "$backend_pid" 120 || die "后端未就绪"
-
-if ((FRONTEND)); then
-  if [[ ! -d "$ROOT/frontend/node_modules" ]]; then
-    printf '==> installing frontend dependencies\n'
-    ( cd "$ROOT/frontend" && pnpm install --frozen-lockfile )
-  fi
-  printf '==> starting frontend\n'
-  start_service frontend "$ROOT/frontend" pnpm run dev --host 127.0.0.1
-  frontend_pid=$LAST_PID
-  wait_http frontend http://127.0.0.1:5173/ "$frontend_pid" 120 || die "前端未就绪"
-fi
 
 printf '\n==> all services ready\n'
 if ((FRONTEND)); then
