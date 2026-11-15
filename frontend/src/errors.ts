@@ -20,6 +20,7 @@ const MESSAGES: Record<string, string> = {
   record_already_terminal: '任务已结束，不能重复操作',
   invalid_target: '不支持的重做目标',
   no_subtitles: '还没有可用字幕，无法生成导读',
+  llm_not_configured: '尚未启用 AI 导读模型，请先前往「管理 → AI 模型」添加并启用',
   upload_session_lost: '上传会话已丢失，请重新上传',
   upload_session_not_found: '上传会话不存在或已过期，请重新上传',
   invalid_session_id: '上传会话标识无效',

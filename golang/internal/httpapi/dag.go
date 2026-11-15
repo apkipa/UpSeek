@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 
+	"upseek/internal/providers"
 	"upseek/internal/tasks"
 )
 
@@ -38,5 +39,5 @@ func (s *Server) summaryAuto(ctx context.Context) bool {
 	if s.cfg == nil {
 		return false
 	}
-	return s.cfg.Bool(ctx, "summary.auto", "enabled", false)
+	return s.cfg.Bool(ctx, "summary.auto", "enabled", false) && providers.LLMConfigured(ctx, s.cfg)
 }

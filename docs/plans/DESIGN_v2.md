@@ -75,7 +75,7 @@ Go 二进制支持通过 `role: all | master | worker` 合跑或物理拆分部�
 ### 2.3 运行期配置 `sys_config` 与模型空间隔离
 
 `sys_config(cfg_key, cfg_value JSON)` 经 `redis-cache` 30s TTL 缓存，派发工单时将所需配置快照注入 `WorkMessage`：
-* **AI Provider**（`ai.{visual,asr,llm}.config`）：结构统一为 `{"active_model": "<key>", "models": {"<key>": {"driver": "local_python | openai_compat | bailian | stub", ...}}}`，写入时探活校验。其中 `ai.visual.config` 的 `<key>` 即**向量空间 `modelSpaceId`**，对应独立 Qdrant 集合 `visual_frames_{modelSpaceId}`：写入按工单快照空间并落戳 `video_item.visual_model`，检索仅查当前 `active_model` 空间，不一致的已就绪条目在读时派生 `OUTDATED`。
+* **AI Provider**（`ai.{visual,asr,llm}.config`）：结构统一为 `{"active_model": "<key>", "models": {"<key>": {"driver": "...", ...}}}`，各阶段驱动按协议严格隔离（`visual`：`local_python | openai_compat | bailian`；`asr`：`local_python`；`llm`：`openai_compat`），写入时探活校验。`ai.llm.config` 默认 `{"active_model": "", "models": {}}`，`active_model` 为空表示未启用 AI 导读（手动触发或重做导读返回 `409 llm_not_configured`，`summary.auto` 在未启用导读模型时不挂载末位 `SUMMARY` 工单）。其中 `ai.visual.config` 的 `<key>` 即**向量空间 `modelSpaceId`**，对应独立 Qdrant 集合 `visual_frames_{modelSpaceId}`：写入按工单快照空间并落戳 `video_item.visual_model`，检索仅查当前 `active_model` 空间，不一致的已就绪条目在读时派生 `OUTDATED`。
 * **平台与系统旋钮**：`extractor.bilibili`（`sessdata`）、`summary.auto`（默认 `false`）、`task.retention`（默认成功 `30d` / 失败 `90d`）、`search.subtitle.candidates`（默认 `300`，范围 `50~5000`）、`search.subtitle.m`（默认 `2000`）、`search.visual.k`（默认 `1000`）、`ratelimit.{login,search,ingest,summary}`。
 
 ### 2.4 启动配置 `config.yaml`
@@ -126,7 +126,7 @@ Go 二进制支持通过 `role: all | master | worker` 合跑或物理拆分部�
 | **`DEMUX`** | `DEMUX_MEDIA`<br>(`CG_GO_DEMUX`) | 读取 `blobs/xx/{video_hash}`，Cgo 探测时长、取首张非黑帧封面、Stream Copy 分离纯音轨至 `tmp/{task_id}/` | `Promote` 音轨与封面，置 `media_status = 'READY'`；提拔 `ASR`、`VISUAL` |
 | **`ASR`** | `TRANSCRIBE_AUDIO`<br>(`CG_GO_ASR`) | 无音轨直接报空；否则拉纯音轨（`>600s` 按 `540s/10s` 本地切片）以 `multipart/form-data` 调 Python ASR，合并接缝写 `tmp/{task_id}/asr.json` | `Promote` 字幕，置 `asr_status = READY \| EMPTY`；内联更新双轨 Bleve 文档并置 `norm_version = CurrentNormVersion`；按需提拔 `SUMMARY` |
 | **`VISUAL`** | `EMBED_VISUAL`<br>(`CG_GO_VISUAL`) | 拉视频流，Cgo 解码 + `MAD <= 3.0` 折叠 $\to$ 有界 Channel 背压 $\to$ Base64 批量调 Embedding $\to$ $\tau=0.96$ Medoid 聚簇写 `tmp/{task_id}/visual.json` | 读并删 `visual.json`，对 Qdrant `visual_frames_{space}` 执行 `DeleteByFilter(video_item_id) + Upsert`，置 `visual_status` 与 `visual_model = space`；按需提拔 `SUMMARY` |
-| **`SUMMARY`** | `GENERATE_SUMMARY`<br>(`CG_GO_SUMMARY`) | 双轨皆空直接报空；否则读双轨字幕与封面（视觉模型附 Base64 封面），调 LLM 写含血缘哈希的 `tmp/{task_id}/summary.json` | `Promote` 导读，置 `summary_status = READY \| EMPTY` 与 `summary_hash` |
+| **`SUMMARY`** | `GENERATE_SUMMARY`<br>(`CG_GO_SUMMARY`) | 双轨皆空直接报空；否则读双轨字幕与封面（视觉模型附 Base64 封面），以 SSE 流式调 LLM 并经结构校验后写含血缘哈希的 `tmp/{task_id}/summary.json` | `Promote` 导读，置 `summary_status = READY \| EMPTY` 与 `summary_hash` |
 
 * **无断点幂等重跑实测依据**：实测视觉流吞吐达 **`19 ~ 20× 实时`**（PPT/教程类 `87 ~ 99×`，407.5s 视频合计 `20.5s`，见 [`EXPERIMENTS_VISUAL.md`](EXPERIMENTS_VISUAL.md)），听觉流达 **`23 ~ 85× 实时`**（180s 口播 `7.78s`，见 [`EXPERIMENTS_ASR.md`](EXPERIMENTS_ASR.md)），且 GOP 解码与静帧折叠为顺序状态机，故全部 Worker 失败重试一律从头幂等重跑。
 * **重做（`POST /api/v1/videos/{id}/redo`）**：`media` 派发 `{FETCH|DEMUX, ASR, VISUAL}`；`visual / asr / summary` 派发对应单节点；`index` 由 Master 从 `blobs/` 直接同步毫秒级重刷 Bleve。
@@ -143,12 +143,15 @@ Go 二进制支持通过 `role: all | master | worker` 合跑或物理拆分部�
 ### 4.2 听觉流：长音频分段缝合与内联字符倒排
 1. **双轨独立 CAS 与热词增强**：原生 CC 与自建 ASR（注入 `creator.name` 与长度 $\le 15$ 的短标签作为热词）分别按真实内容哈希存入 `blobs/xx/{cc_hash}` 与 `blobs/xx/{asr_hash}`。
 2. **长音频（`> 600s`）本地切分与二进制直传**：`≤ 600s` 直接 `multipart/form-data` 流式 POST；`> 600s` 在本地按片长 `540s` + 重叠 `10s` Stream Copy 切分逐片 POST，说话人标片序号（`S01@0`），在 10s 重叠窗按邻近句界 + 保守前后缀 LCS 去重合并。
-3. **归一化序列与内联 Bleve 索引**：
+3. **推理前后置确定性护栏**（实测依据见 [`EXPERIMENTS_ASR.md`](EXPERIMENTS_ASR.md) §5.4、§5.13）：
+   * **全片静音短路与尾部静音裁剪**：按 `100ms` 窗统计 16kHz 波形电平，峰值窗 `RMS < 1e-3` 直接免进 GPU 空返回；否则以有声窗参考电平（`max(P95, 第 4 高有声窗)`，兼顾抗单帧爆音与长底噪稀疏语音）的 `1.5%`（钳位 `[5e-4, 5e-3]`）从片尾向前裁去连续静音/残响底噪（最多保留 `100ms` 收尾余量，不动片头、零时间戳偏移），消除尾部静音导致的标记坍缩与伴奏歌曲首步 `<|im_end|>` 误早停。
+   * **复读环早停与单趟状态机解析**：CUDAGraph 解码循环每 `256` 步检测周期性 Token 复读与连续空时间戳环并提前截断；输出经 $O(N)$ 字符状态机解析 `[start][Sxx]text[end]`，对漏打 `[Sxx]` 的合法时间窗段默认回退赋 `"S01"`，并丢弃无时间戳幻觉碎文本与空标签段。
+4. **归一化序列与内联 Bleve 索引**：
    * `BuildDoc` 按 `StartMs` 稳定排序；相邻段静音 `dt > 2000ms` 时写入 `min(gapMax+1, max(1, dt/250ms))` 个 `\x00` 虚拟间距符（`> 5s` 自动超出 `gapMax=20` 断窗）；说话人切换写入单字节 `\x00`；同人且 `dt <= 2.0s` 时 CJK 无缝贴合、拉丁/数字插单空格。
    * 字幕文档 `"{id}:cc"` / `"{id}:asr"` 写入 `./data/bleve/subtitles_v{CurrentNormVersion}.bleve`（`ScoringModel = "bm25"`；字幕 `g1/g2/g3` 关闭 `IncludeTermVectors`，仅 `{id}:meta` 额外写带位置向量的 `mg2/mg3`）。`redis-cache` 中 `upseek:subseq:v{N}:{sha256_hex}`（纯 UTF-8 归一化串）与 `upseek:subdoc:v{N}:{sha256_hex}` 按版本与内容哈希不可变寻址，天然免失效；启动时 `SyncSubtitles` / `SyncMeta` 自动补齐旧版本条目。
 
 ### 4.3 按需 AI 结构化导读
-`SUMMARY` Worker 组合非空双轨字幕与简介（激活模型设 `vision: true` 时附 Base64 封面），产出 `{"overall_summary": "...", "chapters": [{"start_sec", "end_sec", "title", "summary"}], "src_asr_hash": "...", "src_cc_hash": "..."}` 晋升入 `blobs/`；详情页比对当前 `video_item` 的 `asr_hash / cc_hash` 与内嵌血缘哈希，变化时返回 `stale: true`。
+`SUMMARY` Worker 组合非空双轨字幕（按轨分区并附显式秒数 `[Ns | MM:SS]`）与简介（激活模型设 `vision: true` 时附 Base64 封面；关键帧雪碧图辅助导读留作 **TODO**），在系统提示词内嵌目标 JSON 结构契约，通过 OpenAI 兼容 `/chat/completions` **SSE 流式协议**（`stream: true` + 单块空闲超时 `90s`，配合通用 `response_format: {"type": "json_object"}` 及不支持时的无参回退，兼容推理模型的长思考心跳 `reasoning_content` 与反向代理读超时，实测依据见 [`DECISIONS.md`](../DECISIONS.md)）获取并校验非空 `{"overall_summary": "...", "chapters": [{"start_sec", "end_sec", "title", "summary"}], "src_asr_hash": "...", "src_cc_hash": "..."}` 后晋升入 `blobs/`；详情页比对当前 `video_item` 的 `asr_hash / cc_hash` 与内嵌血缘哈希，变化时返回 `stale: true`。
 
 ---
 

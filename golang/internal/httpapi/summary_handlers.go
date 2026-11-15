@@ -13,17 +13,22 @@ import (
 	"upseek/internal/blob"
 	"upseek/internal/cas"
 	"upseek/internal/db"
+	"upseek/internal/providers"
 	"upseek/internal/tasks"
 )
 
 // createSummary queues a standalone SUMMARY dispatch for the video. It requires
-// at least one READY subtitle track and a free SUMMARY slot.
+// an active LLM model, at least one READY subtitle track, and a free SUMMARY slot.
 func (s *Server) createSummary(c *gin.Context) {
 	videoID, ok := s.videoIDParam(c)
 	if !ok {
 		return
 	}
 	ctx := c.Request.Context()
+	if s.cfg != nil && !providers.LLMConfigured(ctx, s.cfg) {
+		fail(c, http.StatusConflict, "llm_not_configured")
+		return
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

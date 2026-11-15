@@ -10,10 +10,25 @@ import (
 	"testing"
 )
 
-func TestValidateStubConfig(t *testing.T) {
-	raw := []byte(`{"active_model":"s","models":{"s":{"driver":"stub","dim":8}}}`)
-	if err := Validate(context.Background(), KeyVisual, raw); err != nil {
-		t.Fatalf("stub config: %v", err)
+func TestValidateUnconfiguredLLM(t *testing.T) {
+	if err := Validate(context.Background(), KeyLLM, []byte(`{"active_model":"","models":{}}`)); err != nil {
+		t.Fatalf("unconfigured LLM should be valid: %v", err)
+	}
+	withSavedInactive := []byte(`{"active_model":"","models":{"ds":{"driver":"openai_compat","endpoint":"https://api.deepseek.com/v1","model":"deepseek-chat"}}}`)
+	if err := Validate(context.Background(), KeyLLM, withSavedInactive); err != nil {
+		t.Fatalf("paused LLM with saved models should be valid: %v", err)
+	}
+	if err := Validate(context.Background(), KeyVisual, []byte(`{"active_model":"","models":{}}`)); err == nil {
+		t.Fatal("visual must reject empty active_model")
+	}
+}
+
+func TestValidateRejectsStubDriverEverywhere(t *testing.T) {
+	raw := []byte(`{"active_model":"s","models":{"s":{"driver":"stub","endpoint":"http://127.0.0.1:8000"}}}`)
+	for _, key := range []string{KeyVisual, KeyASR, KeyLLM} {
+		if err := Validate(context.Background(), key, raw); err == nil || !strings.Contains(err.Error(), "not allowed") {
+			t.Fatalf("%s accepted removed stub driver: %v", key, err)
+		}
 	}
 }
 
@@ -81,14 +96,14 @@ func TestValidateRejectsASRReadyzWithoutModel(t *testing.T) {
 }
 
 func TestValidateRejectsActiveModelOutsideModels(t *testing.T) {
-	raw := []byte(`{"active_model":"missing","models":{"s":{"driver":"stub","dim":8}}}`)
+	raw := []byte(`{"active_model":"missing","models":{"s":{"driver":"local_python","endpoint":"http://127.0.0.1:8102","dim":2048}}}`)
 	if err := Validate(context.Background(), KeyVisual, raw); err == nil {
 		t.Fatal("expected active_model validation failure")
 	}
 }
 
 func TestMaskAndMergeCredential(t *testing.T) {
-	raw := []byte(`{"active_model":"s","models":{"s":{"driver":"stub","dim":8,"credential":"sk-1234567890"}}}`)
+	raw := []byte(`{"active_model":"s","models":{"s":{"driver":"openai_compat","endpoint":"https://api.deepseek.com/v1","model":"deepseek-chat","credential":"sk-1234567890"}}}`)
 	masked, err := Mask(raw)
 	if err != nil {
 		t.Fatalf("mask: %v", err)
@@ -134,5 +149,34 @@ func TestValidateOpenAICompatNormalizesEndpoints(t *testing.T) {
 		if err := Validate(context.Background(), KeyLLM, raw); err != nil {
 			t.Fatalf("endpoint %q rejected: %v", ep, err)
 		}
+	}
+}
+
+func TestValidateRejectsCrossStageLLMDrivers(t *testing.T) {
+	for _, drv := range []string{"local_python", "bailian"} {
+		raw := []byte(fmt.Sprintf(`{"active_model":"x","models":{"x":{"driver":%q,"endpoint":"http://127.0.0.1:8101"}}}`, drv))
+		if err := Validate(context.Background(), KeyLLM, raw); err == nil || !strings.Contains(err.Error(), "not allowed") {
+			t.Fatalf("LLM accepted non-LLM driver %q: %v", drv, err)
+		}
+	}
+}
+
+func TestListRemoteModelsResolvesMaskedCredential(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sk-real-secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"qwen-plus"},{"id":"deepseek-chat"},{"id":"qwen-plus"}]}`))
+	}))
+	defer srv.Close()
+
+	existing := []byte(fmt.Sprintf(`{"active_model":"ds","models":{"ds":{"driver":"openai_compat","endpoint":%q,"credential":"sk-real-secret"}}}`, srv.URL))
+	models, err := ListRemoteModels(context.Background(), srv.URL, "sk-***", "ds", existing)
+	if err != nil {
+		t.Fatalf("ListRemoteModels: %v", err)
+	}
+	if got := strings.Join(models, ","); got != "deepseek-chat,qwen-plus" {
+		t.Fatalf("models = %q, want deepseek-chat,qwen-plus", got)
 	}
 }

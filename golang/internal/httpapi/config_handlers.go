@@ -188,3 +188,37 @@ func (s *Server) testAIConfig(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "key": key, "config": json.RawMessage(masked)})
 }
+
+type listAIModelsRequest struct {
+	ModelKey   string `json:"model_key"`
+	Endpoint   string `json:"endpoint"`
+	Credential string `json:"credential"`
+}
+
+// listAIModels fetches /models from an OpenAI-compatible endpoint so the admin
+// drawer can offer a model picker without exposing stored credentials.
+func (s *Server) listAIModels(c *gin.Context) {
+	key, ok := aiConfigKeys[c.Param("name")]
+	if !ok {
+		fail(c, http.StatusBadRequest, "unknown_config")
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxSmallJSONBody)
+	var req listAIModelsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		fail(c, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	ctx := c.Request.Context()
+	existing, err := s.cfg.Get(ctx, key)
+	if err != nil && !errors.Is(err, db.ErrConfigNotFound) {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+	models, err := providers.ListRemoteModels(ctx, req.Endpoint, req.Credential, req.ModelKey, existing)
+	if err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "invalid_config", "detail": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"models": models})
+}

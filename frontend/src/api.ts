@@ -597,6 +597,8 @@ export const api = {
     call<{ key: string; config: ProviderConfig }>('/api/v1/config/ai/' + name, jsonInit(body, 'PUT')),
   testAIConfig: (name: AIConfigName, body: ProviderConfig) =>
     call<{ ok: boolean }>('/api/v1/config/ai/' + name + '/test', jsonInit(body)),
+  listAIModels: (name: AIConfigName, body: { model_key?: string; endpoint: string; credential?: string }) =>
+    call<{ models: string[] }>('/api/v1/config/ai/' + name + '/models', jsonInit(body)),
   sysConfigs: () => call<{ items: SysConfigItem[] }>('/api/v1/config/sys'),
   patchSysConfigs: (body: SysConfigPatch) =>
     call<{ items: SysConfigItem[] }>('/api/v1/config/sys', jsonInit(body, 'PATCH')),

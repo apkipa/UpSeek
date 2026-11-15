@@ -114,9 +114,9 @@ pnpm run build     # 产物输出至 dist/
 
 | `cfg_key` | 默认值摘要 | 说明 |
 |---|---|---|
-| `ai.visual.config` | `active_model: "wemm_2b_2048d"`（`local_python` `127.0.0.1:8102`，`dim: 2048`，`batch_size: 32`） | `models` 的 key 即向量空间 `visual_frames_{key}`；支持 `local_python \| openai_compat \| bailian \| stub` |
+| `ai.visual.config` | `active_model: "wemm_2b_2048d"`（`local_python` `127.0.0.1:8102`，`dim: 2048`，`batch_size: 32`） | `models` 的 key 即向量空间 `visual_frames_{key}`；支持 `local_python \| openai_compat \| bailian` |
 | `ai.asr.config` | `active_model: "moss_transcribe"`（`local_python` `127.0.0.1:8101`） | 一期实现 `local_python` |
-| `ai.llm.config` | `active_model: "stub"` | 支持 `local_python \| openai_compat \| bailian \| stub`；条目设 `"vision": true` 时导读附送封面图 |
+| `ai.llm.config` | `{"active_model":"","models":{}}`（默认未启用） | 支持 `openai_compat`；`active_model` 为空表示未启用导读；条目设 `"vision": true` 时导读附送封面图 |
 | `extractor.bilibili` | `{"sessdata":""}` | 留空或失效时需登录的 CC 字幕保持 `PENDING`，公开元数据与音视频正常抓取 |
 | `summary.auto` | `{"enabled":false}` | 建档时是否自动挂载末位 `SUMMARY` 工单 |
 | `task.retention` | `{"done_days":30,"failed_days":90}` | 终态任务组自动清理天数 |
@@ -126,7 +126,7 @@ pnpm run build     # 产物输出至 dist/
 | `ratelimit.login` / `ratelimit.search` / `ratelimit.ingest` / `ratelimit.summary` | `60s` 窗默认 `20 / 60 / 10 / 5` | 结构均为 `{"limit": N, "window_sec": W}` |
 
 ### 5.2 管理与自服务接口速查
-- **运行配置（ADMIN）**：`GET /api/v1/config/ai`（`credential` 自动脱敏，原样回传自动还原库内明文）、`PUT /api/v1/config/ai/{visual|asr|llm}`（落库前自动探活校验）、`POST /api/v1/config/ai/{name}/test`（草稿探活）、`GET | PATCH /api/v1/config/sys`。
+- **运行配置（ADMIN）**：`GET /api/v1/config/ai`（`credential` 自动脱敏，原样回传自动还原库内明文）、`PUT /api/v1/config/ai/{visual|asr|llm}`（落库前自动探活校验）、`POST /api/v1/config/ai/{name}/test`（草稿探活）、`POST /api/v1/config/ai/{name}/models`（探测远端 `/models` 列表）、`GET | PATCH /api/v1/config/sys`。
 - **用户管理（ADMIN）**：`GET | POST /api/v1/users`、`PATCH | DELETE /api/v1/users/{id}`（禁用、改角色、改密或 `revoke_sessions: true` 均即时清空该用户全部 Redis 会话；保护自身与最后一个活跃 ADMIN）。
 - **账号自服务（全角色）**：`POST /api/v1/auth/password`、`POST /api/v1/auth/sessions/revoke-others`。
 - **两类日志区分**：进程运维日志由 `log/slog` + zap 输出至标准输出（含 `request_id` 与 MQ `trace_id`）；前端任务中心的“运行日志”独立存于 `redis-core` `upseek:task:log:{group_id}`（TTL `7d`，上限 200 条）。
@@ -136,7 +136,7 @@ pnpm run build     # 产物输出至 dist/
 打开 `http://127.0.0.1:5173`，使用默认开发账号 `admin / admin1234` 登录（或 `POST /api/v1/auth/login`）：
 
 1. **新建归档（`/new`）**：测试「链接抓取」粘贴 B 站视频预览勾选入库（`POST /extract/preview` 单次上限 20 条，主页遇 `-352` 风控提示配 `sessdata`），或「本地文件」选定/新建创作者后分片上传（重复传同一文件验证秒传软确认弹窗）。
-2. **管线与导读（`/library/video/{id}`）**：观察五轨状态徽标随 SSE 推进至 `READY / EMPTY`；配置可用 LLM（或默认 `stub`）手动触发一次「AI 导读」生成章节时间轴。
+2. **管线与导读（`/library/video/{id}`）**：观察五轨状态徽标随 SSE 推进至 `READY / EMPTY`；在 `/admin/ai` 添加并启用 LLM 后手动触发一次「AI 导读」生成章节时间轴。
 3. **多模态检索（`/library`）**：空查询确认底线 Tab 仅展示 `[视频] · [创作者]`；输入标题、台词、创作者名或 `BV/av` 号回车，确认默认进入 `[综合]` 混排并展示细分计数角标；切换 `[视频]`、`[台词]`、`[画面帧]`（含粘贴截图与局部裁剪，通过水平时间轴热力条或「命中明细」抽屉跳秒）。
 4. **三级空间联动**：点击卡片创作者进入 `/library/creator/{id}` 执行创作者内四维检索，浏览器后退确认恢复原筛选与滚动位置。
 

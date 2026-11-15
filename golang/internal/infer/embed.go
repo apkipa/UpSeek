@@ -3,13 +3,9 @@ package infer
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
-	"math/rand"
 	"net/http"
 	"time"
 
@@ -151,46 +147,4 @@ func (e *HTTPEmbedder) call(ctx context.Context, input any, want int, fusion *bo
 		vecs[d.Index] = d.Embedding
 	}
 	return vecs, nil
-}
-
-// StubEmbedder produces deterministic vectors so the pipeline can be exercised
-// without a GPU. Identical inputs map to identical vectors; different inputs are
-// unrelated, which is enough to validate the write/search state machine.
-type StubEmbedder struct{ dim int }
-
-func NewStubEmbedder(dim int) *StubEmbedder { return &StubEmbedder{dim: dim} }
-
-func (s *StubEmbedder) Dimension() int { return s.dim }
-
-func (s *StubEmbedder) EmbedImages(_ context.Context, urls []string) ([][]float32, error) {
-	out := make([][]float32, len(urls))
-	for i, u := range urls {
-		out[i] = s.vector(DocumentInstruction + " |image| " + u)
-	}
-	return out, nil
-}
-
-func (s *StubEmbedder) EmbedText(_ context.Context, text string) ([]float32, error) {
-	return s.vector(text), nil
-}
-
-func (s *StubEmbedder) EmbedImage(_ context.Context, image, instruction string) ([]float32, error) {
-	return s.vector(instruction + " |image| " + image), nil
-}
-
-func (s *StubEmbedder) vector(seed string) []float32 {
-	sum := sha256.Sum256([]byte(seed))
-	r := rand.New(rand.NewSource(int64(binary.LittleEndian.Uint64(sum[:8]))))
-	v := make([]float32, s.dim)
-	var norm float64
-	for i := range v {
-		x := r.Float64()*2 - 1
-		v[i] = float32(x)
-		norm += x * x
-	}
-	norm = math.Sqrt(norm)
-	for i := range v {
-		v[i] = float32(float64(v[i]) / norm)
-	}
-	return v
 }

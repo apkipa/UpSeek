@@ -9,7 +9,6 @@ const (
 	DriverLocalPython  = "local_python"
 	DriverOpenAICompat = "openai_compat"
 	DriverBailian      = "bailian"
-	DriverStub         = "stub"
 
 	DefaultEmbedDim   = 2048
 	DefaultBatchSize  = 32
@@ -39,8 +38,6 @@ func BuildEmbedder(space, driver, endpoint, credential, model string, dim int) (
 		dim = DefaultEmbedDim
 	}
 	switch driver {
-	case DriverStub:
-		return NewStubEmbedder(dim), nil
 	case DriverLocalPython, DriverOpenAICompat, DriverBailian:
 		if endpoint == "" {
 			return nil, fmt.Errorf("infer: visual model %q needs an endpoint", space)
@@ -66,11 +63,9 @@ func BuildASR(driver, endpoint string) (*ASRClient, error) {
 }
 
 // BuildLLM instantiates an LLMClient from a stateless WorkMessage snapshot.
-func BuildLLM(driver, endpoint, credential, model string, durationSec int) (LLMClient, error) {
+func BuildLLM(driver, endpoint, credential, model string) (LLMClient, error) {
 	switch driver {
-	case DriverStub:
-		return NewStubLLM(durationSec), nil
-	case DriverOpenAICompat, DriverBailian, DriverLocalPython:
+	case DriverOpenAICompat:
 		if endpoint == "" {
 			return nil, fmt.Errorf("infer: llm driver %q needs an endpoint", driver)
 		}

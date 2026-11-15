@@ -11,6 +11,7 @@ import (
 
 	"upseek/internal/extractor"
 	"upseek/internal/orchestrator"
+	"upseek/internal/providers"
 	"upseek/internal/tasks"
 )
 
@@ -153,6 +154,10 @@ func (s *Server) redoVideo(c *gin.Context) {
 			return
 		}
 	case "summary":
+		if s.cfg != nil && !providers.LLMConfigured(ctx, s.cfg) {
+			fail(c, http.StatusConflict, "llm_not_configured")
+			return
+		}
 		if ccStatus != tasks.TrackReady && asrStatus != tasks.TrackReady {
 			fail(c, http.StatusConflict, "no_subtitles")
 			return

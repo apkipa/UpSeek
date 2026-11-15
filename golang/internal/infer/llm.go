@@ -1,18 +1,55 @@
 package infer
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"upseek/internal/retry"
 	"upseek/internal/throttle"
 )
+
+const (
+	defaultHeaderTimeout     = 90 * time.Second
+	defaultStreamIdleTimeout = 90 * time.Second
+	maxLLMResponseBytes      = 8 << 20
+)
+
+var (
+	// ErrStreamIdle indicates no SSE bytes arrived within the per-chunk idle window.
+	ErrStreamIdle = errors.New("stream idle timeout")
+	// ErrTruncated indicates generation hit max_tokens before finishing the JSON object.
+	ErrTruncated = errors.New("output truncated at max_tokens")
+)
+
+// StreamProgress reports cumulative characters received during an SSE chat stream.
+type StreamProgress struct {
+	ReasoningChars int
+	ContentChars   int
+}
+
+type streamProgressKey struct{}
+
+// WithStreamProgress attaches an optional observer invoked as SSE chunks arrive.
+func WithStreamProgress(ctx context.Context, fn func(StreamProgress)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, streamProgressKey{}, fn)
+}
+
+func streamProgressFromContext(ctx context.Context) func(StreamProgress) {
+	fn, _ := ctx.Value(streamProgressKey{}).(func(StreamProgress))
+	return fn
+}
 
 // LLMClient asks a chat model for one structured JSON document.
 type LLMClient interface {
@@ -27,23 +64,28 @@ type VisionLLM interface {
 	CompleteJSONWithImage(ctx context.Context, system, user, imageURL string, schema map[string]any) ([]byte, error)
 }
 
-// HTTPLLM speaks the OpenAI-compatible /chat/completions contract directly.
-// The official SDK links every generated API surface (including realtime and
-// websocket types); this deployment only needs one non-streaming call, so the
-// narrower client keeps the dependency graph and binary smaller.
+// HTTPLLM speaks the OpenAI-compatible /chat/completions contract over SSE
+// (stream: true) so reasoning tokens and incremental deltas keep reverse proxies
+// and NAT gateways alive throughout long completions.
 type HTTPLLM struct {
-	base  string
-	key   string
-	model string
-	hc    *http.Client
+	base        string
+	key         string
+	model       string
+	hc          *http.Client
+	idleTimeout time.Duration
 }
 
 func NewHTTPLLM(base, key, model string) *HTTPLLM {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = defaultHeaderTimeout
 	return &HTTPLLM{
 		base:  OpenAIBaseURL(base),
 		key:   key,
 		model: model,
-		hc:    &http.Client{Timeout: 5 * time.Minute},
+		// No fixed wall-clock Client.Timeout: active SSE streams are guarded by
+		// per-chunk idleTimeout so long reasoning + long-video summaries never abort mid-flight.
+		hc:          &http.Client{Transport: tr},
+		idleTimeout: defaultStreamIdleTimeout,
 	}
 }
 
@@ -57,13 +99,22 @@ func (c *HTTPLLM) CompleteJSONWithImage(ctx context.Context, system, user, image
 	return c.complete(ctx, system, user, imageURL, schema)
 }
 
-// complete asks for one strict JSON object. The request body mirrors the
-// response_format contract in §5.4; retries stay with the pipeline, not the
-// HTTP client.
-func (c *HTTPLLM) complete(ctx context.Context, system, user, imageURL string, schema map[string]any) ([]byte, error) {
+func (c *HTTPLLM) complete(ctx context.Context, system, user, imageURL string, _ map[string]any) ([]byte, error) {
 	if err := llmLimiter.Wait(ctx); err != nil {
 		return nil, err
 	}
+	out, retryNoFormat, err := c.doStreamAttempt(ctx, system, user, imageURL, true)
+	if err != nil && retryNoFormat {
+		out, _, err = c.doStreamAttempt(ctx, system, user, imageURL, false)
+	}
+	return out, err
+}
+
+func (c *HTTPLLM) doStreamAttempt(
+	ctx context.Context,
+	system, user, imageURL string,
+	useJSONObject bool,
+) ([]byte, bool, error) {
 	var userContent any = user
 	if imageURL != "" {
 		userContent = []any{
@@ -72,78 +123,236 @@ func (c *HTTPLLM) complete(ctx context.Context, system, user, imageURL string, s
 		}
 	}
 	body := map[string]any{
-		"model": c.model,
+		"model":  c.model,
+		"stream": true,
 		"messages": []any{
 			map[string]any{"role": "system", "content": system},
 			map[string]any{"role": "user", "content": userContent},
 		},
-		"response_format": map[string]any{
-			"type": "json_schema",
-			"json_schema": map[string]any{
-				"name":   "summary",
-				"schema": schema,
-			},
-		},
+	}
+	if useJSONObject {
+		body["response_format"] = map[string]any{"type": "json_object"}
 	}
 	rawBody, err := json.Marshal(body)
 	if err != nil {
-		return nil, fmt.Errorf("llm: encode: %w", err)
+		return nil, false, fmt.Errorf("llm: encode: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/chat/completions", bytes.NewReader(rawBody))
+
+	idle := c.idleTimeout
+	if idle <= 0 {
+		idle = defaultStreamIdleTimeout
+	}
+	reqCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	idleTimer := time.AfterFunc(idle, func() {
+		cancel(ErrStreamIdle)
+	})
+	defer idleTimer.Stop()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.base+"/chat/completions", bytes.NewReader(rawBody))
 	if err != nil {
-		return nil, fmt.Errorf("llm: %w", err)
+		return nil, false, fmt.Errorf("llm: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
 	if c.key != "" {
 		req.Header.Set("Authorization", "Bearer "+c.key)
 	}
+
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("llm: %w", err)
+		if ctx.Err() == nil && errors.Is(context.Cause(reqCtx), ErrStreamIdle) {
+			return nil, false, fmt.Errorf("llm: %w", ErrStreamIdle)
+		}
+		return nil, false, fmt.Errorf("llm: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, retry.After(fmt.Errorf("llm: 429 %s", strings.TrimSpace(string(raw[:min(len(raw), 300)]))), retry.HeaderAfter(resp))
-	}
+	idleTimer.Reset(idle)
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("llm: %d %s: %s", resp.StatusCode, http.StatusText(resp.StatusCode), strings.TrimSpace(string(raw[:min(len(raw), 300)])))
+		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		snippet := strings.TrimSpace(string(rawErr[:min(len(rawErr), 300)]))
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return nil, false, retry.After(fmt.Errorf("llm: 429 %s", snippet), retry.HeaderAfter(resp))
+		}
+		if useJSONObject && resp.StatusCode == http.StatusBadRequest && mentionsResponseFormat(snippet) {
+			return nil, true, fmt.Errorf("llm: 400 %s", snippet)
+		}
+		return nil, false, fmt.Errorf("llm: %d %s: %s", resp.StatusCode, http.StatusText(resp.StatusCode), snippet)
+	}
+
+	ctype := strings.ToLower(resp.Header.Get("Content-Type"))
+	var content string
+	if strings.Contains(ctype, "text/event-stream") {
+		content, err = readSSEContent(resp.Body, func() {
+			idleTimer.Reset(idle)
+		}, streamProgressFromContext(ctx))
+	} else {
+		content, err = readSingleJSONContent(resp.Body)
+	}
+	if err != nil {
+		if ctx.Err() == nil && errors.Is(context.Cause(reqCtx), ErrStreamIdle) {
+			return nil, false, fmt.Errorf("llm: %w", ErrStreamIdle)
+		}
+		return nil, false, err
+	}
+
+	cleaned, err := ExtractJSONObject(content)
+	if err != nil {
+		return nil, false, err
+	}
+	return cleaned, false, nil
+}
+
+func mentionsResponseFormat(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, "response_format") || strings.Contains(lower, "json_object")
+}
+
+func readSSEContent(r io.Reader, onChunk func(), onProgress func(StreamProgress)) (string, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64<<10), 4<<20)
+
+	var (
+		buf            strings.Builder
+		reasoningChars int
+		contentChars   int
+		sawAnyChunk    bool
+	)
+	for scanner.Scan() {
+		if onChunk != nil {
+			onChunk()
+		}
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" {
+			continue
+		}
+		if payload == "[DONE]" {
+			break
+		}
+
+		var frame struct {
+			Error *struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+			} `json:"error"`
+			Choices []struct {
+				Delta struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+				} `json:"delta"`
+				Message *struct {
+					Content string `json:"content"`
+				} `json:"message"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(payload), &frame); err != nil {
+			return "", fmt.Errorf("llm: decode stream chunk: %w", err)
+		}
+		if frame.Error != nil {
+			msg := strings.TrimSpace(frame.Error.Message)
+			if msg == "" {
+				msg = frame.Error.Type
+			}
+			return "", fmt.Errorf("llm: stream error: %s", msg)
+		}
+		sawAnyChunk = true
+		for _, ch := range frame.Choices {
+			updated := false
+			if ch.Delta.ReasoningContent != "" {
+				reasoningChars += utf8.RuneCountInString(ch.Delta.ReasoningContent)
+				updated = true
+			}
+			piece := ch.Delta.Content
+			if piece == "" && ch.Message != nil {
+				piece = ch.Message.Content
+			}
+			if piece != "" {
+				if buf.Len()+len(piece) > maxLLMResponseBytes {
+					return "", errors.New("llm: stream response exceeds 8 MiB limit")
+				}
+				buf.WriteString(piece)
+				contentChars += utf8.RuneCountInString(piece)
+				updated = true
+			}
+			if updated && onProgress != nil {
+				onProgress(StreamProgress{
+					ReasoningChars: reasoningChars,
+					ContentChars:   contentChars,
+				})
+			}
+			if ch.FinishReason == "length" {
+				return "", fmt.Errorf("llm: %w", ErrTruncated)
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", fmt.Errorf("llm: stream read: %w", err)
+	}
+	if !sawAnyChunk && buf.Len() == 0 {
+		return "", errors.New("llm: empty stream")
+	}
+	return buf.String(), nil
+}
+
+func readSingleJSONContent(r io.Reader) (string, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, maxLLMResponseBytes))
+	if err != nil {
+		return "", fmt.Errorf("llm: read: %w", err)
 	}
 	var out struct {
 		Choices []struct {
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("llm: decode: %w", err)
+		return "", fmt.Errorf("llm: decode: %w", err)
 	}
 	if len(out.Choices) == 0 {
-		return nil, fmt.Errorf("llm: empty choices")
+		return "", errors.New("llm: empty choices")
 	}
-	return []byte(out.Choices[0].Message.Content), nil
+	if out.Choices[0].FinishReason == "length" {
+		return "", fmt.Errorf("llm: %w", ErrTruncated)
+	}
+	return out.Choices[0].Message.Content, nil
 }
 
-// StubLLM returns a deterministic document so the pipeline can run without a
-// GPU or API key.
-type StubLLM struct{ durationSec int }
-
-func NewStubLLM(durationSec int) *StubLLM { return &StubLLM{durationSec: durationSec} }
-
-func (s *StubLLM) Name() string { return "stub-llm" }
-
-func (s *StubLLM) CompleteJSON(context.Context, string, string, map[string]any) ([]byte, error) {
-	end := s.durationSec
-	if end <= 0 {
-		end = 60
+// ExtractJSONObject strips optional Markdown code fences or surrounding prose
+// and returns the outermost JSON object slice.
+func ExtractJSONObject(s string) ([]byte, error) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return nil, errors.New("llm: empty content")
 	}
-	doc := map[string]any{
-		"overall_summary": "stub summary",
-		"chapters": []map[string]any{
-			{"start_sec": 0, "end_sec": end / 2, "title": "opening", "summary": "stub chapter one"},
-			{"start_sec": end / 2, "end_sec": end, "title": "closing", "summary": "stub chapter two"},
-		},
+	if strings.HasPrefix(trimmed, "```") {
+		if nl := strings.IndexByte(trimmed, '\n'); nl >= 0 {
+			trimmed = trimmed[nl+1:]
+		} else {
+			trimmed = strings.TrimPrefix(trimmed, "```")
+		}
+		if end := strings.LastIndex(trimmed, "```"); end >= 0 {
+			trimmed = trimmed[:end]
+		}
+		trimmed = strings.TrimSpace(trimmed)
 	}
-	return json.Marshal(doc)
+	if len(trimmed) > 0 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
+		return []byte(trimmed), nil
+	}
+	start := strings.IndexByte(trimmed, '{')
+	end := strings.LastIndexByte(trimmed, '}')
+	if start >= 0 && end > start {
+		return []byte(trimmed[start : end+1]), nil
+	}
+	return nil, errors.New("llm: response does not contain a JSON object")
 }

@@ -26,13 +26,13 @@ const (
 	DriverLocalPython  = "local_python"
 	DriverOpenAICompat = "openai_compat"
 	DriverBailian      = "bailian"
-	// DriverStub keeps a stage runnable without a model. It is a recorded
-	// deployment choice, not an implicit fallback.
-	DriverStub = "stub"
 
 	defaultDim       = 2048
 	defaultBatchSize = 32
 )
+
+// ErrLLMNotConfigured reports that ai.llm.config has no active model selected.
+var ErrLLMNotConfigured = errors.New("providers: llm active_model is not configured")
 
 // Model is one entry of a config's models map.
 type Model struct {
@@ -102,7 +102,7 @@ func FromSnapshot(ctx context.Context, store *db.SysConfig, s VisualSnapshot) (V
 	}
 	m := s.Model
 	m.Credential = ""
-	if store != nil && s.Driver != DriverStub {
+	if store != nil {
 		raw, err := store.Get(ctx, KeyVisual)
 		if err != nil && !errors.Is(err, db.ErrConfigNotFound) {
 			return Visual{}, fmt.Errorf("providers: read %s: %w", KeyVisual, err)
@@ -208,6 +208,15 @@ func LoadASR(ctx context.Context, store *db.SysConfig) (*infer.ASRClient, error)
 	return infer.NewASR(entry.Endpoint), nil
 }
 
+// LLMConfigured reports whether ai.llm.config has an active model configured.
+func LLMConfigured(ctx context.Context, store *db.SysConfig) bool {
+	if store == nil {
+		return false
+	}
+	_, _, err := loadActive(ctx, store, KeyLLM)
+	return err == nil
+}
+
 // LoadLLM resolves the active summary model.
 func LoadLLM(ctx context.Context, store *db.SysConfig) (infer.LLMClient, error) {
 	active, entry, err := loadActive(ctx, store, KeyLLM)
@@ -215,9 +224,7 @@ func LoadLLM(ctx context.Context, store *db.SysConfig) (infer.LLMClient, error) 
 		return nil, err
 	}
 	switch entry.Driver {
-	case DriverStub:
-		return infer.NewStubLLM(0), nil
-	case DriverOpenAICompat, DriverBailian, DriverLocalPython:
+	case DriverOpenAICompat:
 		if entry.Endpoint == "" {
 			return nil, fmt.Errorf("providers: llm model %q needs an endpoint", active)
 		}
@@ -232,7 +239,7 @@ func LoadLLM(ctx context.Context, store *db.SysConfig) (infer.LLMClient, error) 
 }
 
 // LLMVision reports whether the active LLM entry accepts an image alongside
-// the text prompt (`4.3).
+// the text prompt (§4.3).
 func LLMVision(ctx context.Context, store *db.SysConfig) bool {
 	_, entry, err := loadActive(ctx, store, KeyLLM)
 	return err == nil && entry.Vision
@@ -241,14 +248,14 @@ func LLMVision(ctx context.Context, store *db.SysConfig) bool {
 // LLMName returns the configured model name for task payloads; an unresolvable
 // config yields an empty name rather than blocking dispatch.
 func LLMName(ctx context.Context, store *db.SysConfig) string {
-	_, entry, err := loadActive(ctx, store, KeyLLM)
+	active, entry, err := loadActive(ctx, store, KeyLLM)
 	if err != nil {
 		return ""
 	}
 	if entry.Model != "" {
 		return entry.Model
 	}
-	return entry.Driver
+	return active
 }
 
 // VisualSpec resolves a WorkMessage ModelSpec for VISUAL dispatch. When
@@ -341,8 +348,6 @@ func visualEmbedder(space string, m Model) (infer.Embedder, error) {
 		dim = defaultDim
 	}
 	switch m.Driver {
-	case DriverStub:
-		return infer.NewStubEmbedder(dim), nil
 	case DriverLocalPython, DriverOpenAICompat, DriverBailian:
 		if m.Endpoint == "" {
 			return nil, fmt.Errorf("providers: visual model %q needs an endpoint", space)
@@ -362,9 +367,15 @@ func loadActive(ctx context.Context, store *db.SysConfig, key string) (string, M
 	if err != nil {
 		return "", Model{}, fmt.Errorf("providers: read %s: %w", key, err)
 	}
-	cfg, err := parse(raw)
+	cfg, err := parseForKey(key, raw)
 	if err != nil {
 		return "", Model{}, fmt.Errorf("providers: %s: %w", key, err)
+	}
+	if cfg.ActiveModel == "" {
+		if key == KeyLLM {
+			return "", Model{}, ErrLLMNotConfigured
+		}
+		return "", Model{}, errors.New("active_model is empty")
 	}
 	entry, ok := cfg.Models[cfg.ActiveModel]
 	if !ok {
@@ -374,31 +385,72 @@ func loadActive(ctx context.Context, store *db.SysConfig, key string) (string, M
 }
 
 func parse(raw []byte) (config, error) {
+	return parseForKey(KeyVisual, raw)
+}
+
+func parseForKey(key string, raw []byte) (config, error) {
 	var cfg config
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return config{}, err
 	}
-	if cfg.ActiveModel == "" {
+	if cfg.Models == nil {
+		return config{}, errors.New("models is required")
+	}
+	if key != KeyLLM && cfg.ActiveModel == "" {
 		return config{}, errors.New("active_model is empty")
 	}
 	return cfg, nil
 }
 
+// stripLegacyStub removes obsolete driver=="stub" entries from pre-migration rows.
+func stripLegacyStub(key string, raw []byte) ([]byte, bool) {
+	var cfg config
+	if err := json.Unmarshal(raw, &cfg); err != nil || cfg.Models == nil {
+		return raw, false
+	}
+	changed := false
+	for name, m := range cfg.Models {
+		if m.Driver == "stub" {
+			delete(cfg.Models, name)
+			if cfg.ActiveModel == name {
+				cfg.ActiveModel = ""
+			}
+			changed = true
+		}
+	}
+	if !changed {
+		return raw, false
+	}
+	if key != KeyLLM && cfg.ActiveModel == "" && len(cfg.Models) == 0 {
+		return []byte(defaults[key]), true
+	}
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
+}
+
 // Deployment defaults for the provider configs, written only when a key is
-// absent. ai.llm.config defaults to the stub driver because no LLM endpoint is
-// bundled; production replaces it with openai_compat or bailian.
+// absent. ai.llm.config starts unconfigured (active_model: "", models: {}).
 var defaults = map[string]string{
 	KeyVisual: `{"active_model":"wemm_2b_2048d","models":{"wemm_2b_2048d":{"driver":"local_python","endpoint":"http://127.0.0.1:8102","model":"tencent/WeMM-Embedding-2B","dim":2048,"batch_size":32}}}`,
 	KeyASR:    `{"active_model":"moss_transcribe","models":{"moss_transcribe":{"driver":"local_python","endpoint":"http://127.0.0.1:8101"}}}`,
-	KeyLLM:    `{"active_model":"stub","models":{"stub":{"driver":"stub"}}}`,
+	KeyLLM:    `{"active_model":"","models":{}}`,
 }
 
-// SeedDefaults installs the defaults above for missing keys and reports which
-// keys it wrote.
+// SeedDefaults installs the defaults above for missing keys, cleans up any
+// obsolete stub entries left over from earlier builds, and reports written keys.
 func SeedDefaults(ctx context.Context, store *db.SysConfig) ([]string, error) {
 	var seeded []string
 	for _, key := range []string{KeyVisual, KeyASR, KeyLLM} {
-		if _, err := store.Get(ctx, key); err == nil {
+		existing, err := store.Get(ctx, key)
+		if err == nil {
+			if cleaned, ok := stripLegacyStub(key, existing); ok {
+				if err := store.Set(ctx, key, json.RawMessage(cleaned)); err != nil {
+					return seeded, err
+				}
+			}
 			continue
 		} else if !errors.Is(err, db.ErrConfigNotFound) {
 			return seeded, err

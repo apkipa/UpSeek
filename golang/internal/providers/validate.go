@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -19,23 +20,26 @@ import (
 const probeTimeout = 3 * time.Second
 
 // Validate parses one config document and checks every model entry, then probes
-// the active endpoint. Callers own the write; validation is read-only.
+// the active endpoint when one is selected. Callers own the write; validation is read-only.
 func Validate(ctx context.Context, key string, raw json.RawMessage) error {
-	cfg, err := parse(raw)
+	cfg, err := parseForKey(key, raw)
 	if err != nil {
 		// Surfaced verbatim as the invalid_config detail, so keep it readable.
 		return err
-	}
-	if cfg.ActiveModel == "" {
-		return errors.New("active_model is empty")
-	}
-	if _, ok := cfg.Models[cfg.ActiveModel]; !ok {
-		return fmt.Errorf("active_model %q is not in models", cfg.ActiveModel)
 	}
 	for name, m := range cfg.Models {
 		if err := validateModel(key, name, m); err != nil {
 			return err
 		}
+	}
+	if cfg.ActiveModel == "" {
+		if key == KeyLLM {
+			return nil
+		}
+		return errors.New("active_model is empty")
+	}
+	if _, ok := cfg.Models[cfg.ActiveModel]; !ok {
+		return fmt.Errorf("active_model %q is not in models", cfg.ActiveModel)
 	}
 	return probeModel(ctx, key, cfg.ActiveModel, cfg.Models[cfg.ActiveModel])
 }
@@ -46,9 +50,6 @@ func validateModel(key, name string, m Model) error {
 	}
 	if !allowedDriver(key, m.Driver) {
 		return fmt.Errorf("model %q driver %q is not allowed for %s", name, m.Driver, key)
-	}
-	if m.Driver == DriverStub {
-		return nil
 	}
 	if m.Endpoint == "" {
 		return fmt.Errorf("model %q needs an endpoint", name)
@@ -69,24 +70,73 @@ func allowedDriver(key, driver string) bool {
 		return driver == DriverLocalPython
 	case KeyVisual:
 		switch driver {
-		case DriverLocalPython, DriverOpenAICompat, DriverBailian, DriverStub:
+		case DriverLocalPython, DriverOpenAICompat, DriverBailian:
 			return true
 		}
 	case KeyLLM:
-		switch driver {
-		case DriverOpenAICompat, DriverBailian, DriverLocalPython, DriverStub:
-			return true
-		}
+		return driver == DriverOpenAICompat
 	}
 	return false
+}
+
+// ListRemoteModels queries an OpenAI-compatible /models endpoint and returns
+// its sorted model IDs. A masked credential is resolved from existing[modelKey]
+// when present so saved secrets stay server-side.
+func ListRemoteModels(ctx context.Context, endpoint, credential, modelKey string, existing json.RawMessage) ([]string, error) {
+	ep := strings.TrimSpace(endpoint)
+	if ep == "" {
+		return nil, errors.New("endpoint is empty")
+	}
+	u, err := url.Parse(ep)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("endpoint %q is not an http(s) URL", ep)
+	}
+	resolvedCred := strings.TrimSpace(credential)
+	if strings.Contains(resolvedCred, "***") {
+		resolvedCred = ""
+		if modelKey != "" && len(existing) > 0 {
+			var old config
+			if json.Unmarshal(existing, &old) == nil {
+				if prev, ok := old.Models[modelKey]; ok {
+					resolvedCred = prev.Credential
+				}
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+
+	var out struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	base := infer.OpenAIBaseURL(ep)
+	client := &http.Client{Timeout: probeTimeout}
+	if err := getJSON(ctx, client, base+"/models", resolvedCred, &out); err != nil {
+		return nil, fmt.Errorf("probe %s/models: %w", base, err)
+	}
+	seen := make(map[string]struct{}, len(out.Data))
+	ids := make([]string, 0, len(out.Data))
+	for _, d := range out.Data {
+		id := strings.TrimSpace(d.ID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids, nil
 }
 
 // probeModel asks the endpoint whether it serves the declared model. Local
 // Python services expose /readyz; OpenAI-compatible ones expose /models.
 func probeModel(ctx context.Context, key, name string, m Model) error {
-	if m.Driver == DriverStub {
-		return nil
-	}
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
@@ -182,7 +232,17 @@ func Mask(raw []byte) (json.RawMessage, error) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, err
 	}
+	if cfg.Models == nil {
+		cfg.Models = map[string]Model{}
+	}
 	for name, m := range cfg.Models {
+		if m.Driver == "stub" {
+			delete(cfg.Models, name)
+			if cfg.ActiveModel == name {
+				cfg.ActiveModel = ""
+			}
+			continue
+		}
 		if m.Credential != "" {
 			m.Credential = maskCredential(m.Credential)
 			cfg.Models[name] = m
@@ -197,6 +257,9 @@ func MergeMasked(incoming, existing json.RawMessage) (json.RawMessage, error) {
 	var in config
 	if err := json.Unmarshal(incoming, &in); err != nil {
 		return nil, err
+	}
+	if in.Models == nil {
+		in.Models = map[string]Model{}
 	}
 	if len(existing) > 0 {
 		var old config

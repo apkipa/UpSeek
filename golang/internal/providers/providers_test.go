@@ -7,16 +7,6 @@ import (
 	"testing"
 )
 
-func TestFromSnapshotBuildsStubEmbedder(t *testing.T) {
-	v, err := FromSnapshot(context.Background(), nil, VisualSnapshot{Space: "stub_8", Model: Model{Driver: DriverStub, Dim: 8}})
-	if err != nil {
-		t.Fatalf("FromSnapshot: %v", err)
-	}
-	if v.Space != "stub_8" || v.Embedder.Dimension() != 8 {
-		t.Fatalf("space=%q dim=%d", v.Space, v.Embedder.Dimension())
-	}
-}
-
 func TestSnapshotRoundTripsModelWithoutLeakingCredential(t *testing.T) {
 	v := Visual{Space: "wemm_2b_2048d", Model: Model{
 		Driver: DriverOpenAICompat, Endpoint: "http://127.0.0.1:8102",
@@ -49,19 +39,36 @@ func TestFromSnapshotRequiresEndpointForHTTP(t *testing.T) {
 	}
 }
 
-func TestParseRejectsEmptyActiveModel(t *testing.T) {
+func TestParseRejectsEmptyActiveModelForVisual(t *testing.T) {
 	if _, err := parse([]byte(`{"models":{}}`)); err == nil {
-		t.Fatal("expected an error for an empty active_model")
+		t.Fatal("expected an error for an empty active_model on visual")
+	}
+	cfg, err := parseForKey(KeyLLM, []byte(`{"active_model":"","models":{}}`))
+	if err != nil {
+		t.Fatalf("KeyLLM should allow unconfigured empty state: %v", err)
+	}
+	if cfg.ActiveModel != "" || len(cfg.Models) != 0 {
+		t.Fatalf("unexpected KeyLLM empty config: %+v", cfg)
 	}
 }
 
 func TestParseModelsAreSpaces(t *testing.T) {
-	cfg, err := parse([]byte(`{"active_model":"a","models":{"a":{"driver":"stub","dim":4},"b":{"driver":"stub","dim":4}}}`))
+	cfg, err := parse([]byte(`{"active_model":"a","models":{"a":{"driver":"local_python","endpoint":"http://127.0.0.1:8102","dim":1024},"b":{"driver":"local_python","endpoint":"http://127.0.0.1:8103","dim":512}}}`))
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if len(cfg.Models) != 2 || cfg.Models[cfg.ActiveModel].Dim != 4 {
+	if len(cfg.Models) != 2 || cfg.Models[cfg.ActiveModel].Dim != 1024 {
 		t.Fatalf("unexpected config: %+v", cfg)
+	}
+}
+
+func TestStripLegacyStubCleansPreMigrationRows(t *testing.T) {
+	cleaned, changed := stripLegacyStub(KeyLLM, []byte(`{"active_model":"stub","models":{"stub":{"driver":"stub"}}}`))
+	if !changed {
+		t.Fatal("expected legacy stub row to be migrated")
+	}
+	if string(cleaned) != `{"active_model":"","models":{}}` {
+		t.Fatalf("cleaned = %s", cleaned)
 	}
 }
 

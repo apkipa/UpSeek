@@ -233,3 +233,9 @@ html[data-theme="light"] {
 [data-sonner-toast][data-type="error"] [data-icon] {
   color: var(--err);
 }
+
+/* Visually mask non-password secrets (API keys, cookies) as discs while keeping
+   type="text" so browsers and password managers never prompt to save/autofill passwords. */
+input.secret-disc {
+  -webkit-text-security: disc;
+}

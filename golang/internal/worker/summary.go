@@ -7,14 +7,40 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"sort"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"upseek/internal/blob"
 	"upseek/internal/infer"
 	"upseek/internal/queue"
 	"upseek/internal/subtitle"
 )
+
+const maxSubtitlePromptRunes = 48_000
+
+const summarySystemPrompt = `你是专业的中文视频结构化导读编辑。请结合给定的视频标题、创作者、简介、总时长以及带精确秒数的字幕（涵盖知识口播、技术教程、访谈、剧情或歌曲翻唱/MV 等类型），提炼准确的全文导读与章节时间轴。
+
+必须严格只输出一个合法的 JSON 对象，禁止输出 Markdown 代码块或任何额外说明。JSON 结构与字段契约如下：
+{
+  "overall_summary": "80~220 字的全片核心内容概述（口播/教程写核心观点与脉络；歌曲/翻唱写曲风主题、歌词意境与演绎信息；严禁留空）",
+  "chapters": [
+    {
+      "start_sec": 0,
+      "end_sec": 61,
+      "title": "简练准确的章节标题（4~18 字，严禁留空）",
+      "summary": "该时间段的具体内容、论点或段落意境摘要（20~100 字，严禁留空）"
+    }
+  ]
+}
+
+硬性约束：
+1. 顶层键名必须严格为 "overall_summary" 与 "chapters"；章节元素键名必须严格为 "start_sec"、"end_sec"、"title"、"summary"。
+2. "start_sec" 与 "end_sec" 必须是数字类型且单位为【秒】，请直接采用字幕行前缀 [Ns-Ms | MM:SS] 中的秒数 N、M，绝对不要把分:秒（如 01:25）错写成小数 1.25 或 125。
+3. 按内容自然划分 2~10 个按 start_sec 升序排列的章节（超短视频可为 1 个章节），满足 0 <= start_sec < end_sec <= 视频总时长；若开场存在无词前奏或画面引入，首章可从 0 秒起覆盖。
+4. 严禁编造字幕、简介与封面之外的事实；"overall_summary" 及所有章节的 "title"、"summary" 均不得为空字符串。`
 
 var summarySchema = map[string]any{
 	"type": "object",
@@ -72,31 +98,50 @@ func (r *Runner) runSummary(ctx context.Context, wm queue.WorkMessage) (queue.Do
 		r.emitLog(ctx, wm, "info", "字幕文本为空，跳过 AI 导读生成并按 EMPTY 收尾")
 		return queue.DoneResult{}, nil
 	}
-	r.emitLog(ctx, wm, "info", fmt.Sprintf("字幕素材 %d 字节，准备请求摘要模型", len(subs)))
+	r.emitLog(ctx, wm, "info", fmt.Sprintf("字幕素材 %d 字节，准备以流式协议请求摘要模型 %s", len(subs), spec.Model))
 
-	user := "标题：" + wm.Title + "\n" +
-		"分P：" + wm.PartTitle + "\n" +
-		"创作者：" + wm.CreatorName + "\n" +
-		"简介：" + wm.Description + "\n" +
-		"时长：" + fmt.Sprint(wm.DurationSec) + " 秒\n\n字幕：\n" + subs
-	system := "你是视频内容编辑。只输出 JSON，不要解释。"
+	user := buildSummaryUserPrompt(wm, subs)
 
-	llm, err := infer.BuildLLM(spec.Driver, spec.Endpoint, spec.Credential, spec.Model, wm.DurationSec)
+	llm, err := infer.BuildLLM(spec.Driver, spec.Endpoint, spec.Credential, spec.Model)
 	if err != nil {
 		return queue.DoneResult{}, err
 	}
 
-	r.emitProgress(ctx, wm, 35, "请求摘要模型生成章节")
-	r.emitLog(ctx, wm, "info", "开始生成 AI 导读章节")
+	r.emitProgress(ctx, wm, 35, "请求摘要模型流式生成导读")
+	r.emitLog(ctx, wm, "info", "开始流式生成 AI 导读章节")
+
+	var lastEmit time.Time
+	streamCtx := infer.WithStreamProgress(ctx, func(p infer.StreamProgress) {
+		now := time.Now()
+		if now.Sub(lastEmit) < 1200*time.Millisecond {
+			return
+		}
+		lastEmit = now
+		if p.ContentChars == 0 && p.ReasoningChars > 0 {
+			pct := min(54, 36+p.ReasoningChars/150)
+			r.emitProgress(ctx, wm, pct, fmt.Sprintf("模型思考中（%d 字）", p.ReasoningChars))
+			return
+		}
+		if p.ContentChars > 0 {
+			pct := min(78, 55+p.ContentChars/35)
+			r.emitProgress(ctx, wm, pct, fmt.Sprintf("流式接收导读结果（%d 字）", p.ContentChars))
+		}
+	})
 
 	var raw []byte
 	if spec.Vision && wm.CoverHash != "" {
 		if vl, ok := llm.(infer.VisionLLM); ok {
 			if coverBytes, cerr := r.blob.GetBytes(ctx, blob.CASKey(wm.CoverHash)); cerr == nil && len(coverBytes) > 0 {
 				dataURI := "data:image/webp;base64," + base64.StdEncoding.EncodeToString(coverBytes)
-				raw, err = vl.CompleteJSONWithImage(ctx, system, user, dataURI, summarySchema)
+				raw, err = vl.CompleteJSONWithImage(streamCtx, summarySystemPrompt, user, dataURI, summarySchema)
 				if err != nil {
-					return queue.DoneResult{}, err
+					if ctx.Err() == nil && strings.Contains(err.Error(), "llm: 400") {
+						slog.Warn("vision summary rejected with 400, falling back to text-only", "task_id", wm.TaskID, "err", err)
+						r.emitLog(ctx, wm, "warn", "模型未接受封面图像输入，自动回退纯文本流式生成")
+						raw = nil
+					} else {
+						return queue.DoneResult{}, err
+					}
 				}
 			} else if cerr != nil {
 				slog.Warn("read cover blob for vision summary failed, falling back to text", "task_id", wm.TaskID, "err", cerr)
@@ -104,23 +149,17 @@ func (r *Runner) runSummary(ctx context.Context, wm queue.WorkMessage) (queue.Do
 		}
 	}
 	if raw == nil {
-		raw, err = llm.CompleteJSON(ctx, system, user, summarySchema)
+		raw, err = llm.CompleteJSON(streamCtx, summarySystemPrompt, user, summarySchema)
 		if err != nil {
 			return queue.DoneResult{}, err
 		}
 	}
 
-	r.emitProgress(ctx, wm, 80, "解析模型输出")
-	var doc summaryDoc
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return queue.DoneResult{}, fmt.Errorf("decode summary: %w", err)
+	r.emitProgress(ctx, wm, 82, "校验并解析导读结构")
+	doc, err := parseAndValidateSummary(raw, wm.DurationSec)
+	if err != nil {
+		return queue.DoneResult{}, err
 	}
-	if len(doc.Chapters) == 0 {
-		return queue.DoneResult{}, errors.New("summary has no chapters")
-	}
-	sort.SliceStable(doc.Chapters, func(i, j int) bool {
-		return doc.Chapters[i].StartSec < doc.Chapters[j].StartSec
-	})
 	doc.SrcASRHash = wm.ASRHash
 	doc.SrcCCHash = wm.CCHash
 
@@ -133,7 +172,7 @@ func (r *Runner) runSummary(ctx context.Context, wm queue.WorkMessage) (queue.Do
 	if err != nil {
 		return queue.DoneResult{}, fmt.Errorf("stage summary: %w", err)
 	}
-	r.emitProgress(ctx, wm, 90, fmt.Sprintf("已生成 %d 个导读章节", len(doc.Chapters)))
+	r.emitProgress(ctx, wm, 92, fmt.Sprintf("已生成 %d 个导读章节", len(doc.Chapters)))
 	r.emitLog(ctx, wm, "info", fmt.Sprintf("AI 导读生成完成：%d 个章节", len(doc.Chapters)))
 
 	return queue.DoneResult{
@@ -141,9 +180,109 @@ func (r *Runner) runSummary(ctx context.Context, wm queue.WorkMessage) (queue.Do
 	}, nil
 }
 
-func (r *Runner) buildSubtitlePrompt(ctx context.Context, ccHash, asrHash string) (string, error) {
+func buildSummaryUserPrompt(wm queue.WorkMessage, subs string) string {
 	var b strings.Builder
-	appendTrack := func(hashHex string) error {
+	b.WriteString("标题：")
+	b.WriteString(strings.TrimSpace(wm.Title))
+	b.WriteByte('\n')
+	if pt := strings.TrimSpace(wm.PartTitle); pt != "" && pt != strings.TrimSpace(wm.Title) {
+		b.WriteString("分P：")
+		b.WriteString(pt)
+		b.WriteByte('\n')
+	}
+	if cn := strings.TrimSpace(wm.CreatorName); cn != "" {
+		b.WriteString("创作者：")
+		b.WriteString(cn)
+		b.WriteByte('\n')
+	}
+	if desc := strings.TrimSpace(wm.Description); desc != "" {
+		b.WriteString("简介：\n")
+		b.WriteString(desc)
+		b.WriteByte('\n')
+	}
+	if wm.DurationSec > 0 {
+		b.WriteString(fmt.Sprintf("视频总时长：%d 秒（%02d:%02d）\n", wm.DurationSec, wm.DurationSec/60, wm.DurationSec%60))
+	}
+	b.WriteString("\n字幕时间轴（前缀格式为 [起始秒-结束秒 | 分:秒]）：\n")
+	b.WriteString(subs)
+	return b.String()
+}
+
+func parseAndValidateSummary(raw []byte, durationSec int) (summaryDoc, error) {
+	var doc summaryDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return summaryDoc{}, fmt.Errorf("decode summary: %w", err)
+	}
+	doc.OverallSummary = strings.TrimSpace(doc.OverallSummary)
+	if doc.OverallSummary == "" {
+		return summaryDoc{}, errors.New("invalid summary: overall_summary is empty")
+	}
+	if len(doc.Chapters) == 0 {
+		return summaryDoc{}, errors.New("invalid summary: chapters is empty")
+	}
+
+	for i := range doc.Chapters {
+		ch := &doc.Chapters[i]
+		ch.Title = strings.TrimSpace(ch.Title)
+		ch.Summary = strings.TrimSpace(ch.Summary)
+		if ch.Title == "" {
+			return summaryDoc{}, fmt.Errorf("invalid summary: chapter %d title is empty", i+1)
+		}
+		if ch.Summary == "" {
+			return summaryDoc{}, fmt.Errorf("invalid summary: chapter %d summary is empty", i+1)
+		}
+		if math.IsNaN(ch.StartSec) || math.IsInf(ch.StartSec, 0) || math.IsNaN(ch.EndSec) || math.IsInf(ch.EndSec, 0) {
+			return summaryDoc{}, fmt.Errorf("invalid summary: chapter %d has non-finite timestamp", i+1)
+		}
+		if ch.StartSec < 0 {
+			ch.StartSec = 0
+		}
+	}
+
+	sort.SliceStable(doc.Chapters, func(i, j int) bool {
+		if doc.Chapters[i].StartSec != doc.Chapters[j].StartSec {
+			return doc.Chapters[i].StartSec < doc.Chapters[j].StartSec
+		}
+		return doc.Chapters[i].EndSec < doc.Chapters[j].EndSec
+	})
+
+	maxDur := float64(durationSec)
+	for i := range doc.Chapters {
+		ch := &doc.Chapters[i]
+		if maxDur > 0 && ch.StartSec >= maxDur {
+			return summaryDoc{}, fmt.Errorf("invalid summary: chapter %d start_sec %.1f >= duration %.1f", i+1, ch.StartSec, maxDur)
+		}
+		if maxDur > 0 && ch.EndSec > maxDur {
+			ch.EndSec = maxDur
+		}
+		if ch.EndSec <= ch.StartSec {
+			if i+1 < len(doc.Chapters) && doc.Chapters[i+1].StartSec > ch.StartSec {
+				ch.EndSec = doc.Chapters[i+1].StartSec
+			} else if maxDur > ch.StartSec {
+				ch.EndSec = maxDur
+			}
+		}
+		if ch.EndSec <= ch.StartSec {
+			return summaryDoc{}, fmt.Errorf("invalid summary: chapter %d has invalid range [%.1f, %.1f]", i+1, ch.StartSec, ch.EndSec)
+		}
+	}
+
+	if len(doc.Chapters) > 1 && doc.Chapters[0].StartSec == doc.Chapters[len(doc.Chapters)-1].StartSec {
+		return summaryDoc{}, errors.New("invalid summary: all chapters collapsed to the same start_sec")
+	}
+
+	return doc, nil
+}
+
+func (r *Runner) buildSubtitlePrompt(ctx context.Context, ccHash, asrHash string) (string, error) {
+	hasBoth := ccHash != "" && asrHash != ""
+	perTrackRuneBudget := maxSubtitlePromptRunes
+	if hasBoth {
+		perTrackRuneBudget = maxSubtitlePromptRunes / 2
+	}
+
+	var b strings.Builder
+	appendTrack := func(header, hashHex string) error {
 		if hashHex == "" {
 			return nil
 		}
@@ -155,21 +294,54 @@ func (r *Runner) buildSubtitlePrompt(ctx context.Context, ccHash, asrHash string
 		if err := json.Unmarshal(raw, &segs); err != nil {
 			return fmt.Errorf("decode subtitle blob %s: %w", hashHex, err)
 		}
+		var trackBuf strings.Builder
+		usedRunes := 0
+		truncated := false
 		for _, s := range segs {
-			sec := s.StartMs / 1000
-			stamp := fmt.Sprintf("[%02d:%02d]", sec/60, sec%60)
-			if s.Spk != "" {
-				b.WriteString(stamp + " (" + s.Spk + ") " + s.Text + "\n")
-			} else {
-				b.WriteString(stamp + " " + s.Text + "\n")
+			text := strings.TrimSpace(s.Text)
+			if text == "" {
+				continue
 			}
+			startSec := max(0, s.StartMs/1000)
+			endSec := max(startSec, (s.EndMs+999)/1000)
+			var line string
+			if s.Spk != "" {
+				line = fmt.Sprintf("[%ds-%ds | %02d:%02d] (%s) %s\n", startSec, endSec, startSec/60, startSec%60, s.Spk, text)
+			} else {
+				line = fmt.Sprintf("[%ds-%ds | %02d:%02d] %s\n", startSec, endSec, startSec/60, startSec%60, text)
+			}
+			lineRunes := utf8.RuneCountInString(line)
+			if usedRunes+lineRunes > perTrackRuneBudget {
+				truncated = true
+				break
+			}
+			trackBuf.WriteString(line)
+			usedRunes += lineRunes
+		}
+		if trackBuf.Len() == 0 {
+			return nil
+		}
+		if header != "" {
+			b.WriteString(header)
+			b.WriteByte('\n')
+		}
+		b.WriteString(trackBuf.String())
+		if truncated {
+			b.WriteString("（后续超长字幕已按上下文上限截断）\n")
 		}
 		return nil
 	}
-	if err := appendTrack(ccHash); err != nil {
+
+	ccHeader := ""
+	asrHeader := ""
+	if hasBoth {
+		ccHeader = "=== 原生 CC 字幕 ==="
+		asrHeader = "=== ASR 语音识别字幕 ==="
+	}
+	if err := appendTrack(ccHeader, ccHash); err != nil {
 		return "", err
 	}
-	if err := appendTrack(asrHash); err != nil {
+	if err := appendTrack(asrHeader, asrHash); err != nil {
 		return "", err
 	}
 	return b.String(), nil

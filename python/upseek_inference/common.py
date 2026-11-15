@@ -186,6 +186,55 @@ def decode_audio_16k(source, max_sec=None):
     return wav, len(wav) / 16000.0, time.time() - t0
 
 
+def trim_trailing_silence(
+    wav: np.ndarray,
+    sr: int = 16000,
+    silence_floor_rms: float = 1e-3,
+) -> np.ndarray:
+    """Short-circuit全片静音并裁剪尾部静音/残响底噪（保留最多 100ms 尾余量，不动片头）。
+
+    - Whole-clip silence guard: if no 100ms window reaches `silence_floor_rms`
+      (-60 dBFS), returns an empty array so callers skip GPU inference entirely
+      (prevents Qwen-Omni silence refusal boilerplate & noise loops, #31/#59/#63).
+    - Adaptive tail trim: computes `clip(max(P95(voiced), voiced[-4]) * 0.015, 5e-4, 5e-3)`
+      and trims trailing quiet windows down to <=100ms margin without touching
+      t=0, preserving exact leading timestamps while avoiding MOSS trailing-silence
+      marker collapse (#61) and music+fade-out step-0 EOS flips."""
+    if wav.size == 0:
+        return wav[:0]
+    win = max(1, sr // 10)  # 100ms window (1600 samples @ 16kHz)
+    n_full = wav.size // win
+    if n_full == 0:
+        rms_val = float(np.sqrt(np.mean(wav * wav, dtype=np.float64)))
+        return wav if rms_val >= silence_floor_rms else wav[:0]
+
+    frames = wav[: n_full * win].reshape(n_full, win)
+    rms = np.sqrt(np.mean(frames * frames, axis=1, dtype=np.float64))
+    rem = wav[n_full * win :]
+    rem_rms = float(np.sqrt(np.mean(rem * rem, dtype=np.float64))) if rem.size > 0 else 0.0
+
+    peak_rms = max(float(rms.max()), rem_rms)
+    if peak_rms < silence_floor_rms:
+        return wav[:0]
+
+    voiced = np.sort(rms[rms >= silence_floor_rms])
+    if voiced.size > 0:
+        sustained_peak = float(voiced[-1 - min(3, voiced.size - 1)])
+        ref_rms = max(float(np.percentile(voiced, 95)), sustained_peak)
+    else:
+        ref_rms = peak_rms
+    tail_thresh = float(np.clip(ref_rms * 0.015, 5e-4, 5e-3))
+
+    if rem.size > 0 and rem_rms >= tail_thresh:
+        return wav
+
+    active = np.flatnonzero(rms >= tail_thresh)
+    if active.size == 0:
+        return wav[:0]
+    keep_samples = min(wav.size, (int(active[-1]) + 2) * win)
+    return wav[:keep_samples]
+
+
 def decode_image_field(value) -> Image.Image:
     """Decode an `image` field: pre-fetched bytes, data URI (contract),
     file:// / bare path, http(s) URL, or bare base64 payload

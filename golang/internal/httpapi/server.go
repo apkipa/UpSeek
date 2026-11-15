@@ -184,6 +184,7 @@ func (s *Server) Router() *gin.Engine {
 	authed.GET("/config/ai", s.requireRole("ADMIN"), s.getAIConfig)
 	authed.PUT("/config/ai/:name", s.requireRole("ADMIN"), s.putAIConfig)
 	authed.POST("/config/ai/:name/test", s.requireRole("ADMIN"), s.testAIConfig)
+	authed.POST("/config/ai/:name/models", s.requireRole("ADMIN"), s.listAIModels)
 	authed.POST("/videos/:id/redo", s.requireRole("MEMBER"), s.redoVideo)
 	authed.POST("/videos/:id/summary", s.requireRole("MEMBER"), s.rateLimit("summary"), s.createSummary)
 	authed.GET("/videos/:id/summary", s.requireRole("VIEWER"), s.getSummary)

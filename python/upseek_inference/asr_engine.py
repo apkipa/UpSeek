@@ -6,9 +6,9 @@ Flash-Decoding, fused QKNorm+RoPE+KV-write / Add+RMSNorm / SwiGLU, static
 KV cache, and 32-step batched single-graph CUDAGraph replay.
 ~300-365 end-to-end tok/s on RTX 5080 vs ~41 tok/s stock generate()."""
 import os
-import re
 import threading
 import time
+from collections.abc import Callable
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 import numpy as np
@@ -19,7 +19,14 @@ import triton.language as tl
 from transformers import AutoModelForCausalLM, AutoProcessor
 from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
 
-from .common import GpuMon, InferenceCancelled, acquire_with_cancel, check_cancel, vram_used_mib
+from .common import (
+    GpuMon,
+    InferenceCancelled,
+    acquire_with_cancel,
+    check_cancel,
+    trim_trailing_silence,
+    vram_used_mib,
+)
 from .models import ASR_MODEL_ID, ASR_MODEL_REVISION
 
 MODEL_ID = ASR_MODEL_ID
@@ -30,56 +37,303 @@ DEFAULT_PROMPT = (
     "并在段末标注结束时间戳，以清晰标明该段语音范围。"
 )
 
-_NUMBER = r"(?:\d+(?:\.\d+)?|\.\d+)"
-_SEGMENT_START = re.compile(r"\[(%s)\]\[(S\d+)\]" % _NUMBER)
-_TIMESTAMP = re.compile(r"\[(%s)\]" % _NUMBER)
+
+def _parse_ts_chars(chars: list[str]) -> float | None:
+    if not chars:
+        return None
+    dots = 0
+    digits = 0
+    for ch in chars:
+        if "0" <= ch <= "9":
+            digits += 1
+        elif ch == ".":
+            dots += 1
+            if dots > 1:
+                return None
+        else:
+            return None
+    return float("".join(chars)) if digits > 0 else None
 
 
-def parse_transcript(transcript):
-    """Official FunASR/OpenMOSS parser for [start][Sxx]text[end]."""
-    segments = []
-    cursor = 0
-    while True:
-        start_match = _SEGMENT_START.search(transcript, cursor)
-        if start_match is None:
-            break
-        text_start = start_match.end()
-        candidate_cursor = text_start
-        end_match = None
-        while True:
-            candidate = _TIMESTAMP.search(transcript, candidate_cursor)
-            if candidate is None:
-                break
-            tail = candidate.end()
-            next_start = _SEGMENT_START.match(transcript, tail)
-            if next_start is None:
-                ws_tail = tail
-                while ws_tail < len(transcript) and transcript[ws_tail].isspace():
-                    ws_tail += 1
-                next_start = _SEGMENT_START.match(transcript, ws_tail)
-                at_end = ws_tail == len(transcript)
-            else:
-                at_end = False
-            if next_start is not None or at_end:
-                end_match = candidate
-                break
-            candidate_cursor = candidate.end()
-        if end_match is None:
-            cursor = start_match.end()
-            continue
-        start = float(start_match.group(1))
-        end = float(end_match.group(1))
-        if end >= start:
-            text = transcript[text_start:end_match.start()].strip()
-            if text:
+def _parse_spk_chars(chars: list[str]) -> str | None:
+    if len(chars) < 2 or chars[0] != "S":
+        return None
+    for ch in chars[1:]:
+        if not ("0" <= ch <= "9"):
+            return None
+    return "".join(chars)
+
+
+def parse_transcript(transcript: str, default_speaker: str | None = "S01") -> list[dict]:
+    """O(N) single-pass parser for `[start][Sxx]text[end]` (and `[start]text[end]`
+    when MOSS omits speaker labels on continuous speech, OpenMOSS #40 / PR #42)."""
+    segments: list[dict] = []
+    # States: 0=SEEK_START, 1=READ_START, 2=EXPECT_SPK, 3=READ_SPK, 4=READ_TEXT, 5=READ_END, 6=AFTER_END
+    state = 0
+    tok: list[str] = []
+    text_buf: list[str] = []
+    pending_ws: list[str] = []
+    cur_start: float | None = None
+    cur_end: float | None = None
+    end_tok = ""
+    cur_spk: str | None = None
+
+    def reset() -> None:
+        nonlocal state, cur_start, cur_end, end_tok, cur_spk
+        state = 0
+        tok.clear()
+        text_buf.clear()
+        pending_ws.clear()
+        cur_start = None
+        cur_end = None
+        end_tok = ""
+        cur_spk = None
+
+    def emit_current() -> None:
+        if cur_start is not None and cur_end is not None and cur_spk is not None and cur_end >= cur_start:
+            txt = "".join(text_buf).strip()
+            if txt:
                 segments.append({
-                    "start_ms": int(round(start * 1000)),
-                    "end_ms": int(round(end * 1000)),
-                    "spk": start_match.group(2),
-                    "text": text,
+                    "start_ms": round(cur_start * 1000),
+                    "end_ms": round(cur_end * 1000),
+                    "spk": cur_spk,
+                    "text": txt,
                 })
-        cursor = end_match.end()
+        reset()
+
+    for ch in transcript:
+        if state == 0:  # SEEK_START
+            if ch == "[":
+                tok.clear()
+                state = 1
+        elif state == 1:  # READ_START
+            if ch == "]":
+                ts = _parse_ts_chars(tok)
+                tok.clear()
+                if ts is None:
+                    reset()
+                else:
+                    cur_start = ts
+                    state = 2
+            elif ("0" <= ch <= "9" or ch == ".") and len(tok) < 32:
+                tok.append(ch)
+            else:
+                reset()
+                if ch == "[":
+                    state = 1
+        elif state == 2:  # EXPECT_SPK
+            if ch == "[":
+                tok.clear()
+                state = 3
+            elif ch.isspace():
+                pass
+            elif default_speaker is not None:
+                cur_spk = default_speaker
+                text_buf.clear()
+                text_buf.append(ch)
+                state = 4
+            else:
+                reset()
+        elif state == 3:  # READ_SPK
+            if ch == "]":
+                spk = _parse_spk_chars(tok)
+                ts2 = _parse_ts_chars(tok) if spk is None else None
+                if spk is not None:
+                    cur_spk = spk
+                    text_buf.clear()
+                    tok.clear()
+                    state = 4
+                elif ts2 is not None:
+                    # `[end_ts][next_start_ts]` (mid-stream slice or empty `[0.0][1.0]` span):
+                    # re-synchronize on `ts2` as the new segment start.
+                    cur_start = ts2
+                    tok.clear()
+                    state = 2
+                elif default_speaker is not None and len(tok) > 0:
+                    cur_spk = default_speaker
+                    text_buf.clear()
+                    text_buf.append("[")
+                    text_buf.extend(tok)
+                    text_buf.append("]")
+                    tok.clear()
+                    state = 4
+                else:
+                    reset()
+            elif (ch in ("S", ".") or ("0" <= ch <= "9")) and len(tok) < 32:
+                tok.append(ch)
+            elif ch == "[":
+                reset()
+                state = 1
+            elif default_speaker is not None:
+                # Non-speaker literal bracket at start of unlabelled segment (e.g. `[0.0][笑声]你好[1.0]`)
+                cur_spk = default_speaker
+                text_buf.clear()
+                text_buf.append("[")
+                text_buf.extend(tok)
+                text_buf.append(ch)
+                tok.clear()
+                state = 4
+            else:
+                reset()
+        elif state == 4:  # READ_TEXT
+            if ch == "[":
+                tok.clear()
+                state = 5
+            else:
+                text_buf.append(ch)
+        elif state == 5:  # READ_END
+            if ch == "]":
+                end_ts = _parse_ts_chars(tok)
+                if end_ts is not None and cur_start is not None and end_ts >= cur_start:
+                    cur_end = end_ts
+                    end_tok = "".join(tok)
+                    pending_ws.clear()
+                    state = 6
+                else:
+                    text_buf.append("[")
+                    text_buf.extend(tok)
+                    text_buf.append("]")
+                    state = 4
+                tok.clear()
+            elif ("0" <= ch <= "9" or ch == ".") and len(tok) < 32:
+                tok.append(ch)
+            elif ch == "[":
+                text_buf.append("[")
+                text_buf.extend(tok)
+                tok.clear()
+            else:
+                text_buf.append("[")
+                text_buf.extend(tok)
+                text_buf.append(ch)
+                tok.clear()
+                state = 4
+        elif state == 6:  # AFTER_END
+            if ch == "[":
+                if "".join(text_buf).strip():
+                    emit_current()
+                    state = 1
+                else:
+                    # Empty `[0.00][S01][0.06]` followed by `[`: `0.06` may be the start of the next segment
+                    new_start = cur_end
+                    reset()
+                    cur_start = new_start
+                    state = 3
+            elif ch.isspace():
+                pending_ws.append(ch)
+            else:
+                text_buf.append("[")
+                text_buf.append(end_tok)
+                text_buf.append("]")
+                text_buf.extend(pending_ws)
+                text_buf.append(ch)
+                pending_ws.clear()
+                cur_end = None
+                end_tok = ""
+                state = 4
+
+    if state == 6:
+        emit_current()
     return segments
+
+
+def _trailing_empty_marker_start(text: str, min_markers: int = 24) -> int | None:
+    """If `text` ends with >= `min_markers` consecutive empty `[ts]` / `[Sxx]`
+    brackets with zero spoken text in between, return the char offset where that
+    trailing empty-marker run starts (preserving any preceding segment's closing
+    `[end_ts]`); otherwise return None."""
+    first_l = text.find("[")
+    last_r = text.rfind("]")
+    if first_l < 0 or last_r <= first_l:
+        return None
+    suffix = text[last_r + 1 :].lstrip()
+    if suffix and (not suffix.startswith("[") or not all(c in "S.0123456789" for c in suffix[1:])):
+        return None
+
+    # Check if spoken text appeared right before `first_l` (after any mid-token `]`)
+    prefix_r = text.rfind("]", 0, first_l)
+    lead = text[prefix_r + 1 : first_l] if prefix_r >= 0 else text[:first_l]
+    awaiting_end_ts = bool(lead.strip())
+
+    run_start = first_l
+    consecutive = 0
+    i = first_l
+    while i <= last_r:
+        ch = text[i]
+        if ch == "[":
+            r = text.find("]", i + 1, last_r + 1)
+            if r < 0:
+                awaiting_end_ts = False
+                consecutive = 0
+                i += 1
+                continue
+            inner = list(text[i + 1 : r])
+            is_ts = _parse_ts_chars(inner) is not None
+            is_spk = False if is_ts else (_parse_spk_chars(inner) is not None)
+            if is_ts or is_spk:
+                if awaiting_end_ts and is_ts:
+                    # Closing `[end_ts]` of preceding spoken text — keep it!
+                    awaiting_end_ts = False
+                    consecutive = 0
+                    run_start = r + 1
+                else:
+                    awaiting_end_ts = False
+                    if consecutive == 0:
+                        run_start = i
+                    consecutive += 1
+            else:
+                # Literal bracket content like `[笑声]` or `[2024年]`
+                awaiting_end_ts = True
+                consecutive = 0
+            i = r + 1
+        elif ch.isspace():
+            i += 1
+        else:
+            awaiting_end_ts = True
+            consecutive = 0
+            i += 1
+
+    if consecutive >= min_markers:
+        return 0 if first_l == 0 and run_start == 0 else run_start
+    return None
+
+
+def detect_token_loop(
+    tail_ids: list[int],
+    decode_fn: Callable[[list[int]], str],
+) -> int | None:
+    """Detect degenerate autoregressive loops in the trailing token window.
+
+    Returns the number of trailing tokens to discard (> 0) when either:
+    1. An exact periodic token loop (1 <= period <= 64, span >= max(64, 4*p))
+       is active at the end of `tail_ids` (keeps a single period copy).
+    2. `tail_ids` (>= 128 tokens) ends with >= 24 consecutive empty `[ts]` /
+       `[Sxx]` markers with zero spoken words (OpenMOSS #63 / HF #27)."""
+    n = len(tail_ids)
+    if n < 64:
+        return None
+    max_p = min(64, n // 4)
+    for p in range(1, max_p + 1):
+        span = max(64, 4 * p)
+        if span <= n and tail_ids[-span + p :] == tail_ids[-span : -p]:
+            start = n - p
+            while start > 0 and tail_ids[start - 1] == tail_ids[start - 1 + p]:
+                start -= 1
+            return n - (start + p)
+    if n >= 128:
+        tail_text = decode_fn(tail_ids)
+        run_start = _trailing_empty_marker_start(tail_text)
+        if run_start is not None:
+            if run_start == 0:
+                return n
+            lo, hi = 0, n
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if len(decode_fn(tail_ids[:mid])) >= run_start:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            return max(1, n - lo)
+    return None
 
 
 @triton.jit
@@ -406,12 +660,29 @@ class AsrEngine:
                 f"audio duration {duration_s:.1f}s exceeds limit {self.MAX_AUDIO_S:.0f}s "
                 "(10-min cap is a service contract; longer audio must be split and merged upstream)"
             )
+        trimmed = trim_trailing_silence(wav)
+        if trimmed.size == 0:
+            return {
+                "segments": [],
+                "raw_text": "",
+                "stats": {
+                    "duration_s": round(duration_s, 2),
+                    "trimmed_duration_s": 0.0,
+                    "audio_decode_ms": round(decode_ms, 1),
+                    "silent_short_circuit": True,
+                    "gen_tok": 0,
+                    "speakers": [],
+                    "monotonic": True,
+                },
+            }
         acquire_with_cancel(self._lock, cancel)
         try:
             mon = GpuMon(interval=0.05)
             mon.start()
             try:
-                return self._transcribe_locked(wav, duration_s, decode_ms, hotwords, max_new_tokens, cancel, mon)
+                return self._transcribe_locked(
+                    trimmed, duration_s, decode_ms, hotwords, max_new_tokens, cancel, mon
+                )
             finally:
                 mon.stop()
         finally:
@@ -419,6 +690,7 @@ class AsrEngine:
 
     def _transcribe_locked(self, wav, duration_s, decode_ms, hotwords, max_new_tokens, cancel, mon):
         check_cancel(cancel)
+        trimmed_duration_s = len(wav) / 16000.0
         prompt = DEFAULT_PROMPT
         if hotwords:
             prompt = f"{DEFAULT_PROMPT}热词提示：{', '.join(hotwords)}"
@@ -510,16 +782,31 @@ class AsrEngine:
             max_steps = min(max_new_tokens, self.MAX_SEQ - prompt_len - 1)
             n_step = 1
             cancelled = False
-            while n_step < max_steps:
-                if cancel is not None and cancel.is_set():
-                    cancelled = True
-                    break
-                batch_steps = min(self.REPLAY_BATCH, max_steps - n_step)
-                for _ in range(batch_steps):
-                    self._decode_graph.replay()
-                n_step += batch_steps
-                if torch.isin(self.out_tokens[n_step - batch_steps:n_step], eos_t).any().item():
-                    break
+            loop_broken = False
+            next_loop_check = 256
+            if not torch.isin(first_tok, eos_t).any().item():
+                while n_step < max_steps:
+                    if cancel is not None and cancel.is_set():
+                        cancelled = True
+                        break
+                    batch_steps = min(self.REPLAY_BATCH, max_steps - n_step)
+                    for _ in range(batch_steps):
+                        self._decode_graph.replay()
+                    n_step += batch_steps
+                    if torch.isin(self.out_tokens[n_step - batch_steps : n_step], eos_t).any().item():
+                        break
+                    if n_step >= next_loop_check:
+                        next_loop_check += 256
+                        win_len = min(288, n_step)
+                        tail_ids = self.out_tokens[n_step - win_len : n_step].tolist()
+                        trim_n = detect_token_loop(
+                            tail_ids,
+                            lambda ids: self.processor.tokenizer.decode(ids, skip_special_tokens=True),
+                        )
+                        if trim_n is not None:
+                            n_step = max(0, n_step - trim_n)
+                            loop_broken = True
+                            break
             torch.cuda.synchronize()
             t_decode = time.time() - t_dec0
 
@@ -538,6 +825,7 @@ class AsrEngine:
         rtf = wall / max(duration_s, 1e-6)
         stats = {
             "duration_s": round(duration_s, 2),
+            "trimmed_duration_s": round(trimmed_duration_s, 2),
             "audio_decode_ms": round(decode_ms, 1),
             "preprocess_ms": round(t_pre * 1000, 1),
             "prefill_ms": round(t_prefill * 1000, 1),
@@ -545,6 +833,7 @@ class AsrEngine:
             "wall_s": round(wall, 2),
             "prompt_tok": prompt_len,
             "gen_tok": n_tok,
+            "loop_broken": loop_broken,
             "dec_tok_s": round(n_tok / max(t_decode, 1e-6), 1),
             "e2e_tok_s": round(n_tok / max(wall, 1e-6), 1),
             "rtf": round(rtf, 3),

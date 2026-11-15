@@ -85,3 +85,14 @@
 ### Starlette `Request.is_disconnected()` 抢读 ASGI 流导致流式 Multipart 丢块
 - **根因**：Starlette 的 `Request.is_disconnected()` 内部直接调用 `await self._receive()`，若此时请求体尚未读完且接收队列中恰好有待消费的 `http.request` 数据块，该块会被静默弹出并丢弃（仅判断 `type == "http.disconnect"`）。`api_asr.py` 原本在流式读取 `multipart/form-data` 前就启动了轮询 `is_disconnected()` 的 `disconnect_watcher`，一旦首块（含 `--boundary` 头）被抢读，`stream_multipart_request` 从音频裸字节块起读即报 `400 invalid multipart/form-data payload`；中途被抢读则会静默损坏音频流（`api_visual.py` 因 FastAPI 在进路由函数前已读完 JSON 请求体而未受影响）。
 - **修复**：请求体接收阶段直接交由 Starlette `request.stream()` / `request.body()` 原生抛出 `ClientDisconnect` 感知断连，待请求体完整落入临时文件后再启动 `disconnect_watcher` 守护后续 GPU 推理与外部拉流。
+
+### `MOSS-Transcribe-Diarize` 尾部静音早停/坍缩与非语音复读环治理
+- **现象与根因**：在 `MossTranscribeDiarize` 单流因果序列中，提示词紧接 `<|audio_end|>`，解码首步隐藏状态对音频末尾块高度敏感。片尾带 `≥0.25s` 静音或残响底噪时，口播音频易丢失全篇 `[start][Sxx]` 标记（上游 `#61`），而首步 `'['` 与 `<|im_end|>` 本就处于临界平衡的伴奏翻唱歌曲（如 `BV1kP41127mA` 全长 `305.57s`，末尾 `1.6s` 近数字静音使首步 `logit('<|im_end|>')` 从 `20.375` 翻至 `21.000` 压过 `'['` 的 `19.875`）会直接在第 1 步输出 `<|im_end|>` 返回空轨。
+- **为什么不用 `min_new_tokens` 或强行屏蔽首步 `<|im_end|>`**：上游实测（`#11`、`#63`、HF `#27`）与本地复现证实，纯音乐或微弱底噪一旦被强推跨过首步 EOS 进入 `'['`，极易陷入 `[0.00][S01][0.06][S02]...` 空时间戳无限循环直至耗尽 `max_new_tokens=32768`（独占 GPU 锁约 90s），或泄漏底座 `Qwen-Omni` 拒答复读（`#31`、`#59`）。
+- **结论**：统一在推理锁外做全片静音短路与自适应尾部静音裁剪（保留 `≤100ms` 尾余量，不动片头、零时间戳偏移），在解码循环每 `256` 步做周期复读与空时间戳环早停截断，并将输出解析升级为兼容缺省 `[Sxx]`（默认赋 `S01`，对齐 `#40` / PR `#42`）的 $O(N)$ 字符状态机（消除旧版嵌套正则在连续异常标签串上的 $O(N^2)$ 回溯与伪正文吞并）。
+
+### AI 导读一律走 SSE 流式（`stream: true`）+ 提示词内嵌契约与非空结构校验（废除非流式 `json_schema` 盲解）
+- **实测现象与根因**：在 `auto/deepseek-v4.1-flash` 等 OpenAI 兼容推理模型网关上实测暴露两类问题：
+  1. **非流式断流**：推理模型在吐出首个正文 Token 前会先生成数十秒 `delta.reasoning_content`；非流式请求在整个思考与长文本生成期间 TCP 响应体完全静默，极易触发网关、NAT 或反向代理的空闲读超时而断流，且客户端固定总超时（如 `5m`）还会误杀仍在正常输出的长视频导读。
+  2. **非严格 `json_schema` + 空洞提示词导致空壳导读入库**：OpenAI `json_schema` 协议在未显式声明 `"strict": true` 与 `"additionalProperties": false` 时不保证受限语法解码（实测 `auto/deepseek-v4.1-flash` 在省略 `strict` 时退化为普通 `json_object` 自拟键名，而在传 `strict: true` 但提示词未解释字段语义时又会填出 `overall_summary: ""`、全 `0` 秒空串来满足裸 Schema），同时部分纯 `openai_compat` 端点（如官方 DeepSeek / 部分推理路由）仅支持 `json_object` 不支持 `json_schema`；旧版 `json.Unmarshal` 未做业务非空校验，导致空壳结果直接晋升入 `blobs/`。
+- **结论**：`HTTPLLM` 统一开启 `stream: true`（`Accept: text/event-stream`），取消固定整包 `Client.Timeout`，改为响应头超时 + 单次读块空闲看门狗（`90s`，任意 SSE 注释行、`reasoning_content` 或正文增量均续期）；请求侧改用跨平台通用的 `response_format: {"type": "json_object"}`（遇 `400` 拒绝 `response_format` 的端点自动无该字段重试一次），提示词显式内嵌字段契约并为每条字幕标注 `[Ns | MM:SS]` 精确秒数，落库前强制剥离可选代码块围栏并校验 `overall_summary`、章节 `title / summary` 非空及时间区间有效。
