@@ -1,36 +1,21 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
-import { ListTodo, RefreshCw, LoaderCircle, CircleCheck, CircleX, Clock3, Ban, X, RotateCcw, Trash2, ExternalLink, ListChecks, ChevronDown, ChevronUp, ScrollText } from '@lucide/vue'
+import { ListTodo, LoaderCircle, CircleCheck, CircleX, Clock3, Ban, X, RotateCcw, Trash2, ExternalLink, ListChecks, ChevronDown, ChevronUp, ScrollText } from '@lucide/vue'
 import { api, type TaskGroup, type TaskLog, type TaskRow } from '../api'
 import { toast } from '../toast'
 import { friendlyError } from '../errors'
 import { confirmDialog } from '../dialog'
 import { useRefreshSpin } from '../useRefreshSpin'
+import { taskStatusLabel, taskStatusVariant, taskTypeLabel } from '../videoMeta'
 import AlertBanner from '../components/AlertBanner.vue'
 import EmptyState from '../components/EmptyState.vue'
 import PageHeader from '../components/PageHeader.vue'
 import Pager from '../components/Pager.vue'
-import { Badge, type BadgeVariants } from '../components/ui/badge'
+import RefreshButton from '../components/RefreshButton.vue'
+import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { Card } from '../components/ui/card'
 import { Skeleton } from '../components/ui/skeleton'
-
-function statusVariant(status: string): BadgeVariants['variant'] {
-  switch (status.toLowerCase()) {
-    case 'processing':
-    case 'running':
-      return 'brand'
-    case 'done':
-      return 'ok'
-    case 'failed':
-    case 'cancelled':
-      return 'err'
-    case 'failed_retryable':
-      return 'warn'
-    default:
-      return 'default'
-  }
-}
 
 const props = defineProps<{ videoId?: number | null }>()
 const emit = defineEmits<{ open: [id: number] }>()
@@ -67,48 +52,8 @@ const subtitle = computed(() =>
   props.videoId ? '当前视频的全部任务组，可取消、重试或清理终态记录。' : '所有归档任务的执行状态；每 5 秒自动刷新。',
 )
 
-function statusText(status: string): string {
-  switch (status) {
-    case 'processing':
-      return '进行中'
-    case 'done':
-      return '已完成'
-    case 'failed':
-      return '失败'
-    case 'failed_retryable':
-      return '部分失败'
-    case 'cancelled':
-      return '已取消'
-    case 'waiting':
-      return '等待'
-    case 'pending':
-      return '排队'
-    case 'running':
-      return '运行中'
-    default:
-      return status
-  }
-}
-
-function typeText(type: string): string {
-  switch (type) {
-    case 'FETCH':
-      return '媒体抓取'
-    case 'DEMUX':
-      return '媒体解复用'
-    case 'ASR':
-      return '语音识别'
-    case 'VISUAL':
-      return '画面索引'
-    case 'SUMMARY':
-      return 'AI 导读'
-    default:
-      return type
-  }
-}
-
 function statusIcon(status: string): Component {
-  switch (status) {
+  switch (status.toLowerCase()) {
     case 'processing':
     case 'running':
       return LoaderCircle
@@ -132,18 +77,8 @@ function entryText(value: string): string {
       return '本地上传'
     case 'URL_FETCH':
       return '链接抓取'
-    case 'FETCH':
-      return '媒体抓取'
-    case 'DEMUX':
-      return '媒体解复用'
-    case 'ASR':
-      return '语音识别'
-    case 'VISUAL':
-      return '画面索引'
-    case 'SUMMARY':
-      return 'AI 导读'
     default:
-      return value
+      return taskTypeLabel(value)
   }
 }
 
@@ -169,22 +104,29 @@ function errorText(message: string): string {
 }
 
 function rowStatus(row: TaskRow): string {
-  if (row.status === 'FAILED' && row.error_msg) return typeText(row.type) + ' 失败'
-  return typeText(row.type) + ' · ' + statusText(row.status.toLowerCase())
+  if (row.status === 'FAILED' && row.error_msg) return taskTypeLabel(row.type) + ' 失败'
+  return taskTypeLabel(row.type) + ' · ' + taskStatusLabel(row.status)
 }
 
 function memberErrors(g: TaskGroup): string[] {
   return g.members
     .filter((m) => m.error_msg)
-    .map((m) => typeText(m.type) + '：' + errorText(m.error_msg ?? ''))
+    .map((m) => taskTypeLabel(m.type) + '：' + errorText(m.error_msg ?? ''))
 }
 
 const refreshSpin = useRefreshSpin()
 const refreshing = computed(() => refreshSpin.spinning.value)
+const logsRefreshSpin = useRefreshSpin()
+const logsRefreshing = computed(() => logsRefreshSpin.spinning.value)
 
 async function manualRefresh() {
   if (loading.value || refreshing.value) return
   await refreshSpin.run(() => load())
+}
+
+async function refreshLogs(group: TaskGroup) {
+  if (logsLoading.value || logsRefreshing.value) return
+  await logsRefreshSpin.run(() => loadLogs(group))
 }
 
 async function load(silent = false) {
@@ -330,7 +272,7 @@ watch(
 </script>
 
 <template>
-  <section class="grid gap-4">
+  <section class="grid min-w-0 gap-4">
     <PageHeader :title="title" :subtitle="subtitle">
       <template #icon><ListTodo :size="19" /></template>
       <template #actions>
@@ -340,21 +282,19 @@ watch(
         >
           <Clock3 :size="13" />{{ lastLoaded || "—" }}
         </span>
-        <Button
-          type="button"
-          variant="outline"
-          size="icon"
-          :aria-label="refreshing ? '正在刷新' : '刷新任务列表'"
-          :aria-busy="refreshing"
-          title="刷新"
+        <RefreshButton
+          :spinning="refreshing"
+          :disabled="loading && !refreshing"
+          label="刷新任务列表"
           @click="manualRefresh"
-        >
-          <RefreshCw :size="15" :class="refreshing ? 'animate-[spin_0.6s_linear_infinite] text-brand' : ''" />
-        </Button>
+        />
       </template>
     </PageHeader>
 
-    <AlertBanner v-if="error" tone="err">{{ error }}</AlertBanner>
+    <AlertBanner v-if="error" tone="err">
+      <span>{{ error }}</span>
+      <Button type="button" variant="link" size="inline" @click="manualRefresh">重试</Button>
+    </AlertBanner>
 
     <div v-if="loading && !groups.length" class="grid gap-3" aria-busy="true">
       <Skeleton v-for="i in 4" :key="i" class="h-28 rounded-[14px]" />
@@ -365,7 +305,7 @@ watch(
       title="还没有任务组"
       description="新建归档或重做某个视频后，任务会出现在这里。"
     >
-      <template #icon><ListChecks :size="28" /></template>
+      <template #icon><ListChecks /></template>
     </EmptyState>
 
     <ul v-else class="m-0 grid list-none gap-3 p-0 [overflow-anchor:none]">
@@ -382,9 +322,9 @@ watch(
             </a>
             <span v-else class="text-[14px] text-muted-foreground">未关联视频</span>
             <span class="text-[13px] text-muted-foreground"> · {{ g.creator_name || "未知创作者" }}</span>
-            <Badge :variant="statusVariant(g.status)">
+            <Badge :variant="taskStatusVariant(g.status)">
               <component :is="statusIcon(g.status)" :class="{ 'animate-spin': g.status === 'processing' }" :size="12" />
-              {{ statusText(g.status) }}
+              {{ taskStatusLabel(g.status) }}
             </Badge>
           </div>
           <div class="flex flex-wrap gap-2.5 text-xs text-muted-foreground tabular-nums">
@@ -411,18 +351,18 @@ watch(
           <Badge
             v-for="m in g.members"
             :key="m.id"
-            :variant="statusVariant(m.status)"
+            :variant="taskStatusVariant(m.status)"
             class="px-2.5 py-1 text-[11.5px]"
             :title="m.progress_text ? m.progress_text + ' · ' + (m.progress ?? 0) + '%' : m.error_msg ? errorText(m.error_msg) : ''"
           >
-            <component :is="statusIcon(m.status.toLowerCase())" :class="{ 'animate-spin': m.status === 'RUNNING' }" :size="12" />
+            <component :is="statusIcon(m.status)" :class="{ 'animate-spin': m.status === 'RUNNING' }" :size="12" />
             {{ rowStatus(m) }}
             <em v-if="m.retry_count" class="not-italic text-warn">×{{ m.retry_count }}</em>
             <span v-if="m.status === 'RUNNING' && m.progress" class="text-brand tabular-nums">{{ m.progress }}%</span>
           </Badge>
         </div>
 
-        <AlertBanner v-for="(text, i) in memberErrors(g)" :key="i" tone="err" class="text-xs break-words">
+        <AlertBanner v-for="(text, i) in memberErrors(g)" :key="i" tone="err" class="break-words">
           {{ text }}
         </AlertBanner>
 
@@ -455,11 +395,15 @@ watch(
         <div v-if="logsOpen === g.group_id" class="grid gap-2 border-t border-dashed border-border pt-2.5">
           <div class="flex items-center justify-between gap-2.5 text-xs text-muted-foreground">
             <span class="inline-flex items-center gap-1.5"><ScrollText :size="13" />任务日志</span>
-            <Button type="button" variant="link" size="inline" class="text-xs" :disabled="logsLoading" @click="loadLogs(g)">
-              <RefreshCw :size="12" :class="{ 'animate-spin': logsLoading }" />刷新
-            </Button>
+            <RefreshButton
+              inline
+              :spinning="logsRefreshing"
+              :disabled="logsLoading && !logsRefreshing"
+              label="刷新任务日志"
+              @click="refreshLogs(g)"
+            />
           </div>
-          <AlertBanner v-if="logsError" tone="err" class="text-xs">{{ logsError }}</AlertBanner>
+          <AlertBanner v-if="logsError" tone="err">{{ logsError }}</AlertBanner>
           <p v-else-if="logsLoading && !(logs[g.group_id]?.length)" class="m-0 text-xs text-muted-foreground">加载日志…</p>
           <p v-else-if="!(logs[g.group_id]?.length)" class="m-0 text-xs text-muted-foreground">暂无日志；阶段开始或失败时会记录。</p>
           <ul v-else class="m-0 grid max-h-[260px] list-none gap-1 overflow-auto p-0 text-xs">
@@ -474,7 +418,7 @@ watch(
                   : 'bg-surface-subtle'"
             >
               <time class="text-muted-foreground tabular-nums">{{ logTime(entry.created_at) }}</time>
-              <span class="whitespace-nowrap text-brand">{{ typeText(entry.type) }}</span>
+              <span class="whitespace-nowrap text-brand">{{ taskTypeLabel(entry.type) }}</span>
               <span
                 class="break-words"
                 :class="entry.level === 'warn' ? 'text-warn' : entry.level === 'error' ? 'text-err' : 'text-foreground'"

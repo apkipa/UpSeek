@@ -17,6 +17,7 @@ import EmptyState from "../components/EmptyState.vue"
 import ImageCropDialog, { type CropBox } from "../components/ImageCropDialog.vue"
 import PageHeader from "../components/PageHeader.vue"
 import Pager from "../components/Pager.vue"
+import RefreshButton from "../components/RefreshButton.vue"
 import SubtitleVideoCard from "../components/SubtitleVideoCard.vue"
 import VideoRowCard from "../components/VideoRowCard.vue"
 import VisualHitsDrawer from "../components/VisualHitsDrawer.vue"
@@ -30,6 +31,8 @@ import { Input } from "../components/ui/input"
 import { Skeleton } from "../components/ui/skeleton"
 import { dayEndUnix, dayStartUnix } from "../dates"
 import { friendlyError } from "../errors"
+import { underlineTabClass } from "../lib/utils"
+import { useRefreshSpin } from "../useRefreshSpin"
 import { scoreRangeFromVideos } from "../visualHeatmap"
 import {
   Captions,
@@ -997,14 +1000,8 @@ function jumpTo(url: string | undefined, fallbackVideoId: number) {
   emit("open", fallbackVideoId)
 }
 
-function tabItemClass(active: boolean): string {
-  return [
-    "relative -mb-px inline-flex h-10 cursor-pointer items-center gap-1.5 border-b-2 px-1 text-[13.5px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft",
-    active
-      ? "border-brand text-foreground"
-      : "border-transparent text-muted-foreground hover:text-foreground",
-  ].join(" ")
-}
+const refreshSpin = useRefreshSpin()
+const refreshing = computed(() => refreshSpin.spinning.value)
 
 async function reload() {
   allState.lastRunKey = ""
@@ -1015,6 +1012,11 @@ async function reload() {
   knownCounts.key = ""
   await loadMeta()
   await runActiveTab(currentPage.value || 1)
+}
+
+async function manualRefresh() {
+  if (currentLoading.value || refreshing.value) return
+  await refreshSpin.run(() => reload())
 }
 defineExpose({ reload })
 
@@ -1041,6 +1043,14 @@ onMounted(() => {
   <section class="grid min-w-0 gap-4" @paste="onPaste">
     <PageHeader title="归档库" subtitle="浏览视频与创作者档案，或按标题、台词与画面检索内容">
       <template #icon><LibraryBig :size="19" /></template>
+      <template #actions>
+        <RefreshButton
+          :spinning="refreshing"
+          :disabled="currentLoading && !refreshing"
+          label="刷新归档库"
+          @click="manualRefresh"
+        />
+      </template>
     </PageHeader>
 
     <!-- Streamlined single-line search bar -->
@@ -1165,7 +1175,7 @@ onMounted(() => {
           type="button"
           role="tab"
           :aria-selected="browseTab === 'videos'"
-          :class="tabItemClass(browseTab === 'videos')"
+          :class="underlineTabClass(browseTab === 'videos')"
           @click="switchBrowseTab('videos')"
         >
           <Film :size="15" />视频
@@ -1174,7 +1184,7 @@ onMounted(() => {
           type="button"
           role="tab"
           :aria-selected="browseTab === 'creators'"
-          :class="tabItemClass(browseTab === 'creators')"
+          :class="underlineTabClass(browseTab === 'creators')"
           @click="switchBrowseTab('creators')"
         >
           <UserRound :size="15" />创作者
@@ -1186,7 +1196,7 @@ onMounted(() => {
           type="button"
           role="tab"
           :aria-selected="searchTab === 'all'"
-          :class="tabItemClass(searchTab === 'all')"
+          :class="underlineTabClass(searchTab === 'all')"
           @click="switchSearchTab('all')"
         >
           <Layers :size="15" />综合
@@ -1195,7 +1205,7 @@ onMounted(() => {
           type="button"
           role="tab"
           :aria-selected="searchTab === 'videos'"
-          :class="tabItemClass(searchTab === 'videos')"
+          :class="underlineTabClass(searchTab === 'videos')"
           @click="switchSearchTab('videos')"
         >
           <Film :size="15" />视频
@@ -1207,7 +1217,7 @@ onMounted(() => {
           type="button"
           role="tab"
           :aria-selected="searchTab === 'subtitle'"
-          :class="tabItemClass(searchTab === 'subtitle')"
+          :class="underlineTabClass(searchTab === 'subtitle')"
           @click="switchSearchTab('subtitle')"
         >
           <Captions :size="15" />台词
@@ -1219,7 +1229,7 @@ onMounted(() => {
           type="button"
           role="tab"
           :aria-selected="searchTab === 'visual'"
-          :class="tabItemClass(searchTab === 'visual')"
+          :class="underlineTabClass(searchTab === 'visual')"
           @click="switchSearchTab('visual')"
         >
           <ScanSearch :size="15" />画面帧
@@ -1231,7 +1241,7 @@ onMounted(() => {
           type="button"
           role="tab"
           :aria-selected="searchTab === 'creators'"
-          :class="tabItemClass(searchTab === 'creators')"
+          :class="underlineTabClass(searchTab === 'creators')"
           @click="switchSearchTab('creators')"
         >
           <UserRound :size="15" />创作者

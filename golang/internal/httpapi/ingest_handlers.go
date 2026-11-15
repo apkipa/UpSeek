@@ -19,14 +19,21 @@ import (
 
 const uploadPartSize int64 = 8 << 20
 
-type createVideoRequest struct {
-	Mode      string `json:"mode"`
+type createVideoURLItem struct {
 	Title     string `json:"title"`
 	SourceURL string `json:"source_url"`
 }
 
-// createVideo archives a URL_FETCH item via createFromURL. Local file uploads
-// use the decoupled /api/v1/uploads/* channel (DESIGN_v2 §3.3, §6.4).
+type createVideoRequest struct {
+	Mode      string               `json:"mode"`
+	Title     string               `json:"title"`
+	SourceURL string               `json:"source_url"`
+	Items     []createVideoURLItem `json:"items"`
+}
+
+// createVideo archives one or up to previewLimit URL_FETCH items via
+// createFromURL / createBatchFromURL. Local file uploads use the decoupled
+// /api/v1/uploads/* channel (DESIGN_v2 §3.3, §6.4).
 func (s *Server) createVideo(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxSmallJSONBody)
 	var req createVideoRequest
@@ -36,6 +43,14 @@ func (s *Server) createVideo(c *gin.Context) {
 	}
 	if req.Mode != "" && req.Mode != "url" {
 		fail(c, http.StatusBadRequest, "use_uploads_endpoint")
+		return
+	}
+	if len(req.Items) > 0 {
+		if len(req.Items) > previewLimit {
+			fail(c, http.StatusBadRequest, "too_many_items")
+			return
+		}
+		s.createBatchFromURL(c, req.Items)
 		return
 	}
 	s.createFromURL(c, req)

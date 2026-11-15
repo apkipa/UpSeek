@@ -3,6 +3,7 @@ import { computed, ref } from "vue"
 import { fmtSeconds, type VisualHit } from "../api"
 import { jumpUrlForSec, type ScoreRange } from "../visualHeatmap"
 import SegmentedBar from "./SegmentedBar.vue"
+import SegmentedItem from "./SegmentedItem.vue"
 import VideoCover from "./VideoCover.vue"
 import VisualTimelineBar from "./VisualTimelineBar.vue"
 import { Badge } from "./ui/badge"
@@ -101,26 +102,12 @@ function intervalTarget(hit: VisualHit, iv: { start_sec: number; end_sec: number
         <div class="flex items-center justify-between gap-2">
           <span class="text-xs text-muted-foreground">点击时间点直达原片对应秒数</span>
           <SegmentedBar>
-            <button
-              type="button"
-              class="inline-flex h-7 items-center rounded-[6px] border px-2.5 text-xs font-medium transition-colors outline-none"
-              :class="sortBy === 'score'
-                ? 'border-brand/35 bg-brand-soft text-foreground'
-                : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
-              @click="sortBy = 'score'"
-            >
+            <SegmentedItem size="sm" :active="sortBy === 'score'" @click="sortBy = 'score'">
               按相似度
-            </button>
-            <button
-              type="button"
-              class="inline-flex h-7 items-center rounded-[6px] border px-2.5 text-xs font-medium transition-colors outline-none"
-              :class="sortBy === 'time'
-                ? 'border-brand/35 bg-brand-soft text-foreground'
-                : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
-              @click="sortBy = 'time'"
-            >
+            </SegmentedItem>
+            <SegmentedItem size="sm" :active="sortBy === 'time'" @click="sortBy = 'time'">
               按时间轴
-            </button>
+            </SegmentedItem>
           </SegmentedBar>
         </div>
 

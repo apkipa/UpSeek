@@ -25,6 +25,15 @@ type previewItemView struct {
 	ArchivedVideoID uint64 `json:"archived_video_id,omitempty"`
 }
 
+type previewCreatorView struct {
+	ID          uint64 `json:"id,omitempty"`
+	Platform    string `json:"platform"`
+	PlatformUID string `json:"platform_uid,omitempty"`
+	Name        string `json:"name"`
+	SpaceURL    string `json:"space_url,omitempty"`
+	AvatarHash  string `json:"avatar_hash,omitempty"`
+}
+
 // previewExtract resolves a pasted video or creator-page link into selectable
 // archive candidates, annotating already-archived entries with archived_video_id.
 func (s *Server) previewExtract(c *gin.Context) {
@@ -59,11 +68,64 @@ func (s *Server) previewExtract(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "extractor_error", "detail": friendlyExtractorDetail(err)})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"platform": ext.Platform(),
 		"limit":    limit,
 		"items":    s.annotateArchivedPreviews(ctx, ext.Platform(), items),
-	})
+	}
+	if creator := s.lookupPreviewCreator(ctx, ext.Platform(), items); creator != nil {
+		resp["creator"] = creator
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+func (s *Server) lookupPreviewCreator(ctx context.Context, platform string, items []extractor.PreviewItem) *previewCreatorView {
+	var uid, name, spaceURL string
+	for _, it := range items {
+		if uid == "" && strings.TrimSpace(it.OwnerUID) != "" {
+			uid = strings.TrimSpace(it.OwnerUID)
+		}
+		if name == "" && strings.TrimSpace(it.OwnerName) != "" {
+			name = strings.TrimSpace(it.OwnerName)
+		}
+		if spaceURL == "" && strings.TrimSpace(it.OwnerSpaceURL) != "" {
+			spaceURL = strings.TrimSpace(it.OwnerSpaceURL)
+		}
+		if uid != "" && name != "" && spaceURL != "" {
+			break
+		}
+	}
+	if uid == "" && name == "" {
+		return nil
+	}
+	out := &previewCreatorView{
+		Platform:    platform,
+		PlatformUID: uid,
+		Name:        name,
+		SpaceURL:    spaceURL,
+	}
+	if s.db != nil && uid != "" {
+		var (
+			id         uint64
+			dbName     string
+			dbSpace    string
+			avatarHash string
+		)
+		err := s.db.QueryRowContext(ctx,
+			"SELECT id, name, space_url, COALESCE(LOWER(HEX(avatar_hash)), '') FROM creator WHERE platform = ? AND platform_uid = ? LIMIT 1",
+			platform, uid).Scan(&id, &dbName, &dbSpace, &avatarHash)
+		if err == nil && id > 0 {
+			out.ID = id
+			out.AvatarHash = avatarHash
+			if out.Name == "" {
+				out.Name = dbName
+			}
+			if out.SpaceURL == "" {
+				out.SpaceURL = dbSpace
+			}
+		}
+	}
+	return out
 }
 
 func baseSourceKey(k string) string {

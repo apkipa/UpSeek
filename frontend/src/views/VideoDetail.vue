@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
-import { ArrowLeft, RefreshCw, Copy, Sparkles, Search as SearchIcon, Ban, RotateCcw, Wand2, Trash2, X, LoaderCircle, Captions, AudioLines, ScanSearch, Gauge, ExternalLink, Clock3, CalendarDays, Film, Play, UserRound, List } from '@lucide/vue'
+import { RefreshCw, Copy, Sparkles, Search as SearchIcon, Ban, RotateCcw, Wand2, Trash2, X, LoaderCircle, Captions, AudioLines, ScanSearch, Gauge, ExternalLink, Clock3, CalendarDays, Film, Play, UserRound, List } from '@lucide/vue'
 import { api, fmtSeconds, type Snapshot, type SubtitleHit, type Video, type VisualHit } from '../api'
 import AlertBanner from '../components/AlertBanner.vue'
+import BackButton from '../components/BackButton.vue'
 import EmptyState from '../components/EmptyState.vue'
 import VideoCover from '../components/VideoCover.vue'
 import VisualHitsDrawer from '../components/VisualHitsDrawer.vue'
@@ -16,7 +17,16 @@ import { fmtDay } from '../dates'
 import { friendlyError } from '../errors'
 import { toast } from '../toast'
 import { confirmDialog } from '../dialog'
-import { highlightParts, ingestModeText, type HighlightParts } from '../videoMeta'
+import { isHttpUrl } from '../lib/utils'
+import {
+  highlightParts,
+  ingestModeIcon,
+  ingestModeText,
+  taskStatusLabel,
+  taskStatusVariant,
+  taskTypeLabel,
+  type HighlightParts,
+} from '../videoMeta'
 import { scoreRangeFromHits } from '../visualHeatmap'
 
 const props = defineProps<{ id: number; role?: string }>()
@@ -543,28 +553,16 @@ const taskProgress = computed(() => {
   return out
 })
 
-const taskLabels: Record<string, string> = {
-  FETCH: '媒体抓取',
-  DEMUX: '媒体解复用',
-  ASR: '语音识别',
-  VISUAL: '画面索引',
-  SUMMARY: 'AI 导读',
+function clearInVideoSearch() {
+  query.value = ''
+  hits.value = []
+  visualHits.value = []
+  searched.value = false
+  searchedVisual.value = false
 }
-const statusLabels: Record<string, string> = {
-  DONE: '已完成',
-  FAILED: '失败',
-  RUNNING: '运行中',
-  PENDING: '排队',
-  WAITING: '等待',
-  CANCELLED: '已取消',
-}
-function taskLabel(type: string): string {
-  return taskLabels[type] ?? type
-}
-function statusLabel(status: string): string {
-  return statusLabels[status] ?? status
-}
-function taskIcon(type: string): Component {
+
+function taskIcon(type: string, status: string): Component {
+  if (status === 'RUNNING') return LoaderCircle
   switch (type) {
     case 'FETCH':
     case 'DEMUX':
@@ -590,14 +588,12 @@ function jump(url: string | undefined) {
 </script>
 
 <template>
-  <div class="grid gap-4">
-    <div class="flex flex-wrap items-center gap-2.5">
-      <Button type="button" variant="outline" size="sm" @click="emit('back')">
-        <ArrowLeft :size="15" />返回
-      </Button>
+  <section class="grid min-w-0 gap-4">
+    <div class="flex flex-wrap items-center gap-2">
+      <BackButton @click="emit('back')" />
       <span
         role="status"
-        class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px]"
+        class="inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs"
         :class="sseState === 'live'
           ? 'border-ok/25 bg-ok/6 text-ok'
           : sseState === 'retrying' || sseState === 'closed'
@@ -614,11 +610,24 @@ function jump(url: string | undefined) {
         />
         {{ sseLabel }}
       </span>
-      <Button v-if="sseState === 'retrying' || sseState === 'closed'" type="button" variant="link" size="inline" class="text-xs" @click="reconnect">
+      <Button
+        v-if="sseState === 'retrying' || sseState === 'closed'"
+        type="button"
+        variant="ghost"
+        size="xs"
+        class="text-muted-foreground hover:text-foreground"
+        @click="reconnect"
+      >
         <RefreshCw :size="13" />立即重连
       </Button>
       <div class="flex-1" />
-      <Button type="button" variant="link" size="inline" class="text-xs" @click="copyLink">
+      <Button
+        type="button"
+        variant="ghost"
+        size="xs"
+        class="-mr-2 text-muted-foreground hover:text-foreground"
+        @click="copyLink"
+      >
         <Copy :size="13" />复制链接
       </Button>
     </div>
@@ -638,7 +647,7 @@ function jump(url: string | undefined) {
             <span class="mt-0.5 grid size-[34px] flex-none place-items-center rounded-[9px] border border-brand/25 bg-brand-soft text-brand">
               <Film :size="18" />
             </span>
-            <h2 class="m-0 text-[22px] leading-[1.25] font-semibold max-[640px]:text-[19px]">{{ video.title }}</h2>
+            <h1 class="m-0 text-[22px] leading-[1.25] font-semibold wrap-anywhere max-[640px]:text-[19px]">{{ video.title }}</h1>
           </div>
 
           <p class="m-0 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
@@ -652,7 +661,7 @@ function jump(url: string | undefined) {
                 {{ video.creator_name }}
               </button>
               <a
-                v-if="video.creator_space_url && /^https?:\/\//i.test(video.creator_space_url)"
+                v-if="isHttpUrl(video.creator_space_url)"
                 :href="video.creator_space_url"
                 target="_blank"
                 rel="noreferrer"
@@ -664,10 +673,13 @@ function jump(url: string | undefined) {
               </a>
             </span>
             <span class="inline-flex items-center gap-1"><Clock3 :size="13" />{{ fmtSeconds(video.duration_sec) }}</span>
-            <span>{{ ingestModeText(video.ingest_mode) }}</span>
+            <span class="inline-flex items-center gap-1">
+              <component :is="ingestModeIcon(video.ingest_mode)" :size="13" />
+              {{ ingestModeText(video.ingest_mode) }}
+            </span>
             <span v-if="video.pub_time" class="inline-flex items-center gap-1"><CalendarDays :size="13" />{{ fmtDay(video.pub_time) }}</span>
             <a
-              v-if="video.source_url && /^https?:\/\//i.test(video.source_url)"
+              v-if="isHttpUrl(video.source_url)"
               :href="video.source_url"
               target="_blank"
               rel="noreferrer"
@@ -686,7 +698,7 @@ function jump(url: string | undefined) {
         </div>
       </div>
 
-      <AlertBanner v-if="video.visual_state === 'OUTDATED'" tone="warn" class="relative z-10 mt-3 text-[12.5px]">
+      <AlertBanner v-if="video.visual_state === 'OUTDATED'" tone="warn" class="relative z-10 mt-3">
         画面索引属于旧模型空间（{{ video.visual_model || "未知" }}），与当前激活空间不同：可重做画面索引，或切回原模型。
       </AlertBanner>
 
@@ -717,10 +729,11 @@ function jump(url: string | undefined) {
         <Badge
           v-for="(status, type) in taskState"
           :key="type"
-          :variant="status === 'DONE' ? 'ok' : status === 'FAILED' ? 'err' : 'run'"
+          :variant="taskStatusVariant(status)"
           :title="taskProgress[type]?.text || ''"
         >
-          <component :is="taskIcon(type)" :size="12" />{{ taskLabel(type) }} {{ statusLabel(status) }}
+          <component :is="taskIcon(type, status)" :class="{ 'animate-spin': status === 'RUNNING' }" :size="12" />
+          {{ taskTypeLabel(type) }} · {{ taskStatusLabel(status) }}
           <em v-if="taskProgress[type]?.pct" class="ml-0.5 not-italic opacity-80 tabular-nums">{{ taskProgress[type].pct }}%</em>
         </Badge>
       </div>
@@ -737,19 +750,19 @@ function jump(url: string | undefined) {
 
     <Card class="grid gap-3">
       <header class="flex flex-wrap items-center justify-between gap-3">
-        <h3 class="m-0 flex items-center gap-2 text-[15px] font-semibold">
-          <span class="inline-grid size-[26px] place-items-center rounded-[8px] border border-brand/20 bg-brand-soft text-brand">
+        <h2 class="m-0 flex items-center gap-2 text-[15px] font-semibold">
+          <span class="inline-grid size-7 flex-none place-items-center rounded-[8px] border border-brand/20 bg-brand-soft text-brand">
             <Sparkles :size="15" />
           </span>
           AI 导读
-        </h3>
+        </h2>
         <Button v-if="canWrite && snapshot && (snapshot.summary_status !== 'READY' || stale)" type="button" :disabled="busy || summaryInFlight" @click="regenerate">
           <LoaderCircle v-if="summaryInFlight" class="animate-spin" :size="15" />
           {{ summaryInFlight ? "生成中…" : snapshot.summary_status === "READY" ? "重新生成" : "生成 AI 章节导读" }}
         </Button>
       </header>
 
-      <AlertBanner v-if="stale" tone="warn" class="text-[12.5px]">字幕已更新，可重新生成导读。</AlertBanner>
+      <AlertBanner v-if="stale" tone="warn">字幕已更新，可重新生成导读。</AlertBanner>
 
       <template v-if="summary">
         <p class="m-0 text-[13.5px] leading-[1.65] text-foreground">{{ summary.overall_summary }}</p>
@@ -768,12 +781,12 @@ function jump(url: string | undefined) {
     </Card>
 
     <Card class="grid gap-3">
-      <h3 class="m-0 flex items-center gap-2 text-[15px] font-semibold">
-        <span class="inline-grid size-[26px] place-items-center rounded-[8px] border border-brand/20 bg-brand-soft text-brand">
+      <h2 class="m-0 flex items-center gap-2 text-[15px] font-semibold">
+        <span class="inline-grid size-7 flex-none place-items-center rounded-[8px] border border-brand/20 bg-brand-soft text-brand">
           <SearchIcon :size="15" />
         </span>
         单视频检索
-      </h3>
+      </h2>
 
       <div class="flex flex-wrap items-stretch gap-2">
         <div class="relative min-w-[180px] flex-[1_1_260px] max-[640px]:basis-full">
@@ -783,9 +796,19 @@ function jump(url: string | undefined) {
             aria-label="单视频检索台词或画面"
             placeholder="输入台词、梗或报错码；有画面索引时可搜画面"
             :disabled="busy"
-            class="pl-9"
+            class="pr-8 pl-9"
             @keyup.enter="inVideoMode === 'visual' && visualReady ? searchInsideVisual() : (subtitleReady ? searchInside() : (visualReady && searchInsideVisual()))"
           />
+          <button
+            v-if="(query || searched || searchedVisual) && !busy"
+            type="button"
+            class="absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
+            aria-label="清空单视频检索"
+            title="清空检索"
+            @click="clearInVideoSearch"
+          >
+            <X :size="13" />
+          </button>
         </div>
         <NativeSelect v-if="subtitleReady && visualReady" v-model="inVideoMode" aria-label="检索类型" class="w-auto min-w-[104px]">
           <option value="subtitle">搜台词</option>
@@ -885,8 +908,8 @@ function jump(url: string | undefined) {
         title="没有命中"
         description="换个关键词，或等索引就绪后再试。"
       >
-        <template #icon><SearchIcon :size="26" /></template>
+        <template #icon><SearchIcon /></template>
       </EmptyState>
     </Card>
-  </div>
+  </section>
 </template>

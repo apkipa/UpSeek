@@ -43,10 +43,11 @@ const forwarded = useForwardPropsEmits(delegatedProps, emits)
       <DialogClose
         v-if="showCloseButton"
         data-slot="dialog-close"
-        class="text-muted-foreground hover:bg-[color:var(--hover)] hover:text-foreground focus-visible:ring-[color:var(--accent-soft)] absolute top-4 right-4 grid size-7 place-items-center rounded-[8px] transition-colors outline-none focus-visible:ring-[3px] disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4"
+        aria-label="关闭"
+        class="text-muted-foreground hover:bg-hover hover:text-foreground focus-visible:ring-brand-soft absolute top-4 right-4 grid size-7 place-items-center rounded-[8px] transition-colors outline-none focus-visible:ring-[2px] disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4"
       >
         <X />
-        <span class="sr-only">Close</span>
+        <span class="sr-only">关闭</span>
       </DialogClose>
     </DialogContent>
   </DialogPortal>

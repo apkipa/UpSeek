@@ -6,6 +6,7 @@ import { toast } from '../../toast'
 import { confirmDialog, promptDialog } from '../../dialog'
 import AlertBanner from '../AlertBanner.vue'
 import SegmentedBar from '../SegmentedBar.vue'
+import SegmentedItem from '../SegmentedItem.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
@@ -13,7 +14,7 @@ import { Card } from '../ui/card'
 import { Input } from '../ui/input'
 import { NativeSelect } from '../ui/native-select'
 import { Textarea } from '../ui/textarea'
-import { PlugZap, Save } from '@lucide/vue'
+import { Cpu, PlugZap, Save } from '@lucide/vue'
 
 const aiNames: { key: AIConfigName; label: string; hint: string }[] = [
   { key: 'visual', label: '画面编码', hint: '写入时校验 active_model、驱动、维度和 /readyz 自报模型。' },
@@ -350,7 +351,7 @@ onMounted(() => {
 <template>
   <AlertBanner v-if="aiError" tone="err">
     <span>{{ aiError }}</span>
-    <Button type="button" variant="link" size="inline" @click="loadAI">重新加载</Button>
+    <Button type="button" variant="link" size="inline" @click="loadAI">重试</Button>
   </AlertBanner>
 
   <datalist id="ai-drivers">
@@ -362,9 +363,12 @@ onMounted(() => {
 
   <Card v-for="n in aiNames" :key="n.key" class="grid gap-3">
     <header class="flex items-center justify-between gap-2.5">
-      <h3 class="m-0 text-base font-semibold">
-        {{ n.label }} <span class="ml-1 font-mono text-xs font-normal text-muted-foreground">{{ n.key }}</span>
-      </h3>
+      <h2 class="m-0 flex items-center gap-2 text-[15px] font-semibold">
+        <span class="inline-grid size-7 flex-none place-items-center rounded-[8px] border border-brand/20 bg-brand-soft text-brand">
+          <Cpu :size="15" />
+        </span>
+        <span>{{ n.label }} <span class="ml-1 font-mono text-xs font-normal text-muted-foreground">{{ n.key }}</span></span>
+      </h2>
       <Badge v-if="aiDirty(n.key)" variant="warn">未保存</Badge>
       <Badge v-else-if="ai[n.key].missing">未配置 · 默认值</Badge>
       <span v-else-if="ai[n.key].notice" class="text-xs text-ok">{{ ai[n.key].notice }}</span>
@@ -380,26 +384,12 @@ onMounted(() => {
 
     <div class="flex flex-wrap items-center gap-2.5">
       <SegmentedBar>
-        <button
-          type="button"
-          class="inline-flex h-7 items-center justify-center rounded-[7px] border px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft"
-          :class="ai[n.key].mode === 'form'
-            ? 'border-brand/35 bg-brand-soft text-foreground'
-            : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
-          @click="setAIMode(n.key, 'form')"
-        >
+        <SegmentedItem size="sm" :active="ai[n.key].mode === 'form'" @click="setAIMode(n.key, 'form')">
           表单
-        </button>
-        <button
-          type="button"
-          class="inline-flex h-7 items-center justify-center rounded-[7px] border px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft"
-          :class="ai[n.key].mode === 'json'
-            ? 'border-brand/35 bg-brand-soft text-foreground'
-            : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
-          @click="setAIMode(n.key, 'json')"
-        >
+        </SegmentedItem>
+        <SegmentedItem size="sm" :active="ai[n.key].mode === 'json'" @click="setAIMode(n.key, 'json')">
           JSON
-        </button>
+        </SegmentedItem>
       </SegmentedBar>
       <Button type="button" variant="link" size="inline" class="text-xs" @click="formatAI(n.key)">格式化</Button>
       <Button type="button" variant="link" size="inline" class="text-xs" @click="resetAI(n.key)">恢复默认</Button>
@@ -483,7 +473,7 @@ onMounted(() => {
     />
 
     <p v-if="ai[n.key].loading" class="m-0 text-xs text-muted-foreground">加载中…</p>
-    <AlertBanner v-if="ai[n.key].error" tone="err" class="text-xs">{{ ai[n.key].error }}</AlertBanner>
+    <AlertBanner v-if="ai[n.key].error" tone="err">{{ ai[n.key].error }}</AlertBanner>
 
     <div class="flex flex-wrap items-center gap-2.5">
       <Button

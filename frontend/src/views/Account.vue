@@ -7,6 +7,7 @@ import { setTheme, themeLabel, themeMode, type ThemeMode } from "../theme"
 import AlertBanner from "../components/AlertBanner.vue"
 import PageHeader from "../components/PageHeader.vue"
 import SegmentedBar from "../components/SegmentedBar.vue"
+import SegmentedItem from "../components/SegmentedItem.vue"
 import { Badge } from "../components/ui/badge"
 import { Button } from "../components/ui/button"
 import { Card } from "../components/ui/card"
@@ -106,7 +107,7 @@ async function revokeOthers() {
 </script>
 
 <template>
-  <div class="grid gap-[18px]">
+  <section class="grid min-w-0 gap-4">
     <PageHeader title="我的账号" subtitle="管理个人信息、密码与登录会话">
       <template #icon><UserRound :size="19" /></template>
       <template #actions>
@@ -122,7 +123,7 @@ async function revokeOthers() {
           {{ initial }}
         </span>
         <div>
-          <h3 class="m-0 text-[19px] font-semibold max-[560px]:text-[17px]">{{ me.username }}</h3>
+          <h2 class="m-0 text-[19px] font-semibold max-[560px]:text-[17px]">{{ me.username }}</h2>
           <p class="mt-1 mb-0 text-[13px] text-muted-foreground">{{ roleText }} · 加入于 {{ fmtDate(me.created_at) }}</p>
         </div>
       </div>
@@ -149,13 +150,15 @@ async function revokeOthers() {
       </div>
     </Card>
 
-    <div class="grid grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)] items-start gap-[18px] max-[900px]:grid-cols-1">
+    <div class="grid grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)] items-start gap-4 max-[900px]:grid-cols-1">
       <Card class="grid content-start gap-3">
         <header class="flex items-center justify-between gap-2.5">
-          <div class="flex items-center gap-1.5">
-            <KeyRound :size="16" class="text-brand" />
-            <h3 class="m-0 text-[15px] font-semibold">修改密码</h3>
-          </div>
+          <h2 class="m-0 flex items-center gap-2 text-[15px] font-semibold">
+            <span class="inline-grid size-7 flex-none place-items-center rounded-[8px] border border-brand/20 bg-brand-soft text-brand">
+              <KeyRound :size="15" />
+            </span>
+            修改密码
+          </h2>
           <span class="text-xs text-muted-foreground">至少 8 位</span>
         </header>
         <form class="grid gap-3" @submit.prevent="changePassword">
@@ -171,8 +174,8 @@ async function revokeOthers() {
             <span>确认新密码</span>
             <Input v-model="confirm" type="password" autocomplete="new-password" minlength="8" required />
           </label>
-          <AlertBanner v-if="passwordError" tone="err" class="text-xs">{{ passwordError }}</AlertBanner>
-          <AlertBanner v-if="passwordNotice" tone="ok" class="text-xs">{{ passwordNotice }}</AlertBanner>
+          <AlertBanner v-if="passwordError" tone="err">{{ passwordError }}</AlertBanner>
+          <AlertBanner v-if="passwordNotice" tone="ok">{{ passwordNotice }}</AlertBanner>
           <Button type="submit" class="mt-0.5 w-full" :disabled="busy">
             <LoaderCircle v-if="busy" class="animate-spin" :size="15" />
             {{ busy ? "更新中…" : "更新密码" }}
@@ -180,19 +183,21 @@ async function revokeOthers() {
         </form>
       </Card>
 
-      <div class="grid gap-[18px]">
+      <div class="grid gap-4">
         <Card class="grid content-start gap-3">
           <header class="flex items-center justify-between gap-2.5">
-            <div class="flex items-center gap-1.5">
-              <History :size="16" class="text-brand" />
-              <h3 class="m-0 text-[15px] font-semibold">登录会话</h3>
-            </div>
+            <h2 class="m-0 flex items-center gap-2 text-[15px] font-semibold">
+              <span class="inline-grid size-7 flex-none place-items-center rounded-[8px] border border-brand/20 bg-brand-soft text-brand">
+                <History :size="15" />
+              </span>
+              登录会话
+            </h2>
           </header>
           <p class="m-0 text-xs leading-[1.65] text-muted-foreground">
             修改密码会自动退出其他设备。也可以立即撤销其他浏览器上的登录。
           </p>
-          <AlertBanner v-if="sessionError" tone="err" class="text-xs">{{ sessionError }}</AlertBanner>
-          <AlertBanner v-if="sessionNotice" tone="ok" class="text-xs">{{ sessionNotice }}</AlertBanner>
+          <AlertBanner v-if="sessionError" tone="err">{{ sessionError }}</AlertBanner>
+          <AlertBanner v-if="sessionNotice" tone="ok">{{ sessionNotice }}</AlertBanner>
           <Button type="button" variant="outline" class="justify-self-start" :disabled="revoking" @click="revokeOthers">
             <LogOut :size="15" />{{ revoking ? "处理中…" : "退出其他设备" }}
           </Button>
@@ -201,32 +206,30 @@ async function revokeOthers() {
 
         <Card class="grid content-start gap-3">
           <header class="flex items-center justify-between gap-2.5">
-            <div class="flex items-center gap-1.5">
-              <Sun :size="16" class="text-brand" />
-              <h3 class="m-0 text-[15px] font-semibold">外观</h3>
-            </div>
+            <h2 class="m-0 flex items-center gap-2 text-[15px] font-semibold">
+              <span class="inline-grid size-7 flex-none place-items-center rounded-[8px] border border-brand/20 bg-brand-soft text-brand">
+                <Sun :size="15" />
+              </span>
+              外观
+            </h2>
           </header>
           <div class="flex flex-wrap items-center justify-between gap-3 text-[13px] max-[560px]:items-start">
             <span>主题</span>
-            <SegmentedBar role="group" aria-label="主题" class="bg-card max-[560px]:grid max-[560px]:w-full max-[560px]:grid-cols-3">
-              <button
+            <SegmentedBar role="group" aria-label="主题" class="max-[560px]:grid max-[560px]:w-full max-[560px]:grid-cols-3">
+              <SegmentedItem
                 v-for="opt in themeOptions"
                 :key="opt.value"
-                type="button"
-                class="inline-flex items-center justify-center gap-1.5 rounded-[7px] border px-2.5 py-1.5 text-xs font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft [&_svg]:text-brand"
-                :class="themeMode === opt.value
-                  ? 'border-border-strong bg-accent text-foreground shadow-2xs'
-                  : 'border-transparent bg-transparent text-muted-foreground hover:bg-hover hover:text-foreground'"
-                :aria-pressed="themeMode === opt.value"
+                size="sm"
+                :active="themeMode === opt.value"
                 @click="setTheme(opt.value)"
               >
                 <component :is="opt.icon" :size="15" />{{ opt.label }}
-              </button>
+              </SegmentedItem>
             </SegmentedBar>
           </div>
           <p class="m-0 text-xs text-muted-foreground">“跟随设备”会随系统外观自动切换；手动选择会覆盖系统设置。</p>
         </Card>
       </div>
     </div>
-  </div>
+  </section>
 </template>

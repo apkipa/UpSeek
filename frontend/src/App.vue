@@ -10,16 +10,17 @@ import VideoDetail from "./views/VideoDetail.vue"
 import Admin from "./views/Admin.vue"
 import Account from "./views/Account.vue"
 import Upload from "./views/Upload.vue"
+import SidebarUploadCard from "./components/SidebarUploadCard.vue"
 import ToastHost from "./components/ToastHost.vue"
 import DialogHost from "./components/DialogHost.vue"
 import { Button } from "./components/ui/button"
 import { api, type Me } from "./api"
 import { toast } from "./toast"
-import { uploadState } from "./uploadState"
+import { cancelAllUploads, onUploadCompleted } from "./uploadQueue"
 import { themeMode, cycleTheme, themeLabel } from "./theme"
 import {
   Archive, LibraryBig, ListTodo, Settings2, Plus, LogOut,
-  CloudUpload, WifiOff, LoaderCircle, Monitor, Sun, Moon, PanelLeftClose, PanelLeftOpen,
+  WifiOff, LoaderCircle, Monitor, Sun, Moon, PanelLeftClose, PanelLeftOpen,
 } from "@lucide/vue"
 
 const me = ref<Me | null>(null)
@@ -56,7 +57,6 @@ const creating = computed(() => route.name === "new")
 const isDetail = computed(() => videoId.value !== null || creatorId.value !== null)
 const online = ref(typeof navigator === "undefined" ? true : navigator.onLine)
 const sessionNotice = ref("")
-const uploadBanner = computed(() => uploadState.busy && !creating.value)
 const libraryRef = ref<{ reload: () => Promise<void> } | null>(null)
 let libraryDirty = false
 
@@ -131,6 +131,10 @@ function openAccount() { void navigate("account") }
 
 function openCreate() {
   if (creating.value) return
+  if (creatorId.value) {
+    void router.push({ name: "new", query: { creatorId: String(creatorId.value) } })
+    return
+  }
   void router.push({ name: "new" })
 }
 
@@ -193,7 +197,7 @@ function onUnauthorized() {
   if (!me.value) return
   me.value = null
   if (creating.value) void router.replace({ name: "tab", params: { tab: "library" } })
-  uploadState.cancel?.()
+  cancelAllUploads()
   sessionNotice.value = "登录已过期，请重新登录。"
   toast("登录已过期，请重新登录。", "error")
   void router.replace({ name: "tab", params: { tab: "library" } })
@@ -207,25 +211,35 @@ function onOffline() {
   toast("网络已断开，恢复后请重试当前操作。", "error")
 }
 
-function onUploadDone(result: { id: number; count: number; background?: boolean; existing?: boolean }) {
+function onUploadDone(result: { id: number; count: number; existing?: boolean; stay?: boolean; queuedFile?: boolean; partial?: boolean }) {
+  if (result.partial) {
+    libraryDirty = true
+    if (libraryVisible.value) void reloadLibrary()
+    return
+  }
   if (result.existing && result.id) {
     void router.replace({ name: "video", params: { tab: activeTab.value, id: result.id } })
     return
   }
-  if (result.background) {
-    if (creating.value) void router.replace({ name: "tab", params: { tab: "library" } })
-    if (result.count > 1) toast("已在后台提交 " + result.count + " 条归档任务，可在归档库或任务中心查看。", "ok")
-    else toast("已在后台提交归档，可在归档库或任务中心查看。", "ok")
-    libraryDirty = true
-    if (activeTab.value === "library" && !isDetail.value) void reloadLibrary()
+  if (result.queuedFile) {
+    if (!result.stay) closeCreate()
     return
   }
-  if (result.count > 1) toast("已提交 " + result.count + " 条归档任务，正在等待媒体处理。", "ok")
-  else toast("归档已创建，正在等待媒体处理。", "ok")
   libraryDirty = true
-  if (result.id) void router.replace({ name: "video", params: { tab: activeTab.value, id: result.id } })
-  else void router.replace({ name: "tab", params: { tab: "library" } })
+  if (libraryVisible.value) void reloadLibrary()
+  const msg = result.count > 1
+    ? "已提交 " + result.count + " 条归档任务，后台正在拉取与处理。"
+    : "归档已提交，后台正在拉取与处理。"
+  toast(msg, "ok", {
+    label: "查看任务",
+    onClick: () => void navigate("tasks"),
+  })
+  if (!result.stay) {
+    closeCreate()
+  }
 }
+
+let offUploadCompleted: (() => void) | null = null
 
 function onVideoDeleted() {
   libraryDirty = true
@@ -245,12 +259,26 @@ onMounted(() => {
   window.addEventListener("upseek:unauthorized", onUnauthorized)
   window.addEventListener("online", onOnline)
   window.addEventListener("offline", onOffline)
+  offUploadCompleted = onUploadCompleted((ev) => {
+    if (ev.existing && ev.id) {
+      openVideo(ev.id)
+      return
+    }
+    libraryDirty = true
+    if (libraryVisible.value) void reloadLibrary()
+    toast("已上传《" + ev.title + "》，正在等待媒体处理。", "ok", {
+      label: "查看详情",
+      onClick: () => openVideo(ev.id),
+    })
+  })
   void refresh()
 })
 onUnmounted(() => {
   window.removeEventListener("upseek:unauthorized", onUnauthorized)
   window.removeEventListener("online", onOnline)
   window.removeEventListener("offline", onOffline)
+  offUploadCompleted?.()
+  offUploadCompleted = null
 })
 </script>
 
@@ -361,6 +389,8 @@ onUnmounted(() => {
 
       <div class="flex-1 max-[760px]:hidden" />
 
+      <SidebarUploadCard v-if="canWrite" :collapsed="sidebarCollapsed" @open-video="openVideo" />
+
       <Button
         v-if="canWrite"
         type="button"
@@ -416,7 +446,7 @@ onUnmounted(() => {
             variant="outline"
             size="sm"
             class="min-w-0 flex-1 justify-start gap-1.5 bg-card bg-none px-2.5 text-[11px] text-muted-foreground hover:bg-secondary hover:text-foreground max-[760px]:flex-none"
-            :class="sidebarCollapsed ? 'min-[761px]:size-[30px] min-[761px]:flex-none min-[761px]:justify-center min-[761px]:p-0' : ''"
+            :class="sidebarCollapsed ? 'min-[761px]:size-8 min-[761px]:flex-none min-[761px]:justify-center min-[761px]:p-0' : ''"
             :aria-label="'切换主题，当前：' + themeLabel(themeMode)"
             :title="'切换主题，当前：' + themeLabel(themeMode)"
             @click="cycleTheme"
@@ -481,36 +511,5 @@ onUnmounted(() => {
     class="fixed top-0 right-0 left-0 z-[60] flex items-center justify-center gap-2 bg-warn/95 px-3 py-1.5 text-xs font-semibold text-[#221708]"
   >
     <WifiOff :size="14" />网络已断开，部分操作会失败。
-  </div>
-
-  <div
-    v-if="me && uploadBanner"
-    role="status"
-    class="fixed right-5 bottom-5 z-[55] grid w-[min(390px,calc(100%-40px))] gap-2.5 rounded-[13px] border border-border-strong bg-[image:var(--banner-bg)] p-3.5 shadow-[var(--shadow)] backdrop-blur-[16px] max-[760px]:right-3 max-[760px]:bottom-3 max-[760px]:w-[min(360px,calc(100%-24px))]"
-  >
-    <div class="flex items-baseline justify-between gap-2.5">
-      <strong class="inline-flex min-w-0 items-center gap-1.5 truncate text-[13px] font-semibold">
-        <CloudUpload :size="14" class="flex-none text-brand" />正在上传：{{ uploadState.title }}
-      </strong>
-      <span class="text-xs whitespace-nowrap text-muted-foreground">{{ uploadState.phase }} · {{ uploadState.progress }}%</span>
-    </div>
-    <div class="h-1 overflow-hidden rounded-full bg-[color:var(--bar-bg)]">
-      <span
-        class="block h-full bg-[image:linear-gradient(90deg,var(--accent-2),#9eb0ff)] transition-[width] duration-200"
-        :style="{ width: uploadState.progress + '%' }"
-      />
-    </div>
-    <div class="flex justify-end gap-2">
-      <Button type="button" variant="outline" size="sm" @click="openCreate">查看进度</Button>
-      <Button
-        v-if="uploadState.cancel"
-        type="button"
-        variant="danger-outline"
-        size="sm"
-        @click="uploadState.cancel?.()"
-      >
-        取消上传
-      </Button>
-    </div>
   </div>
 </template>

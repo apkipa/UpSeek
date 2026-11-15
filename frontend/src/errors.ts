@@ -80,6 +80,7 @@ const MESSAGES: Record<string, string> = {
   record_not_terminal: '任务仍在运行，请先取消或等待结束',
   redis_error: '缓存/会话服务暂时不可用，请稍后重试',
   video_not_found: '视频不存在或已被删除',
+  too_many_items: '单次批量归档最多 20 条',
 }
 
 // The API already concatenates actionable detail after the code (probe reason,

@@ -20,6 +20,50 @@ export function ingestModeIcon(mode: string): Component {
   return mode === 'URL_FETCH' ? Link2 : Upload
 }
 
+const TASK_TYPE_LABELS: Record<string, string> = {
+  FETCH: '媒体抓取',
+  DEMUX: '媒体解复用',
+  ASR: '语音识别',
+  VISUAL: '画面索引',
+  SUMMARY: 'AI 导读',
+}
+
+const TASK_STATUS_LABELS: Record<string, string> = {
+  PROCESSING: '进行中',
+  RUNNING: '运行中',
+  DONE: '已完成',
+  FAILED: '失败',
+  FAILED_RETRYABLE: '部分失败',
+  CANCELLED: '已取消',
+  WAITING: '等待',
+  PENDING: '排队',
+}
+
+export function taskTypeLabel(type: string): string {
+  return TASK_TYPE_LABELS[type.toUpperCase()] ?? type
+}
+
+export function taskStatusLabel(status: string): string {
+  return TASK_STATUS_LABELS[status.toUpperCase()] ?? status
+}
+
+export function taskStatusVariant(status: string): BadgeTone {
+  switch (status.toUpperCase()) {
+    case 'PROCESSING':
+    case 'RUNNING':
+      return 'brand'
+    case 'DONE':
+      return 'ok'
+    case 'FAILED':
+    case 'CANCELLED':
+      return 'err'
+    case 'FAILED_RETRYABLE':
+      return 'warn'
+    default:
+      return 'default'
+  }
+}
+
 function trackBadge(text: string, ready: boolean, icon: Component, toneWhenReady: BadgeTone = 'ok'): BadgeView {
   return { text, cls: ready ? toneWhenReady : 'na', icon }
 }

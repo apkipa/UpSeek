@@ -6,12 +6,13 @@ import type { Me } from '../api'
 import { confirmDialog } from '../dialog'
 import { useRefreshSpin } from '../useRefreshSpin'
 import PageHeader from '../components/PageHeader.vue'
+import RefreshButton from '../components/RefreshButton.vue'
 import SegmentedBar from '../components/SegmentedBar.vue'
+import SegmentedItem from '../components/SegmentedItem.vue'
 import AdminUsers from '../components/admin/AdminUsers.vue'
 import AdminAI from '../components/admin/AdminAI.vue'
 import AdminSys from '../components/admin/AdminSys.vue'
-import { Button } from '../components/ui/button'
-import { Settings2, Users, Cpu, SlidersHorizontal, RefreshCw } from '@lucide/vue'
+import { Settings2, Users, Cpu, SlidersHorizontal } from '@lucide/vue'
 
 defineProps<{ me: Me }>()
 
@@ -131,54 +132,27 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="grid gap-4">
+  <section class="grid min-w-0 gap-4">
     <PageHeader title="管理" subtitle="账号、模型与运行配置">
       <template #icon><Settings2 :size="19" /></template>
       <template #actions>
         <SegmentedBar>
-          <button
-            type="button"
-            class="inline-flex h-8 items-center justify-center gap-1.5 rounded-[7px] border px-3 text-[13px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft"
-            :class="tab === 'users'
-              ? 'border-brand/35 bg-brand-soft text-foreground'
-              : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
-            @click="switchTab('users')"
-          >
+          <SegmentedItem :active="tab === 'users'" @click="switchTab('users')">
             <Users :size="15" />用户
-          </button>
-          <button
-            type="button"
-            class="inline-flex h-8 items-center justify-center gap-1.5 rounded-[7px] border px-3 text-[13px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft"
-            :class="tab === 'ai'
-              ? 'border-brand/35 bg-brand-soft text-foreground'
-              : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
-            @click="switchTab('ai')"
-          >
+          </SegmentedItem>
+          <SegmentedItem :active="tab === 'ai'" @click="switchTab('ai')">
             <Cpu :size="15" />AI 模型
-          </button>
-          <button
-            type="button"
-            class="inline-flex h-8 items-center justify-center gap-1.5 rounded-[7px] border px-3 text-[13px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft"
-            :class="tab === 'sys'
-              ? 'border-brand/35 bg-brand-soft text-foreground'
-              : 'border-transparent bg-transparent text-muted-foreground hover:text-foreground'"
-            @click="switchTab('sys')"
-          >
+          </SegmentedItem>
+          <SegmentedItem :active="tab === 'sys'" @click="switchTab('sys')">
             <SlidersHorizontal :size="15" />运行配置
-          </button>
+          </SegmentedItem>
         </SegmentedBar>
-        <Button
-          type="button"
-          variant="outline"
-          size="icon-lg"
+        <RefreshButton
+          :spinning="refreshing"
           :disabled="sectionBusy && !refreshing"
-          :aria-label="refreshing ? '正在刷新' : '刷新当前页'"
-          :aria-busy="refreshing"
-          title="刷新"
+          label="刷新当前页"
           @click="refresh"
-        >
-          <RefreshCw :size="15" :class="refreshing ? 'animate-[spin_0.6s_linear_infinite] text-brand' : ''" />
-        </Button>
+        />
       </template>
     </PageHeader>
 
@@ -191,5 +165,5 @@ onUnmounted(() => {
     <div v-if="visited.sys" v-show="tab === 'sys'" class="grid min-w-0 gap-4">
       <AdminSys ref="sysRef" />
     </div>
-  </div>
+  </section>
 </template>

@@ -2,7 +2,11 @@ package extractor
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -165,5 +169,50 @@ func TestBilibiliAVBVBijectionAndSearchTokens(t *testing.T) {
 	}
 	if resolved.ExternalID != "BV17x411w7KC" || resolved.PartID != "27446949" || resolved.PageNo != 2 {
 		t.Fatalf("ResolveFetchIDs = %+v", resolved)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestBilibiliPreviewOwnerAndViewCache(t *testing.T) {
+	var hits atomic.Int32
+	b := NewBilibili("")
+	b.hc = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			body := `{"code":0,"data":{"bvid":"BV1GJ411x7h7","title":"Multi Part","pic":"https://i0.hdslb.com/cover.jpg","duration":120,"owner":{"mid":123456,"name":"测试UP"},"pages":[{"cid":1001,"page":1,"part":"第一集","duration":60},{"cid":1002,"page":2,"part":"第二集","duration":60}]}}`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	items, err := b.Preview(context.Background(), "https://www.bilibili.com/video/BV1GJ411x7h7", 20)
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	if len(items) != 2 || items[0].OwnerName != "测试UP" || items[0].OwnerUID != "123456" || items[0].OwnerSpaceURL != "https://space.bilibili.com/123456" {
+		t.Fatalf("unexpected preview items: %+v", items)
+	}
+
+	for _, pageURL := range []string{items[0].SourceURL, items[1].SourceURL} {
+		ids, err := b.Analyze(pageURL)
+		if err != nil {
+			t.Fatalf("Analyze(%s): %v", pageURL, err)
+		}
+		meta, err := b.Meta(context.Background(), ids)
+		if err != nil {
+			t.Fatalf("Meta(%s): %v", pageURL, err)
+		}
+		if meta.OwnerName != "测试UP" || meta.PartTitle == "" {
+			t.Fatalf("unexpected meta for %s: %+v", pageURL, meta)
+		}
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("view HTTP calls = %d, want 1 (cached across Preview + multi-part Meta)", got)
 	}
 }

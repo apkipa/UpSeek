@@ -282,11 +282,14 @@ func (y *YouTube) Preview(ctx context.Context, rawURL string, limit int) ([]Prev
 		return nil, err
 	}
 	return []PreviewItem{{
-		SourceURL:   "https://www.youtube.com/watch?v=" + ids.ExternalID,
-		SourceKey:   ids.ExternalID,
-		Title:       meta.Title,
-		DurationSec: meta.DurationSec,
-		CoverURL:    meta.CoverURL,
+		SourceURL:     "https://www.youtube.com/watch?v=" + ids.ExternalID,
+		SourceKey:     ids.ExternalID,
+		Title:         meta.Title,
+		DurationSec:   meta.DurationSec,
+		CoverURL:      meta.CoverURL,
+		OwnerName:     meta.OwnerName,
+		OwnerUID:      meta.OwnerUID,
+		OwnerSpaceURL: meta.OwnerSpaceURL,
 	}}, nil
 }
 
@@ -296,7 +299,11 @@ func (y *YouTube) previewChannel(ctx context.Context, chanURL string, limit int)
 		return nil, err
 	}
 	var pl struct {
-		Entries []struct {
+		Channel    string `json:"channel"`
+		Uploader   string `json:"uploader"`
+		ChannelID  string `json:"channel_id"`
+		UploaderID string `json:"uploader_id"`
+		Entries    []struct {
 			ID         string      `json:"id"`
 			Title      string      `json:"title"`
 			URL        string      `json:"url"`
@@ -308,6 +315,12 @@ func (y *YouTube) previewChannel(ctx context.Context, chanURL string, limit int)
 	}
 	if err := json.Unmarshal(out, &pl); err != nil {
 		return nil, err
+	}
+	ownerName := firstNonEmpty(pl.Channel, pl.Uploader)
+	ownerUID := firstNonEmpty(pl.ChannelID, pl.UploaderID)
+	ownerSpace := ytChannelURL(pl.ChannelID)
+	if ownerSpace == "" {
+		ownerSpace = chanURL
 	}
 	items := make([]PreviewItem, 0, len(pl.Entries))
 	for _, e := range pl.Entries {
@@ -326,11 +339,14 @@ func (y *YouTube) previewChannel(ctx context.Context, chanURL string, limit int)
 			cover = e.Thumbnails[len(e.Thumbnails)-1].URL
 		}
 		items = append(items, PreviewItem{
-			SourceURL:   "https://www.youtube.com/watch?v=" + id,
-			SourceKey:   id,
-			Title:       e.Title,
-			DurationSec: int(dur),
-			CoverURL:    cover,
+			SourceURL:     "https://www.youtube.com/watch?v=" + id,
+			SourceKey:     id,
+			Title:         e.Title,
+			DurationSec:   int(dur),
+			CoverURL:      cover,
+			OwnerName:     ownerName,
+			OwnerUID:      ownerUID,
+			OwnerSpaceURL: ownerSpace,
 		})
 	}
 	return items, nil

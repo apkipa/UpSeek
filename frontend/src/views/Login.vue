@@ -39,12 +39,12 @@ async function submit() {
           <Archive :size="24" :stroke-width="1.8" />
         </span>
         <div>
-          <h2 class="m-0 text-[23px] font-semibold tracking-[-0.02em]">UpSeek</h2>
+          <h1 class="m-0 text-[23px] font-semibold tracking-[-0.02em]">UpSeek</h1>
           <p class="m-0 text-xs leading-normal text-muted-foreground">视频归档与多模态检索工作台</p>
         </div>
       </div>
 
-      <AlertBanner v-if="notice" tone="warn" class="text-xs">{{ notice }}</AlertBanner>
+      <AlertBanner v-if="notice" tone="warn">{{ notice }}</AlertBanner>
 
       <label class="grid gap-1.5 text-xs font-medium text-muted-foreground">
         <span>用户名</span>
@@ -79,7 +79,7 @@ async function submit() {
         </span>
       </label>
 
-      <AlertBanner v-if="error" tone="err" class="text-[12.5px]">{{ error }}</AlertBanner>
+      <AlertBanner v-if="error" tone="err">{{ error }}</AlertBanner>
 
       <Button type="submit" class="mt-0.5 w-full text-[13.5px]" :disabled="busy">
         <LoaderCircle v-if="busy" class="animate-spin" :size="16" />

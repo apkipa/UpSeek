@@ -8,7 +8,7 @@ const props = defineProps<{ class?: HTMLAttributes["class"] }>()
 <template>
   <div
     :class="cn(
-      'inline-flex items-center gap-[3px] rounded-[10px] border border-border bg-input-surface p-[3px]',
+      'inline-flex items-center gap-[3px] rounded-[9px] border border-border bg-input-surface p-[3px]',
       props.class,
     )"
   >

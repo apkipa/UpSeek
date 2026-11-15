@@ -348,7 +348,7 @@ onMounted(() => {
 <template>
   <AlertBanner v-if="sys.error" tone="err">
     <span>{{ sys.error }}</span>
-    <Button type="button" variant="link" size="inline" @click="loadSys">重新加载</Button>
+    <Button type="button" variant="link" size="inline" @click="loadSys">重试</Button>
   </AlertBanner>
 
   <div v-if="sys.loading && !sys.items.length" class="grid gap-2.5" aria-busy="true">
@@ -358,7 +358,7 @@ onMounted(() => {
   <div v-if="sys.items.length" class="grid grid-cols-1 gap-3.5" :class="{ 'pb-16': sysDirtyCount > 0 }">
     <Card v-for="group in SYS_GROUPS" :key="group.id" class="min-w-0 px-5 py-[18px] max-[760px]:p-4">
       <header class="grid gap-1 pb-3.5">
-        <h3 class="m-0 text-[15px] leading-[1.3] font-semibold">{{ group.title }}</h3>
+        <h2 class="m-0 text-[15px] leading-[1.3] font-semibold">{{ group.title }}</h2>
         <p class="m-0 text-[12.5px] leading-normal text-muted-foreground">{{ group.desc }}</p>
       </header>
 

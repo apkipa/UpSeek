@@ -5,6 +5,7 @@ import { friendlyError } from "../errors"
 import { Button } from "./ui/button"
 import { Input } from "./ui/input"
 import { NativeSelect } from "./ui/native-select"
+import { Search as SearchIcon, X } from "@lucide/vue"
 
 const props = defineProps<{
   modelValue: number
@@ -111,6 +112,12 @@ function schedule() {
   timer = window.setTimeout(() => void load(true), 300)
 }
 
+function clearSearch() {
+  if (timer) window.clearTimeout(timer)
+  q.value = ""
+  void load(true)
+}
+
 function onSelect(val: string | number) {
   const id = Number(val)
   selected.value = id > 0 ? items.value.find((c) => c.id === id) ?? (selected.value?.id === id ? selected.value : null) : null
@@ -150,16 +157,29 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="grid min-w-0 gap-1.5">
-    <Input
-      v-if="searchVisible"
-      v-model="q"
-      type="search"
-      :placeholder="placeholder || '搜索创作者'"
-      :disabled="disabled"
-      aria-label="搜索创作者"
-      @input="schedule"
-      @keydown.enter.prevent
-    />
+    <div v-if="searchVisible" class="relative min-w-0">
+      <SearchIcon :size="14" class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground" />
+      <Input
+        v-model="q"
+        type="text"
+        :placeholder="placeholder || '搜索创作者'"
+        :disabled="disabled"
+        aria-label="搜索创作者"
+        class="pr-8 pl-8"
+        @input="schedule"
+        @keydown.enter.prevent
+      />
+      <button
+        v-if="q && !disabled"
+        type="button"
+        aria-label="清空创作者搜索"
+        title="清空搜索"
+        class="absolute top-1/2 right-1.5 grid size-6 -translate-y-1/2 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
+        @click="clearSearch"
+      >
+        <X :size="13" />
+      </button>
+    </div>
     <NativeSelect
       :model-value="modelValue"
       :disabled="disabled"

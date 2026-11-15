@@ -111,7 +111,7 @@ Go 二进制支持通过 `role: all | master | worker` 合跑或物理拆分部�
 
 ### 3.3 双通道入库契约（`URL_FETCH` 与 `FILE_UPLOAD`）
 
-1. **`URL_FETCH`**：事务内锁定 `creator FOR UPDATE`，按 `(creator_id, source_key)` 判重（同流已存在返 `409 already_exists` 及 `existing_video_id`；源站换源产生新 `source_key` 允许并列建档），插入 `video_item` 与工单组（平台私有拉流参数仅存 `FETCH.payload_json`），提交后更新 Bleve `{id}:meta` 并派发 `FETCH_MEDIA`。
+1. **`URL_FETCH`**：`POST /api/v1/extract/preview` 解析链接候选条目（上限 `20` 条）并附带源站创作者摘要与已归档标记；`POST /api/v1/videos` 支持单条 `source_url` 或批量 `items`（上限 `20` 条，单次请求共享 `1` 次 `ratelimit.ingest` 配额并逐条返回结果）。每条入库在事务内锁定 `creator FOR UPDATE`，按 `(creator_id, source_key)` 判重（同流已存在返 `409 already_exists` 及 `existing_video_id`；源站换源产生新 `source_key` 允许并列建档），插入 `video_item` 与工单组（平台私有拉流参数仅存 `FETCH.payload_json`），提交后更新 Bleve `{id}:meta` 并派发 `FETCH_MEDIA`。
 2. **`FILE_UPLOAD`（创作者前置 + 三步无锁字节上传）**：
    * `POST /api/v1/creators`：显式创建平台创作者（填 UID 或粘贴链接解析）或本地分类（`platform = 'other'`，`custom_<uuid>`）。
    * `POST /api/v1/uploads/init`：提交 `creator_id, source_url?, file_sha256, total_size, resume_session_id?`。对可选 `source_url` 仅做纯离线 `Extractor.Analyze` 校验平台与派生 `source_key`（无外链置 `''`，**0 外网请求**，兼容已下架稿件备份；Best-Effort 短链展开与在线元数据补全留作 **TODO**）。若 `cas_blob` 与 S3 对象已存在则签发 `instant = true`（库内已有同 `video_hash` 时附 `existing_video` 供秒传确认）；否则在 `redis-core` 建 `12h` 会话并在 `tmp/uploads/{session_id}/raw` 开启或续传 S3 Multipart。

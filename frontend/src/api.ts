@@ -92,7 +92,45 @@ export interface PreviewItem {
   part_title: string
   duration_sec: number
   cover_url: string
+  owner_name?: string
+  owner_uid?: string
+  owner_space_url?: string
   archived_video_id?: number
+}
+
+export interface PreviewCreator {
+  id?: number
+  platform: string
+  platform_uid?: string
+  name: string
+  space_url?: string
+  avatar_hash?: string
+}
+
+export interface PreviewExtractResponse {
+  platform: string
+  limit: number
+  creator?: PreviewCreator
+  items: PreviewItem[]
+}
+
+export interface BatchURLItemResult {
+  index: number
+  source_url: string
+  status: 'created' | 'already_exists' | 'failed'
+  id?: number
+  group_id?: number
+  title?: string
+  existing_video_id?: number
+  error?: string
+  detail?: string
+}
+
+export interface BatchCreateVideosResponse {
+  results: BatchURLItemResult[]
+  created: number
+  existing: number
+  failed: number
 }
 
 export interface ExistingVideoHint {
@@ -481,10 +519,10 @@ export const api = {
   // ?h={cover_hash} unlocks 1-year private immutable caching on CAS blobs.
   cover: (id: number, coverHash = '') =>
     '/api/v1/videos/' + id + '/cover' + (coverHash ? '?h=' + encodeURIComponent(coverHash) : ''),
-  extractPreview: (url: string, limit = 20) =>
-    call<{ platform: string; limit: number; items: PreviewItem[] }>(
+  extractPreview: (url: string, limit = 20, signal?: AbortSignal) =>
+    call<PreviewExtractResponse>(
       '/api/v1/extract/preview',
-      jsonInit({ url, limit }),
+      { ...jsonInit({ url, limit }), signal },
       120_000,
     ),
   createVideo: (body: Record<string, unknown>, signal?: AbortSignal) =>
@@ -492,6 +530,12 @@ export const api = {
       '/api/v1/videos',
       { ...jsonInit(body), signal },
       120_000,
+    ),
+  createVideosBatch: (items: { source_url: string; title?: string }[], signal?: AbortSignal) =>
+    call<BatchCreateVideosResponse>(
+      '/api/v1/videos',
+      { ...jsonInit({ mode: 'url', items }), signal },
+      180_000,
     ),
   uploadInit: (body: UploadInitPayload, signal?: AbortSignal) =>
     call<UploadInitResponse>(

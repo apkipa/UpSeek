@@ -199,6 +199,11 @@ describe('Library Browse <-> Search workspace & heterogeneous mixed stream', () 
     expect(creatorsSpy).toHaveBeenCalledTimes(2) // 1st was loadMeta(size:1), 2nd is creators list(size:20)
     await wrapper.get('li[role="button"]').trigger('click')
     expect(wrapper.emitted('openCreator')).toEqual([[7]])
+
+    // 8. Top-right manual RefreshButton re-fetches metadata and active tab.
+    await wrapper.get('button[aria-label="刷新归档库"]').trigger('click')
+    await flushPromises()
+    expect(creatorsSpy).toHaveBeenCalledTimes(4) // loadMeta + active creators tab
   })
 
   it('deep-links directly into subtitle mode without firing catalog, all, or visual requests', async () => {

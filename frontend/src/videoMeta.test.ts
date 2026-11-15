@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import type { SubtitleHit, Video } from './api'
-import { highlightParts, ingestModeText, isCancelledVideo, videoBadges } from './videoMeta'
+import {
+  highlightParts,
+  ingestModeText,
+  isCancelledVideo,
+  taskStatusLabel,
+  taskStatusVariant,
+  taskTypeLabel,
+  videoBadges,
+} from './videoMeta'
 
 function stubVideo(patch: Partial<Video> = {}): Video {
   return {
@@ -80,5 +88,17 @@ describe('videoMeta', () => {
       mark: '中测试',
       after: '后',
     })
+  })
+
+  it('maps task stage labels and status tones consistently across views', () => {
+    expect(taskTypeLabel('ASR')).toBe('语音识别')
+    expect(taskTypeLabel('VISUAL')).toBe('画面索引')
+    expect(taskStatusLabel('RUNNING')).toBe('运行中')
+    expect(taskStatusLabel('CANCELLED')).toBe('已取消')
+    expect(taskStatusVariant('RUNNING')).toBe('brand')
+    expect(taskStatusVariant('DONE')).toBe('ok')
+    expect(taskStatusVariant('FAILED')).toBe('err')
+    expect(taskStatusVariant('CANCELLED')).toBe('err')
+    expect(taskStatusVariant('PENDING')).toBe('default')
   })
 })

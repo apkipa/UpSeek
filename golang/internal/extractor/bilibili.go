@@ -108,6 +108,13 @@ func parseBilibiliURL(rawURL string) (*url.URL, bool) {
 	return nil, false
 }
 
+const biliViewTTL = 45 * time.Second
+
+type biliViewCache struct {
+	resp viewResp
+	exp  time.Time
+}
+
 // Bilibili talks the WBI-signed web API and DASH streams.
 type Bilibili struct {
 	hc   *http.Client
@@ -119,6 +126,7 @@ type Bilibili struct {
 	mixinExp time.Time
 	buvid    string
 	buvidExp time.Time
+	views    map[string]biliViewCache
 }
 
 type biliSessKey struct{}
@@ -149,7 +157,12 @@ func NewBilibili(sessdata string) *Bilibili {
 }
 
 func NewBilibiliDynamic(get func() string) *Bilibili {
-	return &Bilibili{hc: &http.Client{Timeout: 60 * time.Second}, sess: get, lim: throttle.New(2, 2)}
+	return &Bilibili{
+		hc:    &http.Client{Timeout: 60 * time.Second},
+		sess:  get,
+		lim:   throttle.New(2, 2),
+		views: map[string]biliViewCache{},
+	}
 }
 
 func (b *Bilibili) Platform() string { return "bilibili" }
@@ -159,14 +172,14 @@ var spaceRe = regexp.MustCompile(`space\.bilibili\.com/(\d+)`)
 // Preview returns one item for a video link or the newest videos of a creator
 // space link.
 func (b *Bilibili) Preview(ctx context.Context, rawURL string, limit int) ([]PreviewItem, error) {
-	if err := b.lim.Wait(ctx); err != nil {
-		return nil, err
-	}
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
 	if u, ok := parseBilibiliURL(rawURL); ok && strings.EqualFold(u.Hostname(), "space.bilibili.com") {
 		if m := spaceRe.FindStringSubmatch(u.Host + u.Path); m != nil {
+			if err := b.lim.Wait(ctx); err != nil {
+				return nil, err
+			}
 			return b.spaceVideos(ctx, m[1], limit)
 		}
 	}
@@ -179,24 +192,36 @@ func (b *Bilibili) Preview(ctx context.Context, rawURL string, limit int) ([]Pre
 	if err != nil {
 		return nil, err
 	}
+	ownerUID := ""
+	ownerSpace := ""
+	if v.Data.Owner.Mid > 0 {
+		ownerUID = strconv.FormatInt(v.Data.Owner.Mid, 10)
+		ownerSpace = "https://space.bilibili.com/" + ownerUID
+	}
 	items := make([]PreviewItem, 0, len(v.Data.Pages))
 	for _, page := range v.Data.Pages {
 		items = append(items, PreviewItem{
-			SourceURL:   fmt.Sprintf("https://www.bilibili.com/video/%s?p=%d", ids.ExternalID, page.Page),
-			SourceKey:   fmt.Sprintf("%s:%d", ids.ExternalID, page.CID),
-			Title:       v.Data.Title,
-			PartTitle:   page.Part,
-			DurationSec: page.Duration,
-			CoverURL:    v.Data.Pic,
+			SourceURL:     fmt.Sprintf("https://www.bilibili.com/video/%s?p=%d", ids.ExternalID, page.Page),
+			SourceKey:     fmt.Sprintf("%s:%d", ids.ExternalID, page.CID),
+			Title:         v.Data.Title,
+			PartTitle:     page.Part,
+			DurationSec:   page.Duration,
+			CoverURL:      v.Data.Pic,
+			OwnerName:     v.Data.Owner.Name,
+			OwnerUID:      ownerUID,
+			OwnerSpaceURL: ownerSpace,
 		})
 	}
 	if len(items) == 0 {
 		items = append(items, PreviewItem{
-			SourceURL:   "https://www.bilibili.com/video/" + ids.ExternalID,
-			SourceKey:   ids.ExternalID,
-			Title:       v.Data.Title,
-			DurationSec: v.Data.Duration,
-			CoverURL:    v.Data.Pic,
+			SourceURL:     "https://www.bilibili.com/video/" + ids.ExternalID,
+			SourceKey:     ids.ExternalID,
+			Title:         v.Data.Title,
+			DurationSec:   v.Data.Duration,
+			CoverURL:      v.Data.Pic,
+			OwnerName:     v.Data.Owner.Name,
+			OwnerUID:      ownerUID,
+			OwnerSpaceURL: ownerSpace,
 		})
 	}
 	// A multi-part video can expand past the caller's preview budget; the UI
@@ -217,6 +242,7 @@ func (b *Bilibili) spaceVideos(ctx context.Context, mid string, limit int) ([]Pr
 	type spaceVideo struct {
 		BVID    string `json:"bvid"`
 		Title   string `json:"title"`
+		Author  string `json:"author"`
 		Pic     string `json:"pic"`
 		Length  string `json:"length"`
 		Created int64  `json:"created"`
@@ -233,6 +259,7 @@ func (b *Bilibili) spaceVideos(ctx context.Context, mid string, limit int) ([]Pr
 	if sd := b.sessdata(ctx); sd != "" {
 		cookie += "; SESSDATA=" + sd
 	}
+	ownerSpace := "https://space.bilibili.com/" + mid
 	items := make([]PreviewItem, 0, limit)
 	seen := make(map[string]bool, limit)
 	for pn := 1; pn <= 10 && len(items) < limit; pn++ {
@@ -267,11 +294,14 @@ func (b *Bilibili) spaceVideos(ctx context.Context, mid string, limit int) ([]Pr
 			}
 			seen[v.BVID] = true
 			items = append(items, PreviewItem{
-				SourceURL:   "https://www.bilibili.com/video/" + v.BVID,
-				SourceKey:   v.BVID,
-				Title:       v.Title,
-				DurationSec: parseClock(v.Length),
-				CoverURL:    v.Pic,
+				SourceURL:     "https://www.bilibili.com/video/" + v.BVID,
+				SourceKey:     v.BVID,
+				Title:         v.Title,
+				DurationSec:   parseClock(v.Length),
+				CoverURL:      v.Pic,
+				OwnerName:     v.Author,
+				OwnerUID:      mid,
+				OwnerSpaceURL: ownerSpace,
 			})
 			if len(items) >= limit {
 				break
@@ -386,6 +416,19 @@ type viewResp struct {
 }
 
 func (b *Bilibili) view(ctx context.Context, ids IDs) (viewResp, error) {
+	if ids.ExternalID != "" {
+		b.mu.Lock()
+		cached, ok := b.views[ids.ExternalID]
+		b.mu.Unlock()
+		if ok && time.Now().Before(cached.exp) {
+			return cached.resp, nil
+		}
+	}
+	if b.lim != nil {
+		if err := b.lim.Wait(ctx); err != nil {
+			return viewResp{}, err
+		}
+	}
 	var out viewResp
 	q := url.Values{}
 	q.Set("bvid", ids.ExternalID)
@@ -395,13 +438,30 @@ func (b *Bilibili) view(ctx context.Context, ids IDs) (viewResp, error) {
 	if out.Code != 0 {
 		return out, fmt.Errorf("bilibili view code %d", out.Code)
 	}
+	if ids.ExternalID != "" {
+		now := time.Now()
+		b.mu.Lock()
+		if b.views == nil {
+			b.views = map[string]biliViewCache{}
+		}
+		for k, v := range b.views {
+			if !now.Before(v.exp) {
+				delete(b.views, k)
+			}
+		}
+		if len(b.views) >= 64 {
+			for k := range b.views {
+				delete(b.views, k)
+				break
+			}
+		}
+		b.views[ids.ExternalID] = biliViewCache{resp: out, exp: now.Add(biliViewTTL)}
+		b.mu.Unlock()
+	}
 	return out, nil
 }
 
 func (b *Bilibili) Meta(ctx context.Context, ids IDs) (Meta, error) {
-	if err := b.lim.Wait(ctx); err != nil {
-		return Meta{}, err
-	}
 	v, err := b.view(ctx, ids)
 	if err != nil {
 		return Meta{}, err

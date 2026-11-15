@@ -11,9 +11,11 @@ import {
 } from "../api"
 import AlertBanner from "../components/AlertBanner.vue"
 import AllVideoCard from "../components/AllVideoCard.vue"
+import BackButton from "../components/BackButton.vue"
 import EmptyState from "../components/EmptyState.vue"
 import ImageCropDialog, { type CropBox } from "../components/ImageCropDialog.vue"
 import Pager from "../components/Pager.vue"
+import RefreshButton from "../components/RefreshButton.vue"
 import SubtitleVideoCard from "../components/SubtitleVideoCard.vue"
 import VideoRowCard from "../components/VideoRowCard.vue"
 import VisualHitsDrawer from "../components/VisualHitsDrawer.vue"
@@ -25,11 +27,11 @@ import { Input } from "../components/ui/input"
 import { Skeleton } from "../components/ui/skeleton"
 import { fmtDay } from "../dates"
 import { friendlyError } from "../errors"
+import { isHttpUrl, underlineTabClass } from "../lib/utils"
 import { useRefreshSpin } from "../useRefreshSpin"
 import { type BadgeView } from "../videoMeta"
 import { scoreRangeFromVideos } from "../visualHeatmap"
 import {
-  ArrowLeft,
   AudioLines,
   Captions,
   Crop,
@@ -39,7 +41,6 @@ import {
   Inbox,
   Layers,
   LoaderCircle,
-  RefreshCw,
   ScanSearch,
   Search as SearchIcon,
   Sparkles,
@@ -566,15 +567,6 @@ function jumpTo(url: string | undefined, fallbackVideoId: number) {
   emit("open", fallbackVideoId)
 }
 
-function tabItemClass(active: boolean): string {
-  return [
-    "relative -mb-px inline-flex h-10 cursor-pointer items-center gap-1.5 border-b-2 px-1 text-[13.5px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft",
-    active
-      ? "border-brand text-foreground"
-      : "border-transparent text-muted-foreground hover:text-foreground",
-  ].join(" ")
-}
-
 const refreshSpin = useRefreshSpin()
 const refreshing = computed(() => refreshSpin.spinning.value)
 
@@ -629,10 +621,10 @@ watch(
 </script>
 
 <template>
-  <div class="grid min-w-0 gap-4" @paste="onPaste">
-    <Button type="button" variant="ghost" size="sm" class="justify-self-start px-2 text-xs" @click="emit('back')">
-      <ArrowLeft :size="15" />返回
-    </Button>
+  <section class="grid min-w-0 gap-4" @paste="onPaste">
+    <div class="flex flex-wrap items-center justify-between gap-2.5">
+      <BackButton @click="emit('back')" />
+    </div>
 
     <AlertBanner v-if="profileError" tone="err">
       <span>{{ profileError }}</span>
@@ -640,8 +632,8 @@ watch(
     </AlertBanner>
 
     <div v-else-if="profileLoading && !creator" class="grid gap-2.5" aria-busy="true">
-      <Skeleton class="h-[132px]" />
-      <Skeleton class="h-24" />
+      <Skeleton class="h-[132px] rounded-[14px]" />
+      <Skeleton class="h-28 rounded-[14px]" />
       <Skeleton class="h-24" />
     </div>
 
@@ -665,12 +657,12 @@ watch(
           <span class="inline-flex items-center gap-1 text-[10px] font-semibold tracking-[0.14em] text-muted-foreground uppercase">
             <UserRound :size="13" />创作者空间
           </span>
-          <h1 class="m-0 text-[25px] leading-[1.2] font-semibold wrap-anywhere">{{ creator.name }}</h1>
+          <h1 class="m-0 text-[23px] leading-[1.2] font-semibold tracking-[-0.01em] wrap-anywhere">{{ creator.name }}</h1>
           <div class="flex flex-wrap items-center gap-2">
             <Badge>{{ creator.platform }}</Badge>
             <span v-if="creator.platform_uid" class="text-xs text-muted-foreground">UID {{ creator.platform_uid }}</span>
             <a
-              v-if="creator.space_url && /^https?:\/\//i.test(creator.space_url)"
+              v-if="isHttpUrl(creator.space_url)"
               :href="creator.space_url"
               target="_blank"
               rel="noreferrer"
@@ -696,24 +688,24 @@ watch(
           </div>
         </div>
 
-        <Button
-          type="button"
-          variant="outline"
-          size="icon"
+        <RefreshButton
           class="max-[860px]:ml-auto"
-          :aria-label="refreshing ? '正在刷新' : '刷新创作者数据'"
-          :aria-busy="refreshing"
-          title="刷新"
+          :spinning="refreshing"
+          :disabled="profileLoading && !refreshing"
+          label="刷新创作者数据"
           @click="manualRefresh"
-        >
-          <RefreshCw :size="15" :class="refreshing ? 'animate-[spin_0.6s_linear_infinite] text-brand' : ''" />
-        </Button>
+        />
       </Card>
 
       <Card aria-label="轨道覆盖情况">
-        <header class="mb-3.5">
-          <h2 class="m-0 text-[15px] font-semibold">轨道覆盖</h2>
-          <p class="mt-1 mb-0 text-xs text-muted-foreground">已完成的产物数 / 该创作者的归档视频数</p>
+        <header class="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+          <h2 class="m-0 flex items-center gap-2 text-[15px] font-semibold">
+            <span class="inline-grid size-7 flex-none place-items-center rounded-[8px] border border-brand/20 bg-brand-soft text-brand">
+              <Layers :size="15" />
+            </span>
+            轨道覆盖
+          </h2>
+          <p class="m-0 text-xs text-muted-foreground">已完成的产物数 / 该创作者的归档视频数</p>
         </header>
         <div class="grid grid-cols-[repeat(auto-fit,minmax(145px,1fr))] gap-2.5 max-[560px]:grid-cols-1">
           <div
@@ -758,6 +750,7 @@ watch(
                 type="button"
                 class="grid size-7 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
                 aria-label="清空创作者内检索"
+                title="清空检索并返回浏览"
                 @click="clearSearchQuery"
               >
                 <X :size="14" />
@@ -778,6 +771,7 @@ watch(
                 class="size-8 rounded-[7px] shadow-none"
                 :disabled="currentLoading"
                 :aria-label="currentLoading ? '检索中' : '执行检索'"
+                :aria-busy="currentLoading"
               >
                 <LoaderCircle v-if="currentLoading" class="animate-spin" :size="15" />
                 <SearchIcon v-else :size="15" />
@@ -813,30 +807,34 @@ watch(
 
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border">
           <div v-if="!isSearching" class="flex items-center">
-            <span :class="tabItemClass(true)">
+            <span :class="underlineTabClass(true)">
               <Film :size="15" />归档视频
             </span>
           </div>
 
-          <div v-else role="tablist" aria-label="创作者内检索维度" class="flex flex-wrap items-center gap-5">
-            <button type="button" role="tab" :aria-selected="searchTab === 'all'" :class="tabItemClass(searchTab === 'all')" @click="switchTab('all')">
+          <div v-else role="tablist" aria-label="创作者内检索维度" class="flex flex-wrap items-center gap-5 max-[560px]:gap-3.5">
+            <button type="button" role="tab" :aria-selected="searchTab === 'all'" :class="underlineTabClass(searchTab === 'all')" @click="switchTab('all')">
               <Layers :size="15" />综合
             </button>
-            <button type="button" role="tab" :aria-selected="searchTab === 'videos'" :class="tabItemClass(searchTab === 'videos')" @click="switchTab('videos')">
+            <button type="button" role="tab" :aria-selected="searchTab === 'videos'" :class="underlineTabClass(searchTab === 'videos')" @click="switchTab('videos')">
               <Film :size="15" />视频
               <span v-if="tabCounts.videos !== null" class="text-xs text-muted-foreground tabular-nums">{{ tabCounts.videos }}</span>
             </button>
-            <button type="button" role="tab" :aria-selected="searchTab === 'subtitle'" :class="tabItemClass(searchTab === 'subtitle')" @click="switchTab('subtitle')">
+            <button type="button" role="tab" :aria-selected="searchTab === 'subtitle'" :class="underlineTabClass(searchTab === 'subtitle')" @click="switchTab('subtitle')">
               <Captions :size="15" />台词
               <span v-if="tabCounts.subtitles !== null" class="text-xs text-muted-foreground tabular-nums">{{ tabCounts.subtitles }}</span>
             </button>
-            <button type="button" role="tab" :aria-selected="searchTab === 'visual'" :class="tabItemClass(searchTab === 'visual')" @click="switchTab('visual')">
+            <button type="button" role="tab" :aria-selected="searchTab === 'visual'" :class="underlineTabClass(searchTab === 'visual')" @click="switchTab('visual')">
               <ScanSearch :size="15" />画面帧
               <span v-if="tabCounts.visual !== null" class="text-xs text-muted-foreground tabular-nums">{{ tabCounts.visual }}</span>
             </button>
           </div>
 
-          <span v-if="currentSearched" class="pb-1 text-xs text-muted-foreground tabular-nums">
+          <span
+            v-if="currentSearched"
+            class="pb-1 text-xs text-muted-foreground tabular-nums transition-opacity max-[560px]:hidden"
+            :class="{ 'opacity-55': currentLoading }"
+          >
             {{ currentTotal }} 个视频
           </span>
         </div>
@@ -1018,5 +1016,5 @@ watch(
       @jump="activeDrawerVideo && jumpTo($event.jumpUrl, activeDrawerVideo.video_item_id)"
       @open-video="if (activeDrawerVideo) { const id = activeDrawerVideo.video_item_id; hitsDrawerOpen = false; emit('open', id) }"
     />
-  </div>
+  </section>
 </template>

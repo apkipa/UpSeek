@@ -7,7 +7,7 @@ defineProps<{
 </script>
 
 <template>
-  <header class="mb-[18px] flex flex-wrap items-center justify-between gap-4">
+  <header class="mb-0.5 flex flex-wrap items-center justify-between gap-3">
     <div class="flex min-w-0 items-center gap-3">
       <span
         v-if="$slots.icon"
@@ -16,9 +16,9 @@ defineProps<{
         <slot name="icon" />
       </span>
       <div class="min-w-0">
-        <h2 :id="titleId" class="m-0 text-[23px] leading-[1.2] font-semibold tracking-[-0.01em] text-foreground">
+        <h1 :id="titleId" class="m-0 text-[23px] leading-[1.2] font-semibold tracking-[-0.01em] text-foreground">
           {{ title }}
-        </h2>
+        </h1>
         <p v-if="subtitle" class="mt-[3px] mb-0 text-[13px] text-muted-foreground">
           {{ subtitle }}
         </p>

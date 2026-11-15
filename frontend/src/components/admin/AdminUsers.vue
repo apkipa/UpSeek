@@ -13,7 +13,7 @@ import { Card } from '../ui/card'
 import { Input } from '../ui/input'
 import { NativeSelect } from '../ui/native-select'
 import { Skeleton } from '../ui/skeleton'
-import { LoaderCircle, UserPlus, Search as SearchIcon } from '@lucide/vue'
+import { LoaderCircle, UserPlus, Users, Search as SearchIcon, X } from '@lucide/vue'
 
 const props = defineProps<{ me: Me }>()
 
@@ -110,6 +110,13 @@ function scheduleUserSearch() {
     usersPage.value = 1
     void loadUsers(1)
   }, 300)
+}
+
+function clearUserSearch() {
+  if (usersDebounce) window.clearTimeout(usersDebounce)
+  usersQuery.value = ''
+  usersPage.value = 1
+  void loadUsers(1)
 }
 
 function userPageCount() {
@@ -300,12 +307,20 @@ onUnmounted(() => {
 <template>
   <Card class="grid gap-3.5">
     <header class="flex items-center justify-between gap-2.5">
-      <h3 class="m-0 text-base font-semibold">用户</h3>
+      <h2 class="m-0 flex items-center gap-2 text-[15px] font-semibold">
+        <span class="inline-grid size-7 flex-none place-items-center rounded-[8px] border border-brand/20 bg-brand-soft text-brand">
+          <Users :size="15" />
+        </span>
+        用户
+      </h2>
       <span class="text-xs text-muted-foreground tabular-nums">{{ usersTotal }} 个账号</span>
     </header>
 
-    <AlertBanner v-if="usersError" tone="err" class="text-xs">{{ usersError }}</AlertBanner>
-    <AlertBanner v-if="usersNotice" tone="ok" class="text-xs">{{ usersNotice }}</AlertBanner>
+    <AlertBanner v-if="usersError" tone="err">
+      <span>{{ usersError }}</span>
+      <Button type="button" variant="link" size="inline" @click="loadUsers()">重试</Button>
+    </AlertBanner>
+    <AlertBanner v-if="usersNotice" tone="ok">{{ usersNotice }}</AlertBanner>
 
     <form
       class="grid grid-cols-[1.2fr_1.2fr_148px_auto] items-end gap-2.5 max-[760px]:grid-cols-1"
@@ -339,19 +354,32 @@ onUnmounted(() => {
           v-model="usersQuery"
           placeholder="搜索用户名"
           aria-label="搜索用户名"
-          class="pr-11 pl-9"
+          class="pr-[68px] pl-9"
           @input="scheduleUserSearch"
         />
-        <button
-          type="submit"
-          class="absolute top-1 right-1 bottom-1 grid w-[34px] place-items-center rounded-[7px] bg-brand-soft text-brand transition-colors outline-none hover:not-disabled:bg-brand/20 focus-visible:ring-[2px] focus-visible:ring-brand-soft disabled:opacity-45"
-          :disabled="usersLoading"
-          :aria-label="usersLoading ? '搜索中' : '搜索用户名'"
-          :aria-busy="usersLoading"
-        >
-          <LoaderCircle v-if="usersLoading" class="animate-spin" :size="14" />
-          <SearchIcon v-else :size="14" />
-        </button>
+        <div class="absolute top-1 right-1 bottom-1 flex items-center gap-0.5">
+          <button
+            v-if="usersQuery"
+            type="button"
+            class="grid size-6 cursor-pointer place-items-center rounded-[6px] border-0 bg-transparent text-muted-foreground transition-colors hover:bg-hover hover:text-foreground"
+            aria-label="清空用户名搜索"
+            title="清空搜索"
+            @click="clearUserSearch"
+          >
+            <X :size="13" />
+          </button>
+          <Button
+            type="submit"
+            size="icon-sm"
+            class="size-7 rounded-[7px] shadow-none"
+            :disabled="usersLoading"
+            :aria-label="usersLoading ? '搜索中' : '搜索用户名'"
+            :aria-busy="usersLoading"
+          >
+            <LoaderCircle v-if="usersLoading" class="animate-spin" :size="14" />
+            <SearchIcon v-else :size="14" />
+          </Button>
+        </div>
       </div>
     </form>
 

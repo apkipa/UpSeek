@@ -89,12 +89,15 @@ type Meta struct {
 
 // PreviewItem is one archive candidate resolved from a pasted link.
 type PreviewItem struct {
-	SourceURL   string `json:"source_url"`
-	SourceKey   string `json:"source_key"`
-	Title       string `json:"title"`
-	PartTitle   string `json:"part_title"`
-	DurationSec int    `json:"duration_sec"`
-	CoverURL    string `json:"cover_url"`
+	SourceURL     string `json:"source_url"`
+	SourceKey     string `json:"source_key"`
+	Title         string `json:"title"`
+	PartTitle     string `json:"part_title"`
+	DurationSec   int    `json:"duration_sec"`
+	CoverURL      string `json:"cover_url"`
+	OwnerName     string `json:"owner_name,omitempty"`
+	OwnerUID      string `json:"owner_uid,omitempty"`
+	OwnerSpaceURL string `json:"owner_space_url,omitempty"`
 }
 
 // Stream is one media URL plus the request headers its CDN demands.
