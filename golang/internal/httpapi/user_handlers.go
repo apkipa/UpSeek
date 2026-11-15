@@ -56,8 +56,8 @@ func (s *Server) listUsers(c *gin.Context) {
 	q := strings.TrimSpace(c.Query("q"))
 	where, args := "", []any{}
 	if q != "" {
-		where = " WHERE username LIKE ?"
-		args = append(args, "%"+q+"%")
+		where = ` WHERE username LIKE ? ESCAPE '\\'`
+		args = append(args, "%"+escapeSQLLike(q)+"%")
 	}
 	var total int
 	if err := s.db.QueryRowContext(c.Request.Context(), "SELECT COUNT(*) FROM sys_user"+where, args...).Scan(&total); err != nil {

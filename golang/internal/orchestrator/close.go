@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"time"
 	"unicode/utf8"
 
 	"github.com/blevesearch/bleve/v2"
@@ -97,19 +98,49 @@ func isSettleable(status string) bool {
 	return status == tasks.StatusPending || status == tasks.StatusRunning
 }
 
+func (s *Service) writeStopTombstone(ctx context.Context, taskID uint64) {
+	if s.blob == nil || taskID == 0 {
+		return
+	}
+	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	_ = s.blob.PutBytes(tctx, blob.TmpCancelKey(taskID), []byte("1"), "text/plain")
+}
+
+func (s *Service) isActiveForEvent(ctx context.Context, taskID uint64, updated sql.Result) bool {
+	if updated != nil {
+		if n, err := updated.RowsAffected(); err == nil && n > 0 {
+			return true
+		}
+	}
+	row, err := tasks.GetByID(ctx, s.db, taskID, false)
+	if err != nil {
+		return false
+	}
+	if row == nil || tasks.IsTerminal(row.Status) {
+		s.writeStopTombstone(ctx, taskID)
+		return false
+	}
+	return isSettleable(row.Status)
+}
+
 // HandleEvent processes asynchronous start/progress/log/retry telemetry sent by
-// stateless Workers. Out-of-order arrival after TASK_DONE is harmless because
-// SQL guards check the row status.
+// stateless Workers. Out-of-order or duplicate arrival after terminal settlement
+// is ignored and writes a stop tombstone so any duplicate Worker aborts cleanly.
 func (s *Service) HandleEvent(ctx context.Context, evt queue.EventMessage) error {
 	if evt.TaskID == 0 {
 		return nil
 	}
 	switch evt.Kind {
 	case "start":
-		if _, err := s.db.ExecContext(ctx,
+		res, err := s.db.ExecContext(ctx,
 			"UPDATE video_task SET status = ?, updated_at = NOW(3) WHERE id = ? AND status IN (?, ?)",
-			tasks.StatusRunning, evt.TaskID, tasks.StatusPending, tasks.StatusRunning); err != nil {
+			tasks.StatusRunning, evt.TaskID, tasks.StatusPending, tasks.StatusRunning)
+		if err != nil {
 			return fmt.Errorf("HandleEvent(start): %w", err)
+		}
+		if !s.isActiveForEvent(ctx, evt.TaskID, res) {
+			return nil
 		}
 		pct := evt.Pct
 		if pct <= 0 {
@@ -126,9 +157,12 @@ func (s *Service) HandleEvent(ctx context.Context, evt queue.EventMessage) error
 		s.notify(evt.VideoItemID)
 
 	case "progress":
-		_, _ = s.db.ExecContext(ctx,
+		res, _ := s.db.ExecContext(ctx,
 			"UPDATE video_task SET updated_at = NOW(3) WHERE id = ? AND status = ?",
 			evt.TaskID, tasks.StatusRunning)
+		if !s.isActiveForEvent(ctx, evt.TaskID, res) {
+			return nil
+		}
 		s.live.Set(ctx, evt.TaskID, evt.Pct, evt.Phase)
 		if evt.Message != "" {
 			s.live.Log(ctx, evt.GroupID, evt.TaskID, evt.TaskType, evt.Level, evt.Message)
@@ -136,21 +170,29 @@ func (s *Service) HandleEvent(ctx context.Context, evt queue.EventMessage) error
 		s.notify(evt.VideoItemID)
 
 	case "heartbeat":
-		_, _ = s.db.ExecContext(ctx,
+		res, _ := s.db.ExecContext(ctx,
 			"UPDATE video_task SET updated_at = NOW(3) WHERE id = ? AND status = ?",
 			evt.TaskID, tasks.StatusRunning)
+		_ = s.isActiveForEvent(ctx, evt.TaskID, res)
 
 	case "log":
+		if !s.isActiveForEvent(ctx, evt.TaskID, nil) {
+			return nil
+		}
 		if evt.Message != "" {
 			s.live.Log(ctx, evt.GroupID, evt.TaskID, evt.TaskType, evt.Level, evt.Message)
 		}
 		s.notify(evt.VideoItemID)
 
 	case "retry":
-		if _, err := s.db.ExecContext(ctx,
+		res, err := s.db.ExecContext(ctx,
 			"UPDATE video_task SET status = ?, retry_count = ?, error_msg = ?, updated_at = NOW(3) WHERE id = ? AND status IN (?, ?)",
-			tasks.StatusRunning, evt.Attempt, trimReason(evt.Message), evt.TaskID, tasks.StatusPending, tasks.StatusRunning); err != nil {
+			tasks.StatusRunning, evt.Attempt, trimReason(evt.Message), evt.TaskID, tasks.StatusPending, tasks.StatusRunning)
+		if err != nil {
 			return fmt.Errorf("HandleEvent(retry): %w", err)
+		}
+		if !s.isActiveForEvent(ctx, evt.TaskID, res) {
+			return nil
 		}
 		s.live.Set(ctx, evt.TaskID, evt.Pct, evt.Phase)
 		if evt.Message != "" {
@@ -188,6 +230,9 @@ func (s *Service) Close(ctx context.Context, dm queue.DoneMessage) error {
 			return fmt.Errorf("Close: %w", err)
 		}
 		s.cleanupTaskTmp(ctx, dm.TaskID)
+		if settled || row == nil || tasks.IsTerminal(row.Status) {
+			s.writeStopTombstone(ctx, dm.TaskID)
+		}
 		if settled && row != nil {
 			s.live.Set(ctx, row.ID, 0, "失败："+trimLive(dm.Error))
 			s.live.Log(ctx, row.GroupID, row.ID, row.Type, "error", "任务失败："+trimLive(dm.Error))
@@ -202,6 +247,9 @@ func (s *Service) Close(ctx context.Context, dm queue.DoneMessage) error {
 	}
 	if preRow == nil || !isSettleable(preRow.Status) {
 		s.cleanupTaskTmp(ctx, dm.TaskID)
+		if preRow == nil || tasks.IsTerminal(preRow.Status) {
+			s.writeStopTombstone(ctx, dm.TaskID)
+		}
 		if preRow != nil && preRow.Status == tasks.StatusCancelled {
 			s.live.Set(ctx, preRow.ID, 0, "已取消")
 		}
@@ -230,6 +278,9 @@ func (s *Service) Close(ctx context.Context, dm queue.DoneMessage) error {
 		// Fencing rejected a stale/cancelled worker; any newly promoted blobs carry
 		// DefaultPromoteGrace on cas_gc_queue so Online GC will reclaim unreferenced ones.
 		s.cleanupTaskTmp(ctx, dm.TaskID)
+		if row == nil || tasks.IsTerminal(row.Status) {
+			s.writeStopTombstone(ctx, dm.TaskID)
+		}
 		return nil
 	}
 
@@ -265,6 +316,7 @@ func (s *Service) Close(ctx context.Context, dm queue.DoneMessage) error {
 	}
 
 	s.cleanupTaskTmp(ctx, row.ID)
+	s.writeStopTombstone(ctx, row.ID)
 	s.live.Set(ctx, row.ID, 100, "完成")
 	s.live.Log(ctx, row.GroupID, row.ID, row.Type, "info", "任务完成")
 	s.notify(row.VideoItemID)
@@ -577,6 +629,9 @@ func (s *Service) FailTask(ctx context.Context, taskID uint64, reason string) er
 	if err != nil {
 		return fmt.Errorf("FailTask: %w", err)
 	}
+	if settled || row == nil || tasks.IsTerminal(row.Status) {
+		s.writeStopTombstone(ctx, taskID)
+	}
 	if settled && row != nil {
 		s.cleanupTaskTmp(ctx, taskID)
 		s.live.Set(ctx, row.ID, 0, "失败："+trimLive(reason))
@@ -851,6 +906,9 @@ func (s *Service) DispatchTask(ctx context.Context, taskID uint64) bool {
 	}
 	if wm == nil {
 		return false
+	}
+	if s.blob != nil {
+		_ = s.blob.Delete(ctx, blob.TmpCancelKey(taskID))
 	}
 	return PublishPending(ctx, s.pub, s, s.db, *wm)
 }

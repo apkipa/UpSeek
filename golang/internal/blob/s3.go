@@ -93,8 +93,10 @@ func TmpUploadSessionKey(sessionID string) string {
 	return "tmp/uploads/" + sessionID + "/raw"
 }
 
-// TmpCancelKey returns the cooperative cancellation tombstone key, kept outside
-// TmpPrefix(taskID) so staging cleanup never erases the cancellation marker.
+// TmpCancelKey returns the cooperative stop/terminal tombstone key, kept outside
+// TmpPrefix(taskID) so staging cleanup never erases the marker. Master writes it
+// on user cancellation and terminal settlement (and removes it on retry) so
+// redelivered or duplicate Workers exit without re-running completed work.
 func TmpCancelKey(taskID uint64) string {
 	return fmt.Sprintf("tmp/cancel/%d", taskID)
 }

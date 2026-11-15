@@ -20,8 +20,10 @@ from transformers import AutoModelForCausalLM, AutoProcessor
 from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
 
 from .common import GpuMon, InferenceCancelled, acquire_with_cancel, check_cancel, vram_used_mib
+from .models import ASR_MODEL_ID, ASR_MODEL_REVISION
 
-MODEL_ID = "OpenMOSS-Team/MOSS-Transcribe-Diarize"
+MODEL_ID = ASR_MODEL_ID
+MODEL_REVISION = ASR_MODEL_REVISION
 DEFAULT_PROMPT = (
     "请将音频转写为文本，每一段需以起始时间戳和说话人编号"
     "（[S01]、[S02]、[S03]…）开头，正文为对应的语音内容，"
@@ -247,15 +249,23 @@ class AsrEngine:
     SPLIT_SIZE = 256
     REPLAY_BATCH = 32  # decode-graph replays per EOS/cancel checkpoint
 
-    def __init__(self, model_id=MODEL_ID, device="cuda"):
+    def __init__(self, model_id=MODEL_ID, device="cuda", revision=None):
+        if revision is None and model_id == MODEL_ID:
+            revision = MODEL_REVISION
         self.model_id = model_id
         self._lock = threading.Lock()
         t0 = time.time()
         vram_before = vram_used_mib()
 
-        self.processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True, local_files_only=True)
+        self.processor = AutoProcessor.from_pretrained(
+            model_id,
+            revision=revision,
+            trust_remote_code=True,
+            local_files_only=True,
+        )
         self.model = AutoModelForCausalLM.from_pretrained(
             model_id,
+            revision=revision,
             trust_remote_code=True,
             dtype=torch.bfloat16,
             attn_implementation="sdpa",

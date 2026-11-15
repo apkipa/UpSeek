@@ -3,6 +3,7 @@ import { computed, ref } from "vue"
 import { fmtSeconds, type VisualHit } from "../api"
 import { jumpUrlForSec, type ScoreRange } from "../visualHeatmap"
 import SegmentedBar from "./SegmentedBar.vue"
+import VideoCover from "./VideoCover.vue"
 import VisualTimelineBar from "./VisualTimelineBar.vue"
 import { Badge } from "./ui/badge"
 import { Button } from "./ui/button"
@@ -11,6 +12,8 @@ import { ExternalLink, Gauge, ScanSearch, X } from "@lucide/vue"
 
 const props = withDefaults(defineProps<{
   open: boolean
+  videoId?: number
+  coverHash?: string | null
   title: string
   creatorName?: string
   durationSec: number
@@ -18,6 +21,8 @@ const props = withDefaults(defineProps<{
   scoreRange: ScoreRange
   showOpenVideo?: boolean
 }>(), {
+  videoId: 0,
+  coverHash: "",
   creatorName: "",
   showOpenVideo: true,
 })
@@ -52,7 +57,22 @@ function intervalTarget(hit: VisualHit, iv: { start_sec: number; end_sec: number
   <Sheet :open="open" @update:open="(v: boolean) => { if (!v) emit('close') }">
     <SheetContent class="w-[min(480px,100%)]">
       <header class="flex items-center gap-2.5 border-b border-border px-4 py-3.5">
-        <span class="grid size-[30px] flex-none place-items-center rounded-[9px] bg-brand-soft text-brand">
+        <button
+          v-if="videoId && showOpenVideo"
+          type="button"
+          class="h-9 w-16 flex-none cursor-pointer overflow-hidden rounded-[6px] border border-border bg-[color:var(--cover-bg)] p-0 transition-opacity outline-none hover:opacity-90 focus-visible:ring-[2px] focus-visible:ring-brand-soft"
+          :aria-label="'打开视频：' + title"
+          @click="emit('openVideo')"
+        >
+          <VideoCover :id="videoId" :hash="coverHash" :alt="title" icon-only />
+        </button>
+        <span
+          v-else-if="videoId"
+          class="h-9 w-16 flex-none overflow-hidden rounded-[6px] border border-border bg-[color:var(--cover-bg)]"
+        >
+          <VideoCover :id="videoId" :hash="coverHash" :alt="title" icon-only />
+        </span>
+        <span v-else class="grid size-[30px] flex-none place-items-center rounded-[9px] bg-brand-soft text-brand">
           <ScanSearch :size="16" />
         </span>
         <div class="grid min-w-0 flex-1 gap-0.5">

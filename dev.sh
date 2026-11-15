@@ -39,13 +39,39 @@ die() {
   exit 1
 }
 
-kill_tree() {
-  local pid="$1" sig="$2" child
+service_alive() {
+  local pid="$1" state
+  kill -0 "$pid" 2>/dev/null || return 1
+  state="$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || true)"
+  [[ "$state" != Z ]]
+}
+
+declare -A SEEN_PIDS=()
+TREE_PIDS=()
+
+add_tracked_pid() {
+  local pid="$1"
+  [[ -n "$pid" && "$pid" != "$$" && "$pid" != "$BASHPID" ]] || return 0
+  if [[ -z "${SEEN_PIDS[$pid]:-}" ]]; then
+    SEEN_PIDS[$pid]=1
+    TREE_PIDS+=("$pid")
+  fi
+}
+
+collect_tree() {
+  local pid="$1" child
   [[ -n "$pid" ]] || return 0
   while IFS= read -r child; do
-    [[ -n "$child" ]] && kill_tree "$child" "$sig"
+    [[ -n "$child" ]] && collect_tree "$child"
   done < <(pgrep -P "$pid" 2>/dev/null || true)
-  kill -s "$sig" "$pid" 2>/dev/null || true
+  add_tracked_pid "$pid"
+}
+
+append_air_orphans() {
+  local pid
+  while IFS= read -r pid; do
+    add_tracked_pid "$pid"
+  done < <(pgrep -f "$ROOT/golang/tmp/upseek" 2>/dev/null || true)
 }
 
 cleanup() {
@@ -58,11 +84,38 @@ cleanup() {
 
   if ((${#PIDS[@]})); then
     printf '\n==> stopping app processes\n'
-    local i
-    for ((i = ${#PIDS[@]} - 1; i >= 0; i--)); do kill_tree "${PIDS[i]}" TERM; done
-    sleep 2
-    for ((i = ${#PIDS[@]} - 1; i >= 0; i--)); do kill_tree "${PIDS[i]}" KILL; done
+    SEEN_PIDS=()
+    TREE_PIDS=()
+    local i pid tick alive
+    # 发信号前先拍下完整后代快照，避免 air 等父进程先退出导致子进程过继给 init 后脱离 pgrep -P。
+    for ((i = ${#PIDS[@]} - 1; i >= 0; i--)); do collect_tree "${PIDS[i]}"; done
+    append_air_orphans
+    for pid in "${TREE_PIDS[@]}"; do
+      kill -s TERM "$pid" 2>/dev/null || true
+    done
+
+    # 最多等 5s（覆盖 .air.toml 的 kill_delay=3s）；若全部提前退出则立即结束等待。
+    for ((tick = 0; tick < 25; tick++)); do
+      for ((i = ${#PIDS[@]} - 1; i >= 0; i--)); do collect_tree "${PIDS[i]}"; done
+      append_air_orphans
+      alive=0
+      for pid in "${TREE_PIDS[@]}"; do
+        if service_alive "$pid"; then
+          kill -s TERM "$pid" 2>/dev/null || true
+          alive=1
+        fi
+      done
+      (( alive )) || break
+      sleep 0.2
+    done
+
+    for pid in "${TREE_PIDS[@]}"; do
+      if service_alive "$pid"; then
+        kill -s KILL "$pid" 2>/dev/null || true
+      fi
+    done
     for ((i = ${#PIDS[@]} - 1; i >= 0; i--)); do wait "${PIDS[i]}" 2>/dev/null || true; done
+    rm -rf "$ROOT/golang/tmp"
   fi
 
   if ((COMPOSE_STARTED && !KEEP_INFRA)); then
@@ -212,13 +265,6 @@ ensure_node() {
   command -v node >/dev/null && command -v pnpm >/dev/null
 }
 
-service_alive() {
-  local pid="$1" state
-  kill -0 "$pid" 2>/dev/null || return 1
-  state="$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || true)"
-  [[ "$state" != Z ]]
-}
-
 wait_http() {
   local name="$1" url="$2" pid="$3" timeout="$4" start=$SECONDS
   printf '  waiting for %-9s %s' "$name" "$url"
@@ -297,8 +343,9 @@ if ((INFRA)); then
   wait_port 6381 redis-cache || die "redis-cache 未就绪"
   wait_port 6333 qdrant || die "qdrant 未就绪"
   wait_port 8333 seaweedfs || die "seaweedfs 未就绪"
-  wait_port 8081 rocketmq || die "rocketmq 未就绪"
   wait_healthy rmqbroker || die "rmqbroker 路由注册未就绪"
+  wait_healthy rmqproxy || die "rmqproxy 未就绪"
+  wait_port 8081 rocketmq || die "rocketmq 未就绪"
   ensure_init s3-init 180 "$ROOT/deploy/seaweedfs/lifecycle.json" || die "s3-init 失败"
   ensure_init rocketmq-init 180 \
     "$ROOT/deploy/rocketmq/init.sh" \
@@ -311,6 +358,7 @@ if ((INFERENCE)); then
     printf '==> syncing python environment\n'
     ( cd "$ROOT/python" && uv sync )
   fi
+  ( cd "$ROOT/python" && uv run --no-sync python -m upseek_inference.models ) || die "推理模型未就绪"
 
   printf '==> starting inference\n'
   start_service asr "$ROOT/python" uv run --no-sync python -m upseek_inference.serve asr --port 8101

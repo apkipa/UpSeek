@@ -868,6 +868,8 @@ function jump(url: string | undefined) {
 
       <VisualHitsDrawer
         :open="visualDrawerOpen"
+        :video-id="video?.id ?? 0"
+        :cover-hash="video?.cover_hash ?? ''"
         :title="video?.title ?? ''"
         :creator-name="video?.creator_name ?? ''"
         :duration-sec="video?.duration_sec ?? 0"

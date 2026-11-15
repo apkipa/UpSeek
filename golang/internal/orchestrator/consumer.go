@@ -246,8 +246,14 @@ func (s *Service) handleDeadLetter(ctx context.Context, body []byte) error {
 
 func renewOrchLease(ctx context.Context, c rmq.SimpleConsumer, mv *rmq.MessageView) func() {
 	done := make(chan struct{})
-	var once sync.Once
+	var (
+		once     sync.Once
+		stopOnce sync.Once
+		wg       sync.WaitGroup
+	)
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		t := time.NewTicker(orchRenewalInterval)
 		defer t.Stop()
 		for {
@@ -257,7 +263,7 @@ func renewOrchLease(ctx context.Context, c rmq.SimpleConsumer, mv *rmq.MessageVi
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if err := c.ChangeInvisibleDuration(mv, orchLeaseDuration); err != nil {
+				if err := queue.RenewMessageLease(c, mv, orchLeaseDuration); err != nil {
 					slog.Warn("mq orch renew lease", "err", err)
 				} else {
 					once.Do(func() { slog.Info("mq orch lease renewed for long settlement") })
@@ -265,5 +271,8 @@ func renewOrchLease(ctx context.Context, c rmq.SimpleConsumer, mv *rmq.MessageVi
 			}
 		}
 	}()
-	return func() { close(done) }
+	return func() {
+		stopOnce.Do(func() { close(done) })
+		wg.Wait()
+	}
 }

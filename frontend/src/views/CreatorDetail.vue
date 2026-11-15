@@ -3,10 +3,8 @@ import { computed, reactive, ref, watch } from "vue"
 import { useRoute, useRouter, type LocationQuery, type LocationQueryRaw } from "vue-router"
 import {
   api,
-  fmtSeconds,
   type AllItem,
   type CreatorDetail,
-  type SubtitleHit,
   type SubtitleVideo,
   type Video,
   type VisualVideo,
@@ -16,10 +14,10 @@ import AllVideoCard from "../components/AllVideoCard.vue"
 import EmptyState from "../components/EmptyState.vue"
 import ImageCropDialog, { type CropBox } from "../components/ImageCropDialog.vue"
 import Pager from "../components/Pager.vue"
-import VideoCover from "../components/VideoCover.vue"
+import SubtitleVideoCard from "../components/SubtitleVideoCard.vue"
 import VideoRowCard from "../components/VideoRowCard.vue"
 import VisualHitsDrawer from "../components/VisualHitsDrawer.vue"
-import VisualTimelineBar from "../components/VisualTimelineBar.vue"
+import VisualVideoCard from "../components/VisualVideoCard.vue"
 import { Badge } from "../components/ui/badge"
 import { Button } from "../components/ui/button"
 import { Card } from "../components/ui/card"
@@ -28,21 +26,18 @@ import { Skeleton } from "../components/ui/skeleton"
 import { fmtDay } from "../dates"
 import { friendlyError } from "../errors"
 import { useRefreshSpin } from "../useRefreshSpin"
-import { highlightParts, type BadgeView, type HighlightParts } from "../videoMeta"
+import { type BadgeView } from "../videoMeta"
 import { scoreRangeFromVideos } from "../visualHeatmap"
 import {
   ArrowLeft,
   AudioLines,
   Captions,
-  Clock3,
   Crop,
   ExternalLink,
   Film,
-  Gauge,
   ImagePlus,
   Inbox,
   Layers,
-  List,
   LoaderCircle,
   RefreshCw,
   ScanSearch,
@@ -61,9 +56,6 @@ const VALID_TABS = new Set<CreatorSearchTab>(["all", "videos", "subtitle", "visu
 const PAGE_SIZE = 20
 const MAX_SEARCH_PAGES = 50
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
-
-type RenderedSubtitleHit = SubtitleHit & { hl: HighlightParts }
-type RenderedSubtitleVideo = Omit<SubtitleVideo, "hits"> & { hits: RenderedSubtitleHit[] }
 
 interface Bucket<T> {
   items: T[]
@@ -112,11 +104,10 @@ const imageRevision = ref(0)
 
 const activeDrawerVideo = ref<VisualVideo | null>(null)
 const hitsDrawerOpen = ref(false)
-const failedCovers = reactive(new Set<number>())
 
 const allState = reactive<Bucket<AllItem>>(makeBucket())
 const videosState = reactive<Bucket<Video>>(makeBucket())
-const subtitleState = reactive<Bucket<RenderedSubtitleVideo>>(makeBucket())
+const subtitleState = reactive<Bucket<SubtitleVideo>>(makeBucket())
 const visualState = reactive<Bucket<VisualVideo>>(makeBucket())
 
 const knownCounts = reactive<{ key: string; videos: number | null; subtitles: number | null }>({
@@ -360,10 +351,7 @@ async function runSubtitle(targetPage = 1) {
   try {
     const res = await api.searchSubtitle(activeQuery.value, targetPage, { creator_id: props.id })
     if (seq !== subtitleState.seq) return
-    subtitleState.items = res.items.map((v) => ({
-      ...v,
-      hits: v.hits.map((h) => ({ ...h, hl: highlightParts(h) })),
-    }))
+    subtitleState.items = res.items
     subtitleState.total = res.total
     const maxPage = Math.min(MAX_SEARCH_PAGES, Math.max(1, Math.ceil(res.total / PAGE_SIZE)))
     subtitleState.page = Math.min(Math.max(1, targetPage), maxPage)
@@ -371,7 +359,6 @@ async function runSubtitle(targetPage = 1) {
     subtitleState.lastRunKey = key
     touchKnownCounts()
     knownCounts.subtitles = res.total
-    failedCovers.clear()
   } catch (e) {
     if (seq === subtitleState.seq) subtitleState.error = friendlyError(e)
   } finally {
@@ -401,7 +388,6 @@ async function runVisual(targetPage = 1) {
     visualState.page = Math.min(Math.max(1, targetPage), maxPage)
     visualState.searched = true
     visualState.lastRunKey = key
-    failedCovers.clear()
   } catch (e) {
     if (seq === visualState.seq) visualState.error = friendlyError(e)
   } finally {
@@ -572,25 +558,12 @@ function openHitsDrawer(video: VisualVideo) {
   hitsDrawerOpen.value = true
 }
 
-function hasCover(id: number, hash: string | null | undefined): boolean {
-  return Boolean(hash) && !failedCovers.has(id)
-}
-
-function coverFailed(id: number) {
-  failedCovers.add(id)
-}
-
 function jumpTo(url: string | undefined, fallbackVideoId: number) {
   if (url) {
     window.open(url, "_blank", "noopener,noreferrer")
     return
   }
   emit("open", fallbackVideoId)
-}
-
-function trackLabel(t: string, spk?: string): string {
-  const name = t === "asr" ? "ASR" : "CC"
-  return spk ? name + " · " + spk : name
 }
 
 function tabItemClass(active: boolean): string {
@@ -919,6 +892,7 @@ watch(
                     :video="item.video"
                     :score="item.score"
                     :show-creator="false"
+                    compact
                     @open="emit('open', $event)"
                     @more-subtitles="switchTab('subtitle')"
                   />
@@ -972,50 +946,14 @@ watch(
               <Skeleton v-for="i in 4" :key="i" class="h-24" />
             </div>
             <ul v-else-if="subtitleState.items.length" class="m-0 grid list-none gap-2.5 p-0">
-              <Card
+              <SubtitleVideoCard
                 v-for="v in subtitleState.items"
                 :key="v.video_item_id"
-                as="li"
-                class="px-[18px] py-4"
-                :class="hasCover(v.video_item_id, v.cover_hash)
-                  ? 'relative min-h-20 pl-[126px] max-[760px]:pt-[88px] max-[760px]:pl-4'
-                  : ''"
-              >
-                <div
-                  v-if="hasCover(v.video_item_id, v.cover_hash)"
-                  class="absolute top-3.5 left-3.5 h-[54px] w-24 overflow-hidden rounded-[7px] border border-border max-[760px]:h-[66px] max-[760px]:w-[calc(100%-32px)]"
-                >
-                  <VideoCover :id="v.video_item_id" :hash="v.cover_hash" :alt="v.title" @error="coverFailed(v.video_item_id)" />
-                </div>
-                <header class="flex flex-wrap items-baseline gap-1.5">
-                  <a href="#" class="text-[14px] text-foreground hover:text-brand hover:underline" @click.prevent="emit('open', v.video_item_id)">
-                    <strong>{{ v.title }}</strong>
-                  </a>
-                  <span v-if="v.duration_sec" class="inline-flex items-center gap-1 text-xs text-muted-foreground tabular-nums">
-                    · <Clock3 :size="12" />{{ fmtSeconds(v.duration_sec) }}
-                  </span>
-                  <Badge variant="brand" class="ml-auto tabular-nums">
-                    <Gauge :size="12" />{{ v.score.toFixed(3) }}
-                  </Badge>
-                </header>
-                <div v-for="(h, i) in v.hits" :key="i" class="mt-2.5 flex flex-wrap items-center gap-2.5">
-                  <a
-                    href="#"
-                    class="inline-flex items-center gap-1 text-xs text-brand tabular-nums hover:underline"
-                    @click.prevent="jumpTo(h.jump_url, v.video_item_id)"
-                  >
-                    {{ fmtSeconds(h.start_sec) }} - {{ fmtSeconds(h.end_sec) }}
-                  </a>
-                  <Badge class="text-[10.5px]">
-                    <AudioLines v-if="h.track === 'asr'" :size="12" />
-                    <Captions v-else :size="12" />
-                    {{ trackLabel(h.track, h.spk) }}
-                  </Badge>
-                  <span class="basis-full text-[13px] leading-[1.65] text-foreground-soft">
-                    {{ h.hl.before }}<mark class="rounded-[2px] bg-brand/30 px-0.5 text-inherit">{{ h.hl.mark }}</mark>{{ h.hl.after }}
-                  </span>
-                </div>
-              </Card>
+                :video="v"
+                :show-creator="false"
+                compact
+                @open="emit('open', $event)"
+              />
             </ul>
             <EmptyState v-else-if="subtitleState.searched && !subtitleState.error" title="没有命中台词" description="该创作者下暂无匹配的台词片段。">
               <template #icon><Inbox :size="28" /></template>
@@ -1027,56 +965,16 @@ watch(
               <Skeleton v-for="i in 4" :key="i" class="h-[132px]" />
             </div>
             <ul v-else-if="visualState.items.length" class="m-0 grid list-none gap-2.5 p-0">
-              <Card
+              <VisualVideoCard
                 v-for="v in visualState.items"
                 :key="v.video_item_id"
-                as="li"
-                class="grid gap-2.5 px-[18px] py-3.5"
-                :class="hasCover(v.video_item_id, v.cover_hash)
-                  ? 'relative min-h-[104px] pl-[126px] max-[760px]:pt-[88px] max-[760px]:pl-4'
-                  : ''"
-              >
-                <div
-                  v-if="hasCover(v.video_item_id, v.cover_hash)"
-                  class="absolute top-3.5 left-3.5 h-[54px] w-24 overflow-hidden rounded-[7px] border border-border max-[760px]:h-[66px] max-[760px]:w-[calc(100%-32px)]"
-                >
-                  <VideoCover :id="v.video_item_id" :hash="v.cover_hash" :alt="v.title" @error="coverFailed(v.video_item_id)" />
-                </div>
-
-                <header class="flex flex-wrap items-baseline gap-1.5">
-                  <a href="#" class="text-[14px] text-foreground hover:text-brand hover:underline" @click.prevent="emit('open', v.video_item_id)">
-                    <strong>{{ v.title }}</strong>
-                  </a>
-                  <Badge variant="brand" class="ml-auto tabular-nums">
-                    <Gauge :size="12" />{{ v.score.toFixed(3) }}
-                  </Badge>
-                </header>
-
-                <VisualTimelineBar
-                  :hits="v.hits"
-                  :duration-sec="v.duration_sec"
-                  :score-range="visualPageScoreRange"
-                  @jump="jumpTo($event.jumpUrl, v.video_item_id)"
-                />
-
-                <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div class="flex flex-wrap items-center gap-3">
-                    <a
-                      v-if="v.hits.length"
-                      href="#"
-                      class="inline-flex items-center gap-1 font-medium text-brand tabular-nums hover:underline"
-                      @click.prevent="jumpTo(v.hits[0].jump_url, v.video_item_id)"
-                    >
-                      <ScanSearch :size="13" />最佳命中 {{ fmtSeconds(v.hits[0].rep_sec) }}
-                      <ExternalLink v-if="v.hits[0].jump_url" :size="11" class="opacity-75" />
-                    </a>
-                    <span class="text-muted-foreground tabular-nums">命中 {{ v.hits.length }} 簇</span>
-                  </div>
-                  <Button type="button" variant="ghost" size="xs" class="h-6 px-2 text-xs text-muted-foreground hover:text-foreground" @click="openHitsDrawer(v)">
-                    <List :size="13" />命中明细 ({{ v.hits.length }})
-                  </Button>
-                </div>
-              </Card>
+                :video="v"
+                :score-range="visualPageScoreRange"
+                :show-creator="false"
+                compact
+                @open="emit('open', $event)"
+                @open-hits="openHitsDrawer"
+              />
             </ul>
             <EmptyState v-else-if="visualState.searched && !visualState.error" title="没有命中画面" description="该创作者下暂无匹配的画面索引。">
               <template #icon><Inbox :size="28" /></template>
@@ -1109,6 +1007,8 @@ watch(
 
     <VisualHitsDrawer
       :open="hitsDrawerOpen"
+      :video-id="activeDrawerVideo?.video_item_id ?? 0"
+      :cover-hash="activeDrawerVideo?.cover_hash ?? ''"
       :title="activeDrawerVideo?.title ?? ''"
       :creator-name="creator?.name ?? ''"
       :duration-sec="activeDrawerVideo?.duration_sec ?? 0"

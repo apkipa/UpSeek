@@ -106,7 +106,7 @@ func (r *Runner) emitRetry(ctx context.Context, wm queue.WorkMessage, nextAttemp
 }
 
 // isCancelled checks whether Master placed a cooperative cancel tombstone at
-// tmp/{task_id}/cancel in S3.
+// tmp/cancel/{task_id} in S3.
 func (r *Runner) isCancelled(ctx context.Context, taskID uint64) bool {
 	if r.blob == nil || taskID == 0 {
 		return false
@@ -343,8 +343,14 @@ func (r *Runner) consumeStageOnce(ctx context.Context, endpoint, accessKey, secr
 
 func (r *Runner) renewWorkLease(ctx context.Context, c rmq.SimpleConsumer, mv *rmq.MessageView, group string, wm queue.WorkMessage) func() {
 	done := make(chan struct{})
-	var once sync.Once
+	var (
+		once     sync.Once
+		stopOnce sync.Once
+		wg       sync.WaitGroup
+	)
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		t := time.NewTicker(renewalInterval)
 		defer t.Stop()
 		ticks := 0
@@ -356,7 +362,7 @@ func (r *Runner) renewWorkLease(ctx context.Context, c rmq.SimpleConsumer, mv *r
 				return
 			case <-t.C:
 				ticks++
-				if err := c.ChangeInvisibleDuration(mv, leaseDuration); err != nil {
+				if err := queue.RenewMessageLease(c, mv, leaseDuration); err != nil {
 					slog.Warn("mq renew lease", "group", group, "task_id", wm.TaskID, "err", err)
 				} else {
 					once.Do(func() { slog.Info("mq lease renewed for long delivery", "group", group, "task_id", wm.TaskID) })
@@ -375,7 +381,10 @@ func (r *Runner) renewWorkLease(ctx context.Context, c rmq.SimpleConsumer, mv *r
 			}
 		}
 	}()
-	return func() { close(done) }
+	return func() {
+		stopOnce.Do(func() { close(done) })
+		wg.Wait()
+	}
 }
 
 func trimErrText(s string) string {

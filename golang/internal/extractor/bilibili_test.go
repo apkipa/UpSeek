@@ -153,6 +153,10 @@ func TestBilibiliAVBVBijectionAndSearchTokens(t *testing.T) {
 	if len(tokens) != 2 || tokens[0] != "BV17x411w7KC" || tokens[1] != "av170001" {
 		t.Fatalf("SearchTokens(bili) = %v", tokens)
 	}
+	pageTokens := reg.SearchTokens("https://www.bilibili.com/video/BV17x411w7KC?p=2")
+	if len(pageTokens) != 3 || pageTokens[0] != "BV17x411w7KC?p=2" || pageTokens[1] != "BV17x411w7KC" {
+		t.Fatalf("SearchTokens(bili p=2) = %v", pageTokens)
+	}
 	resolved, err := reg.ResolveFetchIDs("bilibili", "https://www.bilibili.com/video/BV17x411w7KC?p=2", map[string]any{
 		"cid": "27446949",
 	})

@@ -39,16 +39,16 @@ retry_mqadmin() {
   done
 }
 
-# gRPC producers validate routes at startup and consumers in local mode do not
-# auto-create topic routes, so every topic and subscription group is provisioned
-# here before the Go process starts.
+# gRPC producers and consumers validate topic routes and subscription groups at
+# startup, so every topic and subscription group is provisioned here before the
+# Go process starts.
 #
 # 每次 `sh mqadmin` 都是一次完整 JVM 启动（tools.sh 里 -Xms1g，冷页缓存实测 3.6s）；
 # 逐条建 2 个业务 topic + 6 个死信 topic + 7 个订阅组 = 15 次 JVM ≈ 55s 启动尾部。
 # updateTopicList / updateSubGroupList 读 JSON 数组、一次 RPC 提交整批（加上下方绕过上游
 # 早退缺陷的 topicList 预筛，全流程只需 2~3 次 JVM 启动）。
 #
-# 走 -c（经 namesrv 解析集群）而不是直连 -b 127.0.0.1:10911：直连可以省掉 broker 首次
+# 走 -c（经 namesrv 解析集群）而不是直连 -b rmqbroker:10911：直连虽可省掉 broker 首次
 # 注册前的等待，但会在 broker 尚未注册时建 topic，且只有单 broker 才成立。注册延迟本身
 # （BrokerController 定时注册任务硬编码 10s 初始延迟）是 5.5 的既有行为，这里选择接受它，
 # 由 compose 的 broker 健康检查（mqadmin clusterList）保证「注册已完成」后才跑本脚本。

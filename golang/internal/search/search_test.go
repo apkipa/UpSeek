@@ -166,8 +166,11 @@ func TestIndexMetaAndRecallByBVAVYouTubeAndTrackingURL(t *testing.T) {
 		{"https://www.bilibili.com/video/BV17x411w7KC/?spm_id_from=333.999.0.0&vd_source=deadbeef1234567890", []uint64{101, 102}},
 		{"https://www.bilibili.com/video/av170001?spm_id_from=333.999", []uint64{101, 102}},
 		{"https://www.bilibili.com/video/BV17x411w7KC?p=2&spm_id_from=333.999", []uint64{102}},
+		{"https://www.bilibili.com/video/av170001?p=2&spm_id_from=333.999", []uint64{102}},
 		{"jNQXAC9IVRw", []uint64{201}},
 		{"https://youtu.be/jNQXAC9IVRw?si=tracking123456", []uint64{201}},
+		{"bilibili", nil},
+		{"watch", nil},
 	}
 	for _, tc := range cases {
 		ids, err := svc.RecallMeta(ctx, svc.SplitMetaTerms(tc.query))
@@ -270,7 +273,7 @@ func TestImmutableCASCachesAndKnobAwareQueryKeys(t *testing.T) {
 		t.Fatalf("subtitle cacheKey missing default (candidates, m) prefix: %q", subKey)
 	}
 	allKey := svc.allCacheKey(ctx, "显卡", Filters{})
-	if !strings.HasPrefix(allKey, "upseek:search:all:300:2000:") {
+	if !strings.HasPrefix(allKey, "upseek:search:all:v4:300:2000:") {
 		t.Fatalf("all cacheKey missing default (candidates, m) prefix: %q", allKey)
 	}
 }

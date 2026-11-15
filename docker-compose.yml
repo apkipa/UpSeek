@@ -138,11 +138,11 @@ services:
 
   rmqnamesrv:
     image: apache/rocketmq:5.5.0
-    user: root  # 同 rmqbroker：logs 卷挂载点 root:root，rocketmq 用户写不进日志
+    user: root  # 同 rmqbroker：以 root 运行，JVM user.home=/root，日志落 /root/logs
     command: sh mqnamesrv
     restart: "no"
     ports: ["9876:9876"]
-    volumes: [rmq_namesrv_logs:/home/rocketmq/logs]
+    volumes: [rmq_namesrv_logs:/root/logs]
     healthcheck:
       test: ["CMD-SHELL", "bash -c ':> /dev/tcp/localhost/9876' || exit 1"]
       interval: 2s
@@ -151,36 +151,51 @@ services:
 
   rmqbroker:
     image: apache/rocketmq:5.5.0
-    user: root  # 镜像内无 /home/rocketmq/{store,logs}，named volume 挂载点落成 root:root，
+    user: root  # 镜像内无 /home/rocketmq/store，named volume 挂载点落成 root:root，
                 # 镜像默认用户 rocketmq(uid=3000) 写 store/lock 被拒 → 以 root 运行绕过
     depends_on:
       rmqnamesrv: {condition: service_healthy}
-    command: sh mqbroker -n rmqnamesrv:9876 -c /home/rocketmq/broker.conf --enable-proxy
+    command: sh mqbroker -n rmqnamesrv:9876 -c /home/rocketmq/broker.conf
     restart: "no"
-    ports: ["10909:10909", "10911:10911", "8081:8081"]
+    ports: ["10909:10909", "10911:10911"]
     volumes:
-      - rmq_broker_logs:/home/rocketmq/logs
+      - rmq_broker_logs:/root/logs
       - rmq_broker_store:/home/rocketmq/store
       - ./deploy/rocketmq/broker.conf:/home/rocketmq/broker.conf:ro
     healthcheck:
-      # 判据必须是「已在 namesrv 注册」：rocketmq-init 用 -c 经 namesrv 解析集群，注册前调用
-      # 会报 clusterName not exists。注意 `mqadmin clusterList` 在集群为空时也退出 0（只打表头），
-      # 只看退出码等于没判，必须 grep 集群名。首次注册由 BrokerController 的定时任务完成
+      # 判据必须是「已在 namesrv 注册」：rocketmq-init 与 rmqproxy 均经 namesrv 解析集群，
+      # 注册前调用会报 clusterName not exists。注意 `mqadmin clusterList` 在集群为空时也退出 0
+      # （只打表头），只看退出码等于没判，必须 grep 集群名。首次注册由 BrokerController 的定时任务完成
       # （硬编码 10s 初始延迟，实测启动后 11–13s 才可见），这一步天然要等。
       test: ["CMD-SHELL", "sh mqadmin clusterList -n rmqnamesrv:9876 2>/dev/null | grep -q DefaultCluster || exit 1"]
       interval: 2s
       timeout: 10s
       retries: 60
-  # 5.x gRPC POP(SimpleConsumer) 入口由 broker 内嵌 proxy 提供（--enable-proxy，:8081）
+
+  # 5.x gRPC POP(SimpleConsumer) 入口由独立 rmqproxy（Cluster Mode，:8081）提供，
+  # 避开 mqbroker --enable-proxy（Local Mode）续租回传旧 startOffset 的上游缺陷。
+  rmqproxy:
+    image: apache/rocketmq:5.5.0
+    user: root  # 同 rmqbroker：JVM user.home=/root，日志落 /root/logs
+    depends_on:
+      rmqbroker: {condition: service_healthy}
+    environment:
+      NAMESRV_ADDR: rmqnamesrv:9876
+    command: sh mqproxy -n rmqnamesrv:9876
+    restart: "no"
+    ports: ["8081:8081"]
+    volumes: [rmq_proxy_logs:/root/logs]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/localhost/8081' || exit 1"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
 
   # 一次性初始化：业务 topic、DELAY retry topic、订阅组、六个 %DLQ% 死信 topic。
-  # local mode 的 gRPC 消费者不会自动建组，DLQ 消费者启动时一次订阅全部死信 topic。
+  # gRPC 生产者/消费者启动时校验路由且不会自动建组，DLQ 消费者启动时一次订阅全部死信 topic。
   rocketmq-init:
     image: apache/rocketmq:5.5.0
-    user: root  # mqadmin 会在 /home/rocketmq/logs 写日志
-    # broker.conf 通告 127.0.0.1:10911，init 从 namesrv 解析到的 master 地址就是它，
-    # 共享 broker 网络命名空间才能连上。
-    network_mode: "service:rmqbroker"
+    user: root  # mqadmin 会在容器内 ${user.home}/logs (/root/logs) 写日志
     depends_on:
       rmqbroker: {condition: service_healthy}
     entrypoint: ["/bin/sh", "/etc/rocketmq/init.sh"]
@@ -199,3 +214,4 @@ volumes:
   rmq_namesrv_logs:
   rmq_broker_logs:
   rmq_broker_store:
+  rmq_proxy_logs:

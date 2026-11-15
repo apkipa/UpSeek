@@ -17,7 +17,6 @@ const (
 	gapMax               = 20   // D_max: fragments closer than this belong to one hit
 	decayScale           = 8.0  // D_0
 	fieldDecayScale      = 64.0 // Gentle proximity scale for short structured fields (no gapMax cutoff)
-	multiValueAlpha      = 0.95 // Secondary-fragment factor across '\x00'-joined multi-value fields (tags)
 	splitAlpha           = 0.8  // α for a fragment split out of one query term
 	DefaultCandidateDocs = 300  // Unconfigured search.subtitle.candidates BM25 coarse-recall cap
 	minScore             = 0.05
@@ -516,24 +515,9 @@ func ScoreField(terms []string, normText string, idf IDFFunc) float64 {
 		for i, f := range frags {
 			byTerm[f.Term] = append(byTerm[f.Term], i)
 		}
-		bestTermScore := 0.0
-		bestTerm := -1
-		termScores := make(map[int]float64, len(byTerm))
-		for term, idxs := range byTerm {
-			s := maxTermIntervalSum(frags, idxs, eff)
-			termScores[term] = s
-			if s > bestTermScore {
-				bestTermScore = s
-				bestTerm = term
-			}
-		}
 		num := 0.0
-		for term, s := range termScores {
-			if term == bestTerm {
-				num += s
-			} else {
-				num += s * multiValueAlpha
-			}
+		for _, idxs := range byTerm {
+			num += maxTermIntervalSum(frags, idxs, eff)
 		}
 		score := num / denom
 		if score > 1 {

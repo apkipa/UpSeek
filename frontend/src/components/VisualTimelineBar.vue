@@ -54,7 +54,7 @@ function selectBin(bin: TimelineBin) {
         <span v-if="activeBin.hitCount > 1" class="text-muted-foreground"> · {{ activeBin.hitCount }} 处</span>
       </div>
 
-      <div class="grid h-full w-full grid-cols-[repeat(96,minmax(0,1fr))] items-end gap-px">
+      <div class="grid h-full w-full grid-cols-[repeat(96,minmax(0,1fr))] items-end gap-px max-[560px]:gap-0">
         <template v-for="bin in model.bins" :key="bin.index">
           <button
             v-if="bin.hitCount > 0"

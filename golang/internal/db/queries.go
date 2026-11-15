@@ -11,3 +11,10 @@ const VideoJoin = " FROM video_item v JOIN creator c ON c.id = v.creator_id"
 // it so a half-ingested row still shows up; search paths use VideoJoin because a
 // result there always needs a creator name.
 const VideoJoinLeft = " FROM video_item v LEFT JOIN creator c ON c.id = v.creator_id"
+
+// LatestTaskStatusExpr resolves the single representative task status for row v,
+// prioritizing active/failed/cancelled states across each task_type's newest row.
+const LatestTaskStatusExpr = `COALESCE((SELECT t.status FROM video_task t
+		WHERE t.video_item_id = v.id
+		  AND t.id = (SELECT MAX(t2.id) FROM video_task t2 WHERE t2.video_item_id = t.video_item_id AND t2.task_type = t.task_type)
+		ORDER BY FIELD(t.status, 'RUNNING', 'PENDING', 'WAITING', 'FAILED', 'CANCELLED', 'DONE'), t.id DESC LIMIT 1), '')`

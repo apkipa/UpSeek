@@ -175,9 +175,12 @@ export interface SubtitleVideo {
   video_item_id: number
   creator_id?: number
   title: string
+  part_title?: string
+  ingest_mode?: string
   creator_name: string
   platform: string
   duration_sec: number
+  pub_time?: string | null
   cover_hash: string
   source_url: string
   media_status: TrackStatus
@@ -196,9 +199,12 @@ export interface VisualVideo {
   video_item_id: number
   creator_id?: number
   title: string
+  part_title?: string
+  ingest_mode?: string
   creator_name: string
   platform: string
   duration_sec: number
+  pub_time?: string | null
   cover_hash: string
   source_url: string
   media_status: TrackStatus
@@ -225,6 +231,13 @@ export interface AllVideoItem {
   pub_time?: string | null
   source_url: string
   media_status: TrackStatus
+  cc_status?: TrackStatus
+  asr_status?: TrackStatus
+  visual_status?: TrackStatus
+  visual_state?: string
+  summary_status?: TrackStatus
+  norm_version?: number
+  task_status?: string
   matched_meta: boolean
   hit_count: number
   hits?: SubtitleHit[]

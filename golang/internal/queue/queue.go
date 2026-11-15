@@ -290,3 +290,19 @@ func (p *RocketPublisher) send(ctx context.Context, topic, tag string, body any,
 }
 
 func (p *RocketPublisher) Close() error { return p.producer.GracefulStop() }
+
+// RenewMessageLease extends mv's invisible duration while preserving the
+// previous receipt handle if the RPC fails or returns an empty handle
+// (rocketmq-clients/golang/v5 overwrites mv.ReceiptHandle = "" when resp != nil && err != nil).
+func RenewMessageLease(c rmq.SimpleConsumer, mv *rmq.MessageView, d time.Duration) error {
+	if mv == nil {
+		return fmt.Errorf("renew lease: nil message view")
+	}
+	prev := mv.GetReceiptHandle()
+	err := c.ChangeInvisibleDuration(mv, d)
+	if err != nil || mv.GetReceiptHandle() == "" {
+		mv.ReceiptHandle = prev
+		return err
+	}
+	return nil
+}

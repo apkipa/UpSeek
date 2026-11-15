@@ -19,7 +19,6 @@ import (
 	"upseek/internal/orchestrator"
 	"upseek/internal/providers"
 	"upseek/internal/search"
-	"upseek/internal/tasks"
 )
 
 type creatorView struct {
@@ -90,10 +89,7 @@ const videoColumns = `v.id, v.creator_id, COALESCE(c.name, ''), COALESCE(c.platf
 	v.cover_hash, v.video_hash IS NOT NULL, v.source_url,
 	v.media_status, v.cc_status, v.asr_status, v.visual_status, v.summary_status,
 	v.norm_version, v.visual_model, v.created_at, v.updated_at,
-	COALESCE((SELECT t.status FROM video_task t
-		WHERE t.video_item_id = v.id
-		  AND t.id = (SELECT MAX(t2.id) FROM video_task t2 WHERE t2.video_item_id = t.video_item_id AND t2.task_type = t.task_type)
-		ORDER BY FIELD(t.status, 'RUNNING', 'PENDING', 'WAITING', 'FAILED', 'CANCELLED', 'DONE'), t.id DESC LIMIT 1), '')`
+	` + db.LatestTaskStatusExpr
 
 func (s *Server) listCreators(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -131,7 +127,11 @@ func (s *Server) listCreators(c *gin.Context) {
 		return
 	}
 
-	if q != "" && s.search != nil {
+	if q != "" {
+		if s.search == nil {
+			fail(c, http.StatusServiceUnavailable, "search_unavailable")
+			return
+		}
 		matched, total, serr := s.search.SearchCreators(ctx, q, platform, page, size)
 		if serr != nil {
 			fail(c, http.StatusInternalServerError, "search_error")
@@ -171,20 +171,12 @@ func (s *Server) listCreators(c *gin.Context) {
 	}
 
 	var (
-		clauses []string
-		args    []any
+		where string
+		args  []any
 	)
-	if q != "" {
-		clauses = append(clauses, "(c.name LIKE ? OR c.platform_uid LIKE ?)")
-		args = append(args, "%"+q+"%", "%"+q+"%")
-	}
 	if platform != "" {
-		clauses = append(clauses, "c.platform = ?")
+		where = " WHERE c.platform = ?"
 		args = append(args, platform)
-	}
-	where := ""
-	if len(clauses) > 0 {
-		where = " WHERE " + strings.Join(clauses, " AND ")
 	}
 
 	var total int
@@ -205,10 +197,8 @@ func (s *Server) listCreators(c *gin.Context) {
 	offset := (page - 1) * size
 
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_hash, c.space_url, COUNT(v.id) "+
-			"FROM creator c LEFT JOIN video_item v ON v.creator_id = c.id "+where+
-			" GROUP BY c.id "+
-			"ORDER BY c.id DESC LIMIT ? OFFSET ?",
+		"SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_hash, c.space_url "+
+			"FROM creator c"+where+" ORDER BY c.id DESC LIMIT ? OFFSET ?",
 		append(args, size, offset)...)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
@@ -222,7 +212,7 @@ func (s *Server) listCreators(c *gin.Context) {
 			v          creatorView
 			avatarHash []byte
 		)
-		if err := rows.Scan(&v.ID, &v.Platform, &v.PlatformUID, &v.Name, &avatarHash, &v.SpaceURL, &v.VideoCount); err != nil {
+		if err := rows.Scan(&v.ID, &v.Platform, &v.PlatformUID, &v.Name, &avatarHash, &v.SpaceURL); err != nil {
 			fail(c, http.StatusInternalServerError, "db_error")
 			return
 		}
@@ -232,6 +222,38 @@ func (s *Server) listCreators(c *gin.Context) {
 	if err := rows.Err(); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
+	}
+	if len(items) > 0 {
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(items)), ",")
+		countArgs := make([]any, len(items))
+		for i, it := range items {
+			countArgs[i] = it.ID
+		}
+		countRows, err := s.db.QueryContext(ctx,
+			"SELECT creator_id, COUNT(*) FROM video_item WHERE creator_id IN ("+ph+") GROUP BY creator_id",
+			countArgs...)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, "db_error")
+			return
+		}
+		defer func() { _ = countRows.Close() }()
+		counts := make(map[uint64]int, len(items))
+		for countRows.Next() {
+			var cid uint64
+			var cnt int
+			if err := countRows.Scan(&cid, &cnt); err != nil {
+				fail(c, http.StatusInternalServerError, "db_error")
+				return
+			}
+			counts[cid] = cnt
+		}
+		if err := countRows.Err(); err != nil {
+			fail(c, http.StatusInternalServerError, "db_error")
+			return
+		}
+		for i := range items {
+			items[i].VideoCount = counts[items[i].ID]
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"items":       items,
@@ -419,7 +441,9 @@ func (s *Server) listVideos(c *gin.Context) {
 	case "title":
 		order = "v.title ASC, v.id DESC"
 	case "published":
-		order = "v.pub_time IS NULL, v.pub_time DESC, v.id DESC"
+		// MySQL sorts NULL as lowest, so DESC places NULL pub_time last while
+		// keeping idx_pub_time / idx_creator_pub directly usable without filesort.
+		order = "v.pub_time DESC, v.id DESC"
 	}
 
 	rows, err := s.db.QueryContext(ctx,
@@ -657,16 +681,7 @@ func (s *Server) loadVideoTags(ctx context.Context, v *videoView) error {
 // computeVisualState returns READY, EMPTY, PENDING, or OUTDATED depending on
 // whether the item's visual_model still matches the active space (§2.3).
 func computeVisualState(ctx context.Context, cfg *db.SysConfig, visualStatus, visualModel, activeSpace string, activeOK bool) string {
-	if visualStatus != tasks.TrackReady {
-		if visualStatus == "" {
-			return tasks.TrackPending
-		}
-		return visualStatus
-	}
-	if !activeOK || visualModel == "" || visualModel != activeSpace || !providers.HasSpace(ctx, cfg, visualModel) {
-		return "OUTDATED"
-	}
-	return tasks.TrackReady
+	return providers.ResolveVisualState(ctx, cfg, visualStatus, visualModel, activeSpace, activeOK)
 }
 
 type rowScanner interface {

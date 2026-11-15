@@ -62,10 +62,13 @@ type VideoResult struct {
 	VideoItemID uint64    `json:"video_item_id"`
 	CreatorID   uint64    `json:"creator_id"`
 	Title       string    `json:"title"`
+	PartTitle   string    `json:"part_title"`
+	IngestMode  string    `json:"ingest_mode"`
 	CreatorName string    `json:"creator_name"`
 	Platform    string    `json:"platform"`
 	CoverHash   string    `json:"cover_hash"`
 	DurationSec uint32    `json:"duration_sec"`
+	PubTime     *string   `json:"pub_time,omitempty"`
 	SourceURL   string    `json:"source_url"`
 	MediaStatus string    `json:"media_status"`
 	Score       float64   `json:"score"`
@@ -121,10 +124,13 @@ type videoRow struct {
 	id          uint64
 	creatorID   uint64
 	title       string
+	partTitle   string
+	ingestMode  string
 	coverHash   string
 	creator     string
 	platform    string
 	durationSec uint32
+	pubTime     *string
 	sourceURL   string
 	ccStatus    string
 	ccHash      string
@@ -207,10 +213,13 @@ func (s *Service) attachMeta(ctx context.Context, groups []subtitleGroup) ([]Vid
 				VideoItemID: g.VideoItemID,
 				CreatorID:   v.creatorID,
 				Title:       v.title,
+				PartTitle:   v.partTitle,
+				IngestMode:  v.ingestMode,
 				CreatorName: v.creator,
 				Platform:    v.platform,
 				CoverHash:   v.coverHash,
 				DurationSec: v.durationSec,
+				PubTime:     v.pubTime,
 				SourceURL:   v.sourceURL,
 				MediaStatus: v.mediaStatus,
 				Score:       g.Score,
@@ -457,12 +466,13 @@ func termQuery(field, value string) query.Query {
 // the index exists to avoid.
 const (
 	maxMetaIDs      = 20000
-	metaSchemaDocID = "_schema:meta_v3"
+	metaSchemaDocID = "_schema:meta_v4"
 )
 
 // IndexMeta writes the recall-only document for one video, covering title,
-// partTitle, tags, canonical sourceURL, and offline platform ID tokens (e.g.
-// both BV and av forms on Bilibili, 11-char video_id on YouTube).
+// partTitle, tags, and offline platform ID tokens (e.g. BV?p=N, BV/av on
+// Bilibili, 11-char video_id on YouTube; falling back to sourceURL only when
+// no extractor tokens exist so domain boilerplate never causes false matches).
 func (s *Service) IndexMeta(videoID uint64, title, partTitle, sourceURL string, tags []string, m Meta) error {
 	tokens := s.extractors.SearchTokens(sourceURL)
 	parts := make([]string, 0, 3+len(tags)+len(tokens))
@@ -483,16 +493,20 @@ func (s *Service) IndexMeta(videoID uint64, title, partTitle, sourceURL string, 
 	for _, tag := range tags {
 		add(tag)
 	}
-	add(sourceURL)
-	for _, tok := range tokens {
-		add(tok)
+	if len(tokens) > 0 {
+		for _, tok := range tokens {
+			add(tok)
+		}
+	} else {
+		add(sourceURL)
 	}
 	return UpsertMeta(s.idx, videoID, parts, m)
 }
 
 // SplitMetaTerms splits a catalog search query into normalized terms for
 // RecallMeta, canonicalizing pasted platform URLs (stripping tracking query
-// strings and converting av URLs to BV tokens) before applying maxQueryRunes.
+// strings and converting av/page URLs to canonical ID tokens) before applying
+// maxQueryRunes.
 func (s *Service) SplitMetaTerms(rawQuery string) []string {
 	raw := strings.Fields(rawQuery)
 	out := make([]string, 0, len(raw))
@@ -503,14 +517,8 @@ func (s *Service) SplitMetaTerms(rawQuery string) []string {
 		}
 		candidate := field
 		if s.extractors != nil && extractor.IsHTTPURL(field) {
-			if ext := s.extractors.For(field); ext != nil {
-				if ids, err := ext.Analyze(field); err == nil {
-					if ids.PageNo > 1 && ids.CanonicalURL != "" {
-						candidate = ids.CanonicalURL
-					} else if tokens := ext.SearchTokens(field); len(tokens) > 0 {
-						candidate = tokens[0]
-					}
-				}
+			if tokens := s.extractors.SearchTokens(field); len(tokens) > 0 {
+				candidate = tokens[0]
 			}
 		}
 		term := Normalize(candidate)

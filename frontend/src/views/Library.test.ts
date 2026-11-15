@@ -164,6 +164,8 @@ describe('Library Browse <-> Search workspace & heterogeneous mixed stream', () 
     expect(findTab('创作者').text()).toContain('1')
     expect(wrapper.text()).toContain('达芬奇调色报错排查')
     expect(wrapper.text()).toContain('12 个归档视频')
+    expect(wrapper.find('[data-slot="video-cover"]').exists()).toBe(true)
+    expect(wrapper.find('[data-slot="video-cover"]').text()).toContain('封面待生成')
 
     // 4. Switch to [台词]: lazily runs subtitle search ONLY; visual still untouched.
     await findTab('台词').trigger('click')
@@ -171,11 +173,15 @@ describe('Library Browse <-> Search workspace & heterogeneous mixed stream', () 
     expect(router.currentRoute.value.query).toEqual({ mode: 'subtitle', q: '影视飓风' })
     expect(subtitleSpy).toHaveBeenCalledTimes(1)
     expect(visualSpy).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-slot="video-cover"]').exists()).toBe(true)
+    expect(wrapper.find('[data-slot="video-cover"]').text()).toContain('封面待生成')
 
-    // 5. Switch to [画面帧]: lazily triggers visual embedding search and renders heatmap.
+    // 5. Switch to [画面帧]: lazily triggers visual embedding search, renders unified cover slot + heatmap.
     await findTab('画面帧').trigger('click')
     await flushPromises()
     expect(visualSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-slot="video-cover"]').exists()).toBe(true)
+    expect(wrapper.find('[data-slot="video-cover"]').text()).toContain('封面待生成')
     expect(wrapper.find('[aria-label="画面命中时间轴热力条"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('命中明细 (1)')
 

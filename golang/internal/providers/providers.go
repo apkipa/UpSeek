@@ -14,6 +14,7 @@ import (
 	"upseek/internal/db"
 	"upseek/internal/infer"
 	"upseek/internal/queue"
+	"upseek/internal/tasks"
 )
 
 // sys_config keys and driver names from DESIGN_v2 2.3.
@@ -172,6 +173,21 @@ func HasSpace(ctx context.Context, store *db.SysConfig, space string) bool {
 	}
 	_, ok := cfg.Models[space]
 	return ok
+}
+
+// ResolveVisualState returns READY, EMPTY, PENDING, or OUTDATED depending on
+// whether the item's visual_model still matches the active space (DESIGN_v2 §2.3).
+func ResolveVisualState(ctx context.Context, store *db.SysConfig, visualStatus, visualModel, activeSpace string, activeOK bool) string {
+	if visualStatus != tasks.TrackReady {
+		if visualStatus == "" {
+			return tasks.TrackPending
+		}
+		return visualStatus
+	}
+	if !activeOK || visualModel == "" || visualModel != activeSpace || !HasSpace(ctx, store, visualModel) {
+		return "OUTDATED"
+	}
+	return tasks.TrackReady
 }
 
 // LoadASR resolves the active transcription client. Phase one implements the

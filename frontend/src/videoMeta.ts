@@ -28,12 +28,25 @@ function isReady(status: TrackStatus | undefined): boolean {
   return status === 'READY'
 }
 
-export function isCancelledVideo(v: Video): boolean {
+export interface VideoBadgeInput {
+  media_status: TrackStatus
+  cc_status?: TrackStatus
+  asr_status?: TrackStatus
+  visual_status?: TrackStatus
+  visual_state?: string
+  summary_status?: TrackStatus
+  norm_version?: number
+  task_status?: string
+}
+
+export function isCancelledVideo(v: Pick<Video, 'media_status' | 'task_status'>): boolean {
   return v.media_status !== 'READY' && v.task_status === 'CANCELLED'
 }
 
-export function videoBadges(v: Video): BadgeView[] {
-  if (isCancelledVideo(v)) return [{ text: '已取消', cls: 'na', icon: Ban }]
+export function videoBadges(v: VideoBadgeInput): BadgeView[] {
+  if (v.media_status !== 'READY' && v.task_status === 'CANCELLED') {
+    return [{ text: '已取消', cls: 'na', icon: Ban }]
+  }
   const out: BadgeView[] = []
   const state = (v.task_status || '').toUpperCase()
   if (state === 'PENDING' || state === 'RUNNING' || state === 'WAITING') {
@@ -46,11 +59,16 @@ export function videoBadges(v: Video): BadgeView[] {
   out.push(
     trackBadge('CC', isReady(v.cc_status), Captions),
     trackBadge('ASR', isReady(v.asr_status), AudioLines),
-    trackBadge('台词索引', hasSubtitle && v.norm_version > 0, TextSearch),
+    trackBadge('台词索引', hasSubtitle && (v.norm_version ?? 0) > 0, TextSearch),
     trackBadge('画面索引', isReady(v.visual_status), ScanSearch, visualTone),
     trackBadge('AI 导读', isReady(v.summary_status), Sparkles),
   )
   return out
+}
+
+export function subtitleTrackLabel(track: string, spk?: string): string {
+  const name = track === 'asr' ? 'ASR' : 'CC'
+  return spk ? name + ' · ' + spk : name
 }
 
 export interface HighlightParts {

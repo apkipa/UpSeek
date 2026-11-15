@@ -28,12 +28,14 @@ from transformers.image_utils import SizeDict
 from sentence_transformers import SentenceTransformer
 
 from .common import GpuMon, acquire_with_cancel, check_cancel, vram_used_mib
+from .models import VISUAL_MODEL_ID, VISUAL_MODEL_REVISION
 
 # fla (flash-linear-attention) is installed and automatically activates Triton
 # chunk_gated_delta_rule + FusedRMSNormGated; silence the causal_conv1d check warning
 _qwen35_mod.is_fast_path_available = _qwen35_mod.is_flash_linear_attention_available()
 
-MODEL_ID = "tencent/WeMM-Embedding-2B"
+MODEL_ID = VISUAL_MODEL_ID
+MODEL_REVISION = VISUAL_MODEL_REVISION
 MRL_DIMS = (64, 128, 256, 512, 1024, 2048)
 
 
@@ -158,14 +160,22 @@ def _silu_mul_2d_kernel(
 class VisualEngine:
     """Stateful WeMM engine: template/grid caches + fused forward. Serialize via `lock`."""
 
-    def __init__(self, model_id=MODEL_ID, device="cuda"):
+    def __init__(self, model_id=MODEL_ID, device="cuda", revision=None):
+        if revision is None and model_id == MODEL_ID:
+            revision = MODEL_REVISION
         self.model_id = model_id
         self.device = device
         self._lock = threading.Lock()
         t0 = time.time()
         vram_before = vram_used_mib()
 
-        self.model = SentenceTransformer(model_id, trust_remote_code=True, device=device, local_files_only=True)
+        self.model = SentenceTransformer(
+            model_id,
+            revision=revision,
+            trust_remote_code=True,
+            device=device,
+            local_files_only=True,
+        )
         self.model[0].model.lm_head = None
 
         _m0 = self._m0 = self.model[0]
@@ -404,7 +414,7 @@ class VisualEngine:
         """Text-only items: canonical SentenceTransformer encode (still runs the
         fused/patched layers), then MRL truncate + renormalize.
         Returns (vecs, prompt_tokens)."""
-        n_tok = int(self.model.tokenize(texts)["attention_mask"].sum().item())
+        n_tok = int(self.model.preprocess(texts)["attention_mask"].sum().item())
         emb = self.model.encode(texts, normalize_embeddings=True)
         emb = np.asarray(emb, dtype=np.float32)[:, :dim]
         emb = emb / np.linalg.norm(emb, axis=1, keepdims=True)

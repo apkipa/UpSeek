@@ -1,28 +1,19 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue"
+import { computed } from "vue"
 import { fmtSeconds, type AllVideoItem, type SubtitleHit } from "../api"
-import { fmtDay } from "../dates"
-import { highlightParts, ingestModeIcon, ingestModeText } from "../videoMeta"
+import { highlightParts, subtitleTrackLabel, videoBadges } from "../videoMeta"
 import { Badge } from "./ui/badge"
-import { Card } from "./ui/card"
-import VideoCover from "./VideoCover.vue"
-import {
-  AudioLines,
-  CalendarDays,
-  Captions,
-  Clock3,
-  ExternalLink,
-  Film,
-  Gauge,
-  UserRound,
-} from "@lucide/vue"
+import VideoCardShell from "./VideoCardShell.vue"
+import { AudioLines, Captions, ExternalLink } from "@lucide/vue"
 
 const props = withDefaults(defineProps<{
   video: AllVideoItem
   score: number
   showCreator?: boolean
+  compact?: boolean
 }>(), {
   showCreator: true,
+  compact: false,
 })
 
 const emit = defineEmits<{
@@ -30,14 +21,6 @@ const emit = defineEmits<{
   openCreator: [id: number]
   moreSubtitles: [id: number]
 }>()
-
-const coverFailed = ref(false)
-watch(
-  () => props.video.cover_hash,
-  () => {
-    coverFailed.value = false
-  },
-)
 
 const renderedHits = computed(() =>
   (props.video.hits ?? []).map((h: SubtitleHit) => ({
@@ -55,89 +38,37 @@ function jumpTo(url: string | undefined) {
   }
   emit("open", props.video.video_item_id)
 }
-
-function trackLabel(t: string, spk?: string): string {
-  const name = t === "asr" ? "ASR" : "CC"
-  return spk ? name + " · " + spk : name
-}
 </script>
 
 <template>
-  <Card as="li" class="grid gap-3 px-4 py-3.5">
-    <div class="flex items-start gap-3.5 max-[560px]:flex-col">
-      <button
-        type="button"
-        class="h-[72px] w-[128px] flex-none cursor-pointer overflow-hidden rounded-[8px] border border-border bg-[color:var(--cover-bg)] p-0 transition-opacity hover:opacity-90 focus-visible:ring-[2px] focus-visible:ring-brand-soft outline-none max-[560px]:h-[90px] max-[560px]:w-full"
-        :aria-label="'打开视频：' + video.title"
-        @click="emit('open', video.video_item_id)"
+  <VideoCardShell
+    :video-id="video.video_item_id"
+    :title="video.title"
+    :part-title="video.part_title"
+    :cover-hash="video.cover_hash"
+    :creator-id="video.creator_id"
+    :creator-name="video.creator_name"
+    :ingest-mode="video.ingest_mode"
+    :duration-sec="video.duration_sec"
+    :pub-time="video.pub_time"
+    :score="score"
+    :show-creator="showCreator"
+    :compact="compact"
+    @open="emit('open', $event)"
+    @open-creator="emit('openCreator', $event)"
+  >
+    <div class="flex flex-wrap gap-[5px]">
+      <Badge
+        v-for="b in videoBadges(video)"
+        :key="b.text"
+        :variant="b.cls || 'default'"
+        class="px-[7px] py-[2.5px] text-[10.5px]"
       >
-        <VideoCover
-          v-if="video.cover_hash && !coverFailed"
-          :id="video.video_item_id"
-          :hash="video.cover_hash"
-          :alt="video.title"
-          @error="coverFailed = true"
-        />
-        <span
-          v-else
-          class="grid h-full w-full place-content-center justify-items-center gap-1 bg-[radial-gradient(circle_at_50%_30%,var(--accent-soft),transparent_62%)] text-[10px] text-muted-foreground"
-        >
-          <Film :size="18" />
-        </span>
-      </button>
-
-      <div class="grid min-w-0 flex-1 gap-1.5">
-        <div class="flex flex-wrap items-start gap-2">
-          <div class="flex min-w-0 flex-1 flex-wrap items-baseline gap-1.5">
-            <a
-              href="#"
-              class="text-[14.5px] leading-[1.4] font-semibold wrap-anywhere text-foreground hover:text-brand hover:underline"
-              @click.prevent="emit('open', video.video_item_id)"
-            >
-              {{ video.title }}
-            </a>
-            <span
-              v-if="video.part_title && video.part_title !== video.title"
-              class="text-[13px] text-muted-foreground"
-            >
-              · {{ video.part_title }}
-            </span>
-          </div>
-          <Badge variant="brand" class="ml-auto flex-none tabular-nums">
-            <Gauge :size="12" />{{ score.toFixed(3) }}
-          </Badge>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-          <button
-            v-if="showCreator && video.creator_id > 0 && video.creator_name"
-            type="button"
-            class="inline-flex cursor-pointer items-center gap-1 rounded-[4px] border-0 bg-transparent p-0 text-xs text-muted-foreground transition-colors outline-none hover:text-brand hover:underline focus-visible:ring-[2px] focus-visible:ring-brand-soft"
-            @click="emit('openCreator', video.creator_id)"
-          >
-            <UserRound :size="12" class="opacity-75" />{{ video.creator_name }}
-          </button>
-          <span v-else-if="showCreator && video.creator_name" class="inline-flex items-center gap-1">
-            <UserRound :size="12" class="opacity-75" />{{ video.creator_name }}
-          </span>
-          <span class="inline-flex items-center gap-1">
-            <component :is="ingestModeIcon(video.ingest_mode)" :size="12" class="opacity-75" />
-            {{ ingestModeText(video.ingest_mode) }}
-          </span>
-          <span v-if="video.duration_sec" class="inline-flex items-center gap-1 tabular-nums">
-            <Clock3 :size="12" class="opacity-75" />{{ fmtSeconds(video.duration_sec) }}
-          </span>
-          <span v-if="video.pub_time" class="inline-flex items-center gap-1">
-            <CalendarDays :size="12" class="opacity-75" />{{ fmtDay(video.pub_time) }}
-          </span>
-        </div>
-      </div>
+        <component :is="b.icon" :size="12" />{{ b.text }}
+      </Badge>
     </div>
 
-    <div
-      v-if="renderedHits.length"
-      class="grid gap-2 border-t border-border/70 pt-2.5"
-    >
+    <template v-if="renderedHits.length" #footer>
       <div
         v-for="(h, idx) in renderedHits"
         :key="idx"
@@ -154,7 +85,7 @@ function trackLabel(t: string, spk?: string): string {
         <Badge class="flex-none text-[10px]">
           <AudioLines v-if="h.track === 'asr'" :size="11" />
           <Captions v-else :size="11" />
-          {{ trackLabel(h.track, h.spk) }}
+          {{ subtitleTrackLabel(h.track, h.spk) }}
         </Badge>
         <span class="min-w-[180px] flex-1 text-foreground-soft">
           {{ h.hl.before }}<mark class="rounded-[2px] bg-brand/30 px-0.5 text-inherit">{{ h.hl.mark }}</mark>{{ h.hl.after }}
@@ -170,6 +101,6 @@ function trackLabel(t: string, spk?: string): string {
           共命中 {{ video.hit_count }} 处台词，查看全部 →
         </button>
       </div>
-    </div>
-  </Card>
+    </template>
+  </VideoCardShell>
 </template>

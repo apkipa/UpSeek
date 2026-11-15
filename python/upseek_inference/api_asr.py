@@ -27,6 +27,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
+from starlette.requests import ClientDisconnect
 
 from .asr_engine import AsrEngine
 from .common import (
@@ -312,17 +313,26 @@ async def transcribe(request: Request):
     content_type = request.headers.get("content-type", "")
     is_multipart = content_type.lower().startswith("multipart/form-data")
 
+    # Starlette's request.is_disconnected() calls request._receive() directly and
+    # discards non-disconnect ASGI messages, so disconnect_watcher MUST NOT start
+    # until the request body stream has been completely consumed.
     cancel = threading.Event()
-    watcher = asyncio.create_task(disconnect_watcher(request, cancel))
+    watcher: asyncio.Task | None = None
     media_file: tempfile.SpooledTemporaryFile | None = None
     handed_off = False
     try:
-        if is_multipart:
-            media_file, req = await with_cancel(
-                stream_multipart_request(content_type, request.stream(), cancel), cancel)
-            media: object = media_file
-        else:
-            raw_body = await with_cancel(request.body(), cancel)
+        try:
+            if is_multipart:
+                media_file, req = await stream_multipart_request(content_type, request.stream(), cancel)
+                media: object = media_file
+            else:
+                raw_body = await request.body()
+        except ClientDisconnect as e:
+            raise InferenceCancelled() from e
+
+        watcher = asyncio.create_task(disconnect_watcher(request, cancel))
+
+        if not is_multipart:
             if len(raw_body) > MAX_FIELD_BYTES:
                 raise HTTPException(413, "JSON request body too large")
             try:
@@ -351,6 +361,7 @@ async def transcribe(request: Request):
             with contextlib.suppress(Exception):
                 media_file.close()
         cancel.set()
-        watcher.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await watcher
+        if watcher is not None:
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher

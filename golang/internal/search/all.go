@@ -14,18 +14,15 @@ import (
 	"upseek/internal/cas"
 	"upseek/internal/db"
 	"upseek/internal/extractor"
+	"upseek/internal/providers"
 )
 
 const (
 	KindCreator = "creator"
 	KindVideo   = "video"
 
-	creatorMixedFloor = 0.50
-	creatorMultExact  = 1.40
-	creatorMultPrefix = 1.25
-	creatorMultSub    = 1.05
-
 	weightID          = 1.50
+	weightCreator     = 1.40
 	weightTitle       = 1.15
 	weightSubtitle    = 1.00
 	weightTags        = 0.85
@@ -58,21 +55,28 @@ type CreatorItem struct {
 }
 
 type AllVideoItem struct {
-	VideoItemID uint64    `json:"video_item_id"`
-	CreatorID   uint64    `json:"creator_id"`
-	CreatorName string    `json:"creator_name"`
-	Platform    string    `json:"platform"`
-	IngestMode  string    `json:"ingest_mode"`
-	Title       string    `json:"title"`
-	PartTitle   string    `json:"part_title"`
-	CoverHash   string    `json:"cover_hash"`
-	DurationSec uint32    `json:"duration_sec"`
-	PubTime     *string   `json:"pub_time,omitempty"`
-	SourceURL   string    `json:"source_url"`
-	MediaStatus string    `json:"media_status"`
-	MatchedMeta bool      `json:"matched_meta"`
-	HitCount    int       `json:"hit_count"`
-	Hits        []HitView `json:"hits,omitempty"`
+	VideoItemID   uint64    `json:"video_item_id"`
+	CreatorID     uint64    `json:"creator_id"`
+	CreatorName   string    `json:"creator_name"`
+	Platform      string    `json:"platform"`
+	IngestMode    string    `json:"ingest_mode"`
+	Title         string    `json:"title"`
+	PartTitle     string    `json:"part_title"`
+	CoverHash     string    `json:"cover_hash"`
+	DurationSec   uint32    `json:"duration_sec"`
+	PubTime       *string   `json:"pub_time,omitempty"`
+	SourceURL     string    `json:"source_url"`
+	MediaStatus   string    `json:"media_status"`
+	CCStatus      string    `json:"cc_status"`
+	ASRStatus     string    `json:"asr_status"`
+	VisualStatus  string    `json:"visual_status"`
+	VisualState   string    `json:"visual_state"`
+	SummaryStatus string    `json:"summary_status"`
+	NormVersion   uint32    `json:"norm_version"`
+	TaskStatus    string    `json:"task_status"`
+	MatchedMeta   bool      `json:"matched_meta"`
+	HitCount      int       `json:"hit_count"`
+	Hits          []HitView `json:"hits,omitempty"`
 }
 
 type AllItem struct {
@@ -106,55 +110,14 @@ type cachedAllPayload struct {
 
 // ScoreCreatorMatch evaluates a creator's own name and platform_uid against the
 // query without leaking video attributes. raw in [0, 1] is the F1 harmonic mean
-// of query coverage R_q and entity rune specificity P_e (preventing generic
-// short words from inflating long channel names), tier is 3=exact, 2=prefix,
-// 1=substring/partial, 0=none, and mixedScore is >0 only when raw >= 0.50.
-func ScoreCreatorMatch(terms []string, rawQuery, name, uid string, idf IDFFunc) (raw float64, tier int, mixedScore float64) {
-	normQuery := Normalize(rawQuery)
-	normName := Normalize(name)
-	normUID := Normalize(uid)
-	rawLower := strings.ToLower(strings.TrimSpace(rawQuery))
-	uidLower := strings.ToLower(strings.TrimSpace(uid))
-
-	sName := entityMatchQuality(terms, normName, idf)
-	sUID := entityMatchQuality(terms, normUID, idf)
+// of query coverage R_q and unweighted entity rune specificity P_e; score
+// scales raw by weightCreator (1.40) without tier jumps, prefix bias, script
+// character weights, or hard drop cutoffs.
+func ScoreCreatorMatch(terms []string, name, uid string, idf IDFFunc) (raw float64, score float64) {
+	sName := entityMatchQuality(terms, Normalize(name), idf)
+	sUID := entityMatchQuality(terms, Normalize(uid), idf)
 	raw = math.Max(sName, sUID)
-
-	switch {
-	case (normQuery != "" && normName != "" && normName == normQuery) ||
-		(uidLower != "" && rawLower == uidLower) ||
-		(normQuery != "" && normUID != "" && normUID == normQuery):
-		raw = 1.0
-		tier = 3
-	case (normQuery != "" && normName != "" && strings.HasPrefix(normName, normQuery)) ||
-		(rawLower != "" && uidLower != "" && strings.HasPrefix(uidLower, rawLower)):
-		if raw <= 0 {
-			raw = runeRatioF1(rawLower, uidLower)
-		}
-		tier = 2
-	case (normQuery != "" && normName != "" && strings.Contains(normName, normQuery)) ||
-		(rawLower != "" && uidLower != "" && strings.Contains(uidLower, rawLower)):
-		if raw <= 0 {
-			raw = runeRatioF1(rawLower, uidLower)
-		}
-		tier = 1
-	case raw > 0:
-		tier = 1
-	default:
-		return 0, 0, 0
-	}
-
-	if raw >= creatorMixedFloor {
-		mult := creatorMultSub
-		switch tier {
-		case 3:
-			mult = creatorMultExact
-		case 2:
-			mult = creatorMultPrefix
-		}
-		mixedScore = raw * mult
-	}
-	return raw, tier, mixedScore
+	return raw, weightCreator * raw
 }
 
 func entityMatchQuality(terms []string, normTarget string, idf IDFFunc) float64 {
@@ -167,6 +130,16 @@ func entityMatchQuality(terms []string, normTarget string, idf IDFFunc) float64 
 	if len(frags) == 0 {
 		return 0
 	}
+	targetLen := 0
+	for _, r := range targetRunes {
+		if r != ' ' {
+			targetLen++
+		}
+	}
+	if targetLen == 0 {
+		return 0
+	}
+
 	docCovered := make([]bool, len(targetRunes))
 	type qPos struct {
 		term int
@@ -175,10 +148,10 @@ func entityMatchQuality(terms []string, normTarget string, idf IDFFunc) float64 
 	qCovered := make(map[qPos]struct{}, 16)
 	for _, f := range frags {
 		for k := 0; k < f.Len; k++ {
-			if f.Pos+k < len(docCovered) {
+			if f.Pos+k < len(docCovered) && targetRunes[f.Pos+k] != ' ' {
 				docCovered[f.Pos+k] = true
+				qCovered[qPos{term: f.Term, off: f.TermFrom + k}] = struct{}{}
 			}
-			qCovered[qPos{term: f.Term, off: f.TermFrom + k}] = struct{}{}
 		}
 	}
 	docCnt := 0
@@ -187,40 +160,21 @@ func entityMatchQuality(terms []string, normTarget string, idf IDFFunc) float64 
 			docCnt++
 		}
 	}
-	matched := docCnt
-	if len(qCovered) < matched {
-		matched = len(qCovered)
-	}
-	pe := float64(matched) / float64(len(targetRunes))
-	if pe > 1 {
-		pe = 1
-	}
+	matched := min(docCnt, len(qCovered))
+	pe := math.Min(1, float64(matched)/float64(targetLen))
 	if rq+pe <= 0 {
 		return 0
 	}
 	return 2 * rq * pe / (rq + pe)
 }
 
-func runeRatioF1(q, target string) float64 {
-	qn := float64(len([]rune(q)))
-	tn := float64(len([]rune(target)))
-	if qn <= 0 || tn <= 0 {
-		return 0
-	}
-	pe := math.Min(1, qn/tn)
-	return 2 * pe / (1 + pe)
-}
-
 // FuseVideoScore combines a video's intrinsic field scores via DisjunctionMax
 // with cross-channel synergy (DESIGN_v2 §5.3). Creator names are intentionally
 // excluded so author matches never flood or bias content relevance.
-func FuseVideoScore(exactID, exactPage bool, sTitle, sTags, sSub float64, subHitCount int, fallbackMeta bool) float64 {
+func FuseVideoScore(exactID bool, sTitle, sTags, sSub float64, subHitCount int) float64 {
 	cID := 0.0
 	if exactID {
 		cID = weightID
-		if exactPage {
-			cID += 0.02
-		}
 	}
 	cTitle := weightTitle * sTitle
 	cSub := 0.0
@@ -242,8 +196,8 @@ func FuseVideoScore(exactID, exactPage bool, sTitle, sTags, sSub float64, subHit
 			bestIdx = i
 		}
 	}
-	if bestVal <= 0 && fallbackMeta {
-		return weightTags
+	if bestVal <= 0 {
+		return 0
 	}
 	other := 0.0
 	for i, v := range channels {
@@ -255,10 +209,9 @@ func FuseVideoScore(exactID, exactPage bool, sTitle, sTags, sSub float64, subHit
 }
 
 type rankedCreator struct {
-	item       CreatorItem
-	raw        float64
-	tier       int
-	mixedScore float64
+	item  CreatorItem
+	raw   float64
+	score float64
 }
 
 // SearchCreators matches and ranks creators using Normalize + ScoreCreatorMatch,
@@ -268,7 +221,7 @@ func (s *Service) SearchCreators(ctx context.Context, rawQuery, platform string,
 		size = 20
 	}
 	terms := SplitTerms(rawQuery)
-	if len(terms) == 0 && strings.TrimSpace(rawQuery) == "" {
+	if len(terms) == 0 {
 		return []CreatorItem{}, 0, nil
 	}
 
@@ -284,7 +237,7 @@ func (s *Service) SearchCreators(ctx context.Context, rawQuery, platform string,
 		defer readerCloser()
 	}
 
-	ranked, err := s.rankCreators(ctx, terms, rawQuery, platform, idf)
+	ranked, err := s.rankCreators(ctx, terms, platform, idf)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -314,7 +267,10 @@ func (s *Service) SearchCreators(ctx context.Context, rawQuery, platform string,
 	return out, total, nil
 }
 
-func (s *Service) rankCreators(ctx context.Context, terms []string, rawQuery, platform string, idf IDFFunc) ([]rankedCreator, error) {
+func (s *Service) rankCreators(ctx context.Context, terms []string, platform string, idf IDFFunc) ([]rankedCreator, error) {
+	if len(terms) == 0 {
+		return nil, nil
+	}
 	where := ""
 	var args []any
 	if p := strings.TrimSpace(platform); p != "" {
@@ -322,9 +278,8 @@ func (s *Service) rankCreators(ctx context.Context, terms []string, rawQuery, pl
 		args = append(args, p)
 	}
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_hash, c.space_url, COUNT(v.id) "+
-			"FROM creator c LEFT JOIN video_item v ON v.creator_id = c.id"+where+
-			" GROUP BY c.id",
+		"SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_hash, c.space_url "+
+			"FROM creator c"+where,
 		args...)
 	if err != nil {
 		return nil, fmt.Errorf("query creators: %w", err)
@@ -337,30 +292,57 @@ func (s *Service) rankCreators(ctx context.Context, terms []string, rawQuery, pl
 			c          CreatorItem
 			avatarHash []byte
 		)
-		if err := rows.Scan(&c.ID, &c.Platform, &c.PlatformUID, &c.Name, &avatarHash, &c.SpaceURL, &c.VideoCount); err != nil {
+		if err := rows.Scan(&c.ID, &c.Platform, &c.PlatformUID, &c.Name, &avatarHash, &c.SpaceURL); err != nil {
 			return nil, fmt.Errorf("scan creator: %w", err)
 		}
 		c.AvatarHash = cas.EncodeHex(avatarHash)
-		raw, tier, mixed := ScoreCreatorMatch(terms, rawQuery, c.Name, c.PlatformUID, idf)
-		if tier == 0 {
+		raw, score := ScoreCreatorMatch(terms, c.Name, c.PlatformUID, idf)
+		if score <= 0 {
 			continue
 		}
 		matched = append(matched, rankedCreator{
-			item:       c,
-			raw:        raw,
-			tier:       tier,
-			mixedScore: mixed,
+			item:  c,
+			raw:   raw,
+			score: score,
 		})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate creators: %w", err)
 	}
+	if len(matched) == 0 {
+		return nil, nil
+	}
+
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(matched)), ",")
+	countArgs := make([]any, len(matched))
+	for i, m := range matched {
+		countArgs[i] = m.item.ID
+	}
+	countRows, err := s.db.QueryContext(ctx,
+		"SELECT creator_id, COUNT(*) FROM video_item WHERE creator_id IN ("+ph+") GROUP BY creator_id",
+		countArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("count creator videos: %w", err)
+	}
+	defer func() { _ = countRows.Close() }()
+	counts := make(map[uint64]int, len(matched))
+	for countRows.Next() {
+		var cid uint64
+		var cnt int
+		if err := countRows.Scan(&cid, &cnt); err != nil {
+			return nil, fmt.Errorf("scan creator video count: %w", err)
+		}
+		counts[cid] = cnt
+	}
+	if err := countRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate creator video counts: %w", err)
+	}
+	for i := range matched {
+		matched[i].item.VideoCount = counts[matched[i].item.ID]
+	}
 
 	sort.Slice(matched, func(i, j int) bool {
 		a, b := matched[i], matched[j]
-		if a.tier != b.tier {
-			return a.tier > b.tier
-		}
 		if math.Abs(a.raw-b.raw) > 1e-9 {
 			return a.raw > b.raw
 		}
@@ -410,7 +392,7 @@ func (s *Service) allCacheKey(ctx context.Context, rawQuery string, f Filters) s
 	fraw, _ := json.Marshal(f)
 	fsum := sha256.Sum256(fraw)
 	return fmt.Sprintf(
-		"upseek:search:all:%d:%d:%s:%s",
+		"upseek:search:all:v4:%d:%d:%s:%s",
 		s.candidateDocs(ctx),
 		s.maxHits(ctx),
 		hex.EncodeToString(qsum[:]),
@@ -458,10 +440,9 @@ func (s *Service) scoreMetaChannels(
 	terms, metaTerms []string,
 	hasExtraMetaTerms bool,
 	qTokens map[string]bool,
-	qPageURL string,
 	idf IDFFunc,
-) (exactID, exactPage bool, sTitle, sTags float64) {
-	exactID, exactPage = matchVideoIDHints(s.extractors, row.SourceURL, qTokens, qPageURL)
+) (exactID bool, sTitle, sTags float64) {
+	exactID = matchVideoID(s.extractors, row.SourceURL, qTokens)
 
 	normTitle := Normalize(row.Title)
 	normPart := Normalize(row.PartTitle)
@@ -476,22 +457,25 @@ func (s *Service) scoreMetaChannels(
 		))
 	}
 
-	if len(row.Tags) > 0 {
-		normTags := make([]string, 0, len(row.Tags))
-		for _, tg := range row.Tags {
-			if nt := Normalize(tg); nt != "" {
-				normTags = append(normTags, nt)
-			}
-		}
-		if len(normTags) > 0 {
-			joined := strings.Join(normTags, "\x00")
-			sTags = ScoreField(terms, joined, idf)
-			if hasExtraMetaTerms {
-				sTags = math.Max(sTags, ScoreField(metaTerms, joined, idf))
-			}
+	normTags := make([]string, 0, len(row.Tags)+1)
+	for _, tg := range row.Tags {
+		if nt := Normalize(tg); nt != "" {
+			normTags = append(normTags, nt)
 		}
 	}
-	return exactID, exactPage, sTitle, sTags
+	if row.SourceURL != "" && (s.extractors == nil || len(s.extractors.SearchTokens(row.SourceURL)) == 0) {
+		if nt := Normalize(row.SourceURL); nt != "" {
+			normTags = append(normTags, nt)
+		}
+	}
+	if len(normTags) > 0 {
+		joined := strings.Join(normTags, "\x00")
+		sTags = ScoreField(terms, joined, idf)
+		if hasExtraMetaTerms {
+			sTags = math.Max(sTags, ScoreField(metaTerms, joined, idf))
+		}
+	}
+	return exactID, sTitle, sTags
 }
 
 // RankMetaCandidates orders matched catalog videos by FuseVideoScore's intrinsic
@@ -504,7 +488,7 @@ func (s *Service) RankMetaCandidates(ctx context.Context, rawQuery string, candi
 	terms := SplitTerms(rawQuery)
 	metaTerms := s.SplitMetaTerms(rawQuery)
 	hasExtraMetaTerms := len(metaTerms) > 0 && !slices.Equal(terms, metaTerms)
-	qTokens, qPageURL := extractQueryIDHints(s.extractors, rawQuery)
+	qTokens := extractQueryIDTokens(s.extractors, rawQuery)
 
 	idf := s.idfFunc(ctx, nil)
 	if s.idx != nil {
@@ -520,10 +504,10 @@ func (s *Service) RankMetaCandidates(ctx context.Context, rawQuery string, candi
 	}
 	ranked := make([]scored, len(candidates))
 	for i, c := range candidates {
-		exactID, exactPage, sTitle, sTags := s.scoreMetaChannels(c, terms, metaTerms, hasExtraMetaTerms, qTokens, qPageURL, idf)
+		exactID, sTitle, sTags := s.scoreMetaChannels(c, terms, metaTerms, hasExtraMetaTerms, qTokens, idf)
 		ranked[i] = scored{
 			id:    c.ID,
-			score: FuseVideoScore(exactID, exactPage, sTitle, sTags, 0, 0, true),
+			score: FuseVideoScore(exactID, sTitle, sTags, 0, 0),
 		}
 	}
 	sort.Slice(ranked, func(i, j int) bool {
@@ -553,19 +537,17 @@ func (s *Service) computeAll(ctx context.Context, rawQuery string, terms, metaTe
 	)
 
 	if f.CreatorID == nil && f.VideoItemID == nil {
-		creators, cerr := s.rankCreators(ctx, terms, rawQuery, f.Platform, idf)
+		creators, cerr := s.rankCreators(ctx, terms, f.Platform, idf)
 		if cerr != nil {
 			return cachedAllPayload{}, cerr
 		}
 		counts.Creators = len(creators)
 		for _, rc := range creators {
-			if rc.mixedScore > 0 {
-				entries = append(entries, cachedAllEntry{
-					Kind:  KindCreator,
-					ID:    rc.item.ID,
-					Score: rc.mixedScore,
-				})
-			}
+			entries = append(entries, cachedAllEntry{
+				Kind:  KindCreator,
+				ID:    rc.item.ID,
+				Score: rc.score,
+			})
 		}
 	}
 
@@ -628,14 +610,14 @@ func (s *Service) computeAll(ctx context.Context, rawQuery string, terms, metaTe
 		}
 
 		hasExtraMetaTerms := len(metaTerms) > 0 && !slices.Equal(terms, metaTerms)
-		qTokens, qPageURL := extractQueryIDHints(s.extractors, rawQuery)
+		qTokens := extractQueryIDTokens(s.extractors, rawQuery)
 		for _, id := range candIDs {
 			row, ok := rows[id]
 			if !ok {
 				continue
 			}
-			exactID, exactPage, sTitle, sTags := s.scoreMetaChannels(
-				row, terms, metaTerms, hasExtraMetaTerms, qTokens, qPageURL, idf,
+			exactID, sTitle, sTags := s.scoreMetaChannels(
+				row, terms, metaTerms, hasExtraMetaTerms, qTokens, idf,
 			)
 
 			var (
@@ -654,7 +636,7 @@ func (s *Service) computeAll(ctx context.Context, rawQuery string, terms, metaTe
 				copy(topHits, sg.Hits[:limit])
 			}
 
-			score := FuseVideoScore(exactID, exactPage, sTitle, sTags, sSub, hitCount, metaSet[id])
+			score := FuseVideoScore(exactID, sTitle, sTags, sSub, hitCount)
 			if score <= 0 {
 				continue
 			}
@@ -689,47 +671,40 @@ func (s *Service) computeAll(ctx context.Context, rawQuery string, terms, metaTe
 	}, nil
 }
 
-func extractQueryIDHints(reg *extractor.Registry, rawQuery string) (map[string]bool, string) {
+func extractQueryIDTokens(reg *extractor.Registry, rawQuery string) map[string]bool {
 	tokens := make(map[string]bool)
-	var pageURL string
 	for _, field := range strings.Fields(rawQuery) {
 		if reg != nil && extractor.IsHTTPURL(field) {
-			if ext := reg.For(field); ext != nil {
-				if ids, err := ext.Analyze(field); err == nil && ids.PageNo > 1 && ids.CanonicalURL != "" {
-					pageURL = Normalize(ids.CanonicalURL)
-				}
-			}
-			for _, tok := range reg.SearchTokens(field) {
-				if nt := Normalize(tok); nt != "" {
+			if extTokens := reg.SearchTokens(field); len(extTokens) > 0 {
+				if nt := Normalize(extTokens[0]); nt != "" {
 					tokens[nt] = true
 				}
+				continue
 			}
-			continue
 		}
 		if nt := Normalize(field); nt != "" {
 			tokens[nt] = true
 		}
 	}
-	return tokens, pageURL
+	return tokens
 }
 
-func matchVideoIDHints(reg *extractor.Registry, sourceURL string, qTokens map[string]bool, qPageURL string) (exactID, exactPage bool) {
-	if sourceURL == "" {
-		return false, false
+func matchVideoID(reg *extractor.Registry, sourceURL string, qTokens map[string]bool) bool {
+	if sourceURL == "" || len(qTokens) == 0 {
+		return false
 	}
-	normSrc := Normalize(sourceURL)
-	if qPageURL != "" && normSrc == qPageURL {
-		return true, true
-	}
-	if reg == nil {
-		return false, false
-	}
-	for _, tok := range reg.SearchTokens(sourceURL) {
-		if nt := Normalize(tok); nt != "" && qTokens[nt] {
-			return true, false
+	if reg != nil {
+		if extTokens := reg.SearchTokens(sourceURL); len(extTokens) > 0 {
+			for _, tok := range extTokens {
+				if nt := Normalize(tok); nt != "" && qTokens[nt] {
+					return true
+				}
+			}
+			return false
 		}
 	}
-	return false, false
+	normSrc := Normalize(sourceURL)
+	return normSrc != "" && qTokens[normSrc]
 }
 
 func loadMetaScoringRows(ctx context.Context, database *db.DB, ids []uint64, f Filters) (map[uint64]metaScoringRow, error) {
@@ -843,22 +818,28 @@ func (s *Service) hydrateAllEntries(ctx context.Context, entries []cachedAllEntr
 		rows, err := s.db.QueryContext(ctx,
 			"SELECT v.id, v.creator_id, COALESCE(c.name, ''), COALESCE(c.platform, 'other'), v.ingest_mode, "+
 				"v.title, v.part_title, v.cover_hash, v.duration_sec, "+
-				"DATE_FORMAT(v.pub_time, '%Y-%m-%dT%H:%i:%sZ'), v.source_url, v.media_status"+
+				"DATE_FORMAT(v.pub_time, '%Y-%m-%dT%H:%i:%sZ'), v.source_url, "+
+				"v.media_status, v.cc_status, v.asr_status, v.visual_status, v.summary_status, "+
+				"v.norm_version, v.visual_model, "+db.LatestTaskStatusExpr+
 				db.VideoJoinLeft+" WHERE v.id IN ("+ph+")",
 			args...)
 		if err != nil {
 			return nil, fmt.Errorf("hydrate videos: %w", err)
 		}
 		defer func() { _ = rows.Close() }()
+		activeVisual, aerr := providers.LoadVisual(ctx, s.cfg)
 		for rows.Next() {
 			var (
-				v         AllVideoItem
-				coverHash []byte
-				pubTime   *string
+				v           AllVideoItem
+				coverHash   []byte
+				pubTime     *string
+				visualModel string
 			)
 			if err := rows.Scan(
 				&v.VideoItemID, &v.CreatorID, &v.CreatorName, &v.Platform, &v.IngestMode,
-				&v.Title, &v.PartTitle, &coverHash, &v.DurationSec, &pubTime, &v.SourceURL, &v.MediaStatus,
+				&v.Title, &v.PartTitle, &coverHash, &v.DurationSec, &pubTime, &v.SourceURL,
+				&v.MediaStatus, &v.CCStatus, &v.ASRStatus, &v.VisualStatus, &v.SummaryStatus,
+				&v.NormVersion, &visualModel, &v.TaskStatus,
 			); err != nil {
 				return nil, fmt.Errorf("scan hydrated video: %w", err)
 			}
@@ -866,6 +847,7 @@ func (s *Service) hydrateAllEntries(ctx context.Context, entries []cachedAllEntr
 			if pubTime != nil && *pubTime != "" {
 				v.PubTime = pubTime
 			}
+			v.VisualState = providers.ResolveVisualState(ctx, s.cfg, v.VisualStatus, visualModel, activeVisual.Space, aerr == nil)
 			videoMap[v.VideoItemID] = v
 		}
 		if err := rows.Err(); err != nil {

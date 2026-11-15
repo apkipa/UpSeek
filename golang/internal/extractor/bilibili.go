@@ -349,7 +349,11 @@ func (b *Bilibili) SearchTokens(rawURL string) []string {
 	if err != nil || ids.ExternalID == "" {
 		return nil
 	}
-	tokens := []string{ids.ExternalID}
+	tokens := make([]string, 0, 3)
+	if ids.PageNo > 1 {
+		tokens = append(tokens, fmt.Sprintf("%s?p=%d", ids.ExternalID, ids.PageNo))
+	}
+	tokens = append(tokens, ids.ExternalID)
 	if aid, ok := BVToAV(ids.ExternalID); ok {
 		tokens = append(tokens, fmt.Sprintf("av%d", aid))
 	}

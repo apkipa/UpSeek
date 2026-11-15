@@ -41,10 +41,10 @@ func TestScoreFieldMultiValueTagsBoundary(t *testing.T) {
 		t.Fatalf("cross-tag boundary matched: %v", got)
 	}
 
-	// Matching two distinct tags combines both with multiValueAlpha=0.95 on secondary terms.
+	// Matching two distinct tags intact reaches full 1.0 coverage without secondary discounts.
 	got := ScoreField(SplitTerms("计算机 多模态"), joined, idfOne)
-	if got < 0.95 || got > 1.0 {
-		t.Fatalf("two-tag match = %v, want ~0.975", got)
+	if math.Abs(got-1.0) > 1e-9 {
+		t.Fatalf("two-tag match = %v, want 1.0", got)
 	}
 }
 
@@ -72,37 +72,41 @@ func TestEmptyIndexIDFFloorRemainsPositive(t *testing.T) {
 }
 
 func TestHeterogeneousRankingOrderAndCreatorSpecificityGuard(t *testing.T) {
-	// 1. Exact ID / ?p=2 URL > Exact BV > Exact Creator > Title+Sub > Title > Prefix Creator > Subtitle > Tags
-	sExactPage := FuseVideoScore(true, true, 0, 0, 0, 0, true)
-	sExactBV := FuseVideoScore(true, false, 0, 0, 0, 0, true)
-	_, tierExact, sCreatorExact := ScoreCreatorMatch(SplitTerms("影视飓风"), "影视飓风", "影视飓风", "946974", idfOne)
-	sTitleAndSub := FuseVideoScore(false, false, 1.0, 0, 1.0, 1, true)
-	sTitleOnly := FuseVideoScore(false, false, 1.0, 0, 0, 0, true)
-	_, tierPrefix, sCreatorPrefix := ScoreCreatorMatch(SplitTerms("影视飓"), "影视飓", "影视飓风", "946974", idfOne)
-	sSubDense := FuseVideoScore(false, false, 0, 0, 1.0, 10, false)
-	sSubSingle := FuseVideoScore(false, false, 0, 0, 1.0, 1, false)
-	sTagsOnly := FuseVideoScore(false, false, 0, 1.0, 0, 0, true)
+	// 1. Single channel-weight ladder (no tier switches, no script weights, no hard cutoffs):
+	//    Exact ID (1.50) > Exact Creator (1.40) > Title+Sub (1.35) > Near-full Creator (1.20)
+	//    > Title (1.15) > Dense Sub (1.046) > Single Sub (1.00) > Tags (0.85)
+	//    > Half Creator (0.70) > Bilingual Creator (0.622) > Generic Topic Creator (0.431).
+	sExactBV := FuseVideoScore(true, 0, 0, 0, 0)
+	_, sCreatorExact := ScoreCreatorMatch(SplitTerms("影视飓风"), "影视飓风", "946974", idfOne)
+	sTitleAndSub := FuseVideoScore(false, 1.0, 0, 1.0, 1)
+	_, sCreatorNearFull := ScoreCreatorMatch(SplitTerms("影视飓"), "影视飓风", "946974", idfOne)
+	sTitleOnly := FuseVideoScore(false, 1.0, 0, 0, 0)
+	sSubDense := FuseVideoScore(false, 0, 0, 1.0, 10)
+	sSubSingle := FuseVideoScore(false, 0, 0, 1.0, 1)
+	sTagsOnly := FuseVideoScore(false, 0, 1.0, 0, 0)
+	rawMain, sCreatorHalf := ScoreCreatorMatch(SplitTerms("王刚"), "美食作家王刚", "10001", idfOne)
+	rawPre, sCreatorBilingual := ScoreCreatorMatch(SplitTerms("兰音"), "兰音Reine", "698029620", idfOne)
+	rawTopic, sCreatorTopic := ScoreCreatorMatch(SplitTerms("科普"), "硬核科普与前沿人工智能", "123456", idfOne)
 
-	if tierExact != 3 || math.Abs(sCreatorExact-1.40) > 1e-9 {
-		t.Fatalf("exact creator = (tier=%d, score=%v), want (3, 1.40)", tierExact, sCreatorExact)
-	}
-	if tierPrefix != 2 {
-		t.Fatalf("prefix creator tier = %d, want 2", tierPrefix)
+	if math.Abs(sCreatorExact-1.40) > 1e-9 {
+		t.Fatalf("exact creator score = %v, want 1.40", sCreatorExact)
 	}
 
 	ladder := []struct {
 		name  string
 		score float64
 	}{
-		{"exact_page_url", sExactPage},
-		{"exact_bv", sExactBV},
+		{"exact_id", sExactBV},
 		{"exact_creator", sCreatorExact},
 		{"title_plus_sub", sTitleAndSub},
+		{"near_full_creator", sCreatorNearFull},
 		{"title_only", sTitleOnly},
-		{"prefix_creator", sCreatorPrefix},
 		{"sub_dense", sSubDense},
 		{"sub_single", sSubSingle},
 		{"tags_only", sTagsOnly},
+		{"half_creator", sCreatorHalf},
+		{"bilingual_creator", sCreatorBilingual},
+		{"generic_topic_creator", sCreatorTopic},
 	}
 	for i := 1; i < len(ladder); i++ {
 		if !(ladder[i-1].score > ladder[i].score) {
@@ -111,22 +115,27 @@ func TestHeterogeneousRankingOrderAndCreatorSpecificityGuard(t *testing.T) {
 		}
 	}
 
-	// 2. Generic 2-char topic word inside a long channel name must NOT enter mixed stream,
-	//    while still matching in the dedicated Creators tab (tier > 0, raw > 0).
-	rawTopic, tierTopic, mixedTopic := ScoreCreatorMatch(
-		SplitTerms("科普"), "科普", "硬核科普与前沿人工智能", "123456", idfOne,
-	)
-	if tierTopic == 0 || rawTopic <= 0 {
-		t.Fatalf("expected dedicated creator search to recall substring match, got raw=%v tier=%d", rawTopic, tierTopic)
+	// 2. Position neutrality: "兰音Reine" and "Reine兰音" receive identical scores
+	//    when searching "兰音", and "美食作家王刚" outranks a longer prefix name.
+	rawSuf, sCreatorBilingualSuf := ScoreCreatorMatch(SplitTerms("兰音"), "Reine兰音", "698029620", idfOne)
+	if math.Abs(rawPre-4.0/9.0) > 1e-9 || math.Abs(rawPre-rawSuf) > 1e-9 || math.Abs(sCreatorBilingual-sCreatorBilingualSuf) > 1e-9 {
+		t.Fatalf("expected position-neutral scores, got pre=(%v,%v) suf=(%v,%v)",
+			rawPre, sCreatorBilingual, rawSuf, sCreatorBilingualSuf)
 	}
-	if mixedTopic != 0 {
-		t.Fatalf("generic topic on long channel name leaked into mixed stream with score=%v", mixedTopic)
+	rawLongPrefix, sLongPrefix := ScoreCreatorMatch(SplitTerms("王刚"), "王刚粉丝切片搬运测试号", "10002", idfOne)
+	if !(rawMain > rawLongPrefix) || !(sCreatorHalf > sLongPrefix) {
+		t.Fatalf("expected shorter suffix entity (%v,%v) to outrank long prefix noise (%v,%v)",
+			rawMain, sCreatorHalf, rawLongPrefix, sLongPrefix)
+	}
+	if rawTopic <= 0 || sCreatorTopic <= 0 {
+		t.Fatalf("expected creator match to stay visible in mixed stream, got raw=%v score=%v", rawTopic, sCreatorTopic)
 	}
 
-	// 3. Repeated single character query "a" on "banana" must not inflate entity coverage.
-	_, _, mixedRepeat := ScoreCreatorMatch(SplitTerms("a"), "a", "banana", "999999", idfOne)
-	if mixedRepeat != 0 {
-		t.Fatalf("repeated single-char query leaked into mixed stream: %v", mixedRepeat)
+	// 3. Repeated single character query "a" on "banana" must deduplicate query
+	//    positions so P_e stays 1/6 (raw = 2/7) instead of inflating to 3/6.
+	rawRepeat, _ := ScoreCreatorMatch(SplitTerms("a"), "banana", "999999", idfOne)
+	if math.Abs(rawRepeat-2.0/7.0) > 1e-9 {
+		t.Fatalf("repeated single-char query raw = %v, want 2/7", rawRepeat)
 	}
 }
 
