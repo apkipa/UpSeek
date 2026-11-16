@@ -334,6 +334,13 @@ func BuildContactSheets(pack []byte, durationSec float64, cfg SummaryConfig) ([]
 	numSheets := (len(indices) + perSheet - 1) / perSheet
 	out := make([]ContactSheet, 0, numSheets)
 
+	const (
+		captionH = 18
+		gridGap  = 2
+	)
+	cellH := m.TileH + captionH
+	useHours := durationSec >= 3600 || (len(m.Timestamps) > 0 && m.Timestamps[len(m.Timestamps)-1] >= 3600)
+
 	for s := 0; s < numSheets; s++ {
 		sub := indices[s*perSheet : min(len(indices), (s+1)*perSheet)]
 		sCols := min(cols, len(sub))
@@ -341,9 +348,9 @@ func BuildContactSheets(pack []byte, durationSec float64, cfg SummaryConfig) ([]
 		if len(sub) < cols {
 			sRows = 1
 		}
-		sheetW := sCols * m.TileW
-		sheetH := sRows * m.TileH
-		canvas := makeDarkCanvas(sheetW, sheetH)
+		sheetW := sCols*m.TileW + (sCols-1)*gridGap
+		sheetH := sRows*cellH + (sRows-1)*gridGap
+		canvas := makeSolidCanvas(sheetW, sheetH, 0x24, 0x26, 0x2B)
 		tsList := make([]float64, 0, len(sub))
 
 		for i, gIdx := range sub {
@@ -352,10 +359,14 @@ func BuildContactSheets(pack []byte, durationSec float64, cfg SummaryConfig) ([]
 				return nil, terr
 			}
 			ts := m.Timestamps[gIdx]
-			stampTimestampBadge(tileRGB, m.TileW, m.TileH, ts)
 			cx := i % sCols
 			cy := i / sCols
-			blitRGB(canvas, sheetW, cx*m.TileW, cy*m.TileH, tileRGB, m.TileW, m.TileH)
+			dstX := cx * (m.TileW + gridGap)
+			dstY := cy * (cellH + gridGap)
+			// Copy full 320x180 video tile untouched (0% frame occlusion), then render
+			// the MM:SS / HH:MM:SS timecode into an external 18px black caption bar.
+			blitRGB(canvas, sheetW, dstX, dstY, tileRGB, m.TileW, m.TileH)
+			drawCaptionBar(canvas, sheetW, dstX, dstY+m.TileH, m.TileW, captionH, ts, useHours)
 			tsList = append(tsList, ts)
 		}
 
@@ -380,11 +391,15 @@ type decodedPage struct {
 }
 
 func makeDarkCanvas(w, h int) []byte {
+	return makeSolidCanvas(w, h, 0x12, 0x12, 0x14)
+}
+
+func makeSolidCanvas(w, h int, r, g, b byte) []byte {
 	buf := make([]byte, w*h*3)
 	for i := 0; i+2 < len(buf); i += 3 {
-		buf[i] = 0x12
-		buf[i+1] = 0x12
-		buf[i+2] = 0x14
+		buf[i] = r
+		buf[i+1] = g
+		buf[i+2] = b
 	}
 	return buf
 }
@@ -407,7 +422,7 @@ func cropRGB(src []byte, srcW, x, y, w, h int) []byte {
 	return out
 }
 
-// 5x7 pixel glyphs (scale 2x -> 10x14 crisp digits) for corner timestamp badges.
+// 5x7 pixel glyphs (scale 2x -> 10x14 crisp digits) for external caption strips.
 var glyphs5x7 = map[byte][7]uint8{
 	'0': {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E},
 	'1': {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
@@ -424,44 +439,39 @@ var glyphs5x7 = map[byte][7]uint8{
 	' ': {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
 }
 
-func formatBadgeLabel(ts float64) string {
+func formatBadgeLabel(ts float64, useHours bool) string {
 	sec := int(math.Round(max(0.0, ts)))
-	mm := sec / 60
-	ss := sec % 60
-	return fmt.Sprintf("%ds %02d:%02d", sec, mm, ss)
+	if useHours || sec >= 3600 {
+		return fmt.Sprintf("%02d:%02d:%02d", sec/3600, (sec%3600)/60, sec%60)
+	}
+	return fmt.Sprintf("%02d:%02d", sec/60, sec%60)
 }
 
-func stampTimestampBadge(rgb []byte, w, h int, ts float64) {
-	label := formatBadgeLabel(ts)
+func drawCaptionBar(canvas []byte, canvasW, x0, y0, barW, barH int, ts float64, useHours bool) {
+	// Fill external strip beneath the tile with near-pure black (#0a0b0d).
+	for y := y0; y < y0+barH; y++ {
+		for x := x0; x < x0+barW; x++ {
+			off := (y*canvasW + x) * 3
+			canvas[off] = 0x0A
+			canvas[off+1] = 0x0B
+			canvas[off+2] = 0x0D
+		}
+	}
+
+	label := formatBadgeLabel(ts, useHours)
 	const (
 		scale = 2
 		gw    = 5 * scale
 		gh    = 7 * scale
 		gap   = 1 * scale
-		padX  = 5
-		padY  = 4
 	)
 	textW := len(label)*(gw+gap) - gap
-	boxW := textW + padX*2
-	boxH := gh + padY*2
-	if boxW+8 > w || boxH+8 > h {
+	if textW+8 > barW || gh > barH {
 		return
 	}
-	x0 := 6
-	y0 := h - boxH - 6
+	cx := x0 + 8
+	cy := y0 + (barH-gh)/2
 
-	// Semi-transparent dark backdrop (75% black blend) for universal legibility.
-	for y := y0; y < y0+boxH; y++ {
-		for x := x0; x < x0+boxW; x++ {
-			off := (y*w + x) * 3
-			rgb[off] = rgb[off] >> 2
-			rgb[off+1] = rgb[off+1] >> 2
-			rgb[off+2] = rgb[off+2] >> 2
-		}
-	}
-
-	cx := x0 + padX
-	cy := y0 + padY
 	for i := 0; i < len(label); i++ {
 		glyph, ok := glyphs5x7[label[i]]
 		if ok {
@@ -475,10 +485,10 @@ func stampTimestampBadge(rgb []byte, w, h int, ts float64) {
 						for dx := 0; dx < scale; dx++ {
 							px := cx + col*scale + dx
 							py := cy + row*scale + dy
-							off := (py*w + px) * 3
-							rgb[off] = 255
-							rgb[off+1] = 255
-							rgb[off+2] = 255
+							off := (py*canvasW + px) * 3
+							canvas[off] = 255
+							canvas[off+1] = 255
+							canvas[off+2] = 255
 						}
 					}
 				}

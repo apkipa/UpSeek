@@ -76,8 +76,8 @@ func TestBuildPackDeterministicAndMultiPage(t *testing.T) {
 		t.Fatalf("decode data uri: %v", err)
 	}
 	cfg, fmtName, err := image.DecodeConfig(bytes.NewReader(rawWebP))
-	if err != nil || fmtName != "webp" || cfg.Width != 1280 || cfg.Height != 720 {
-		t.Fatalf("contact sheet config: err=%v fmt=%s %dx%d, want 1280x720 webp", err, fmtName, cfg.Width, cfg.Height)
+	if err != nil || fmtName != "webp" || cfg.Width != 1286 || cfg.Height != 798 {
+		t.Fatalf("contact sheet config: err=%v fmt=%s %dx%d, want 1286x798 webp (zero-occlusion 4x4 with 18px caption strips + 2px gaps)", err, fmtName, cfg.Width, cfg.Height)
 	}
 }
 
