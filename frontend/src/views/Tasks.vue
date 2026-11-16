@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
-import { ListTodo, LoaderCircle, CircleCheck, CircleX, Clock3, Ban, X, RotateCcw, Trash2, ExternalLink, ListChecks, ChevronDown, ChevronUp, ScrollText } from '@lucide/vue'
-import { api, type TaskGroup, type TaskLog, type TaskRow } from '../api'
+import { ListTodo, LoaderCircle, CircleCheck, CircleX, Clock3, Ban, X, RotateCcw, Trash2, CheckCheck, ExternalLink, ListChecks, ChevronDown, ChevronUp, ScrollText } from '@lucide/vue'
+import { api, type TaskGroup, type TaskLog, type TaskRow, type TaskSummaryCounts } from '../api'
 import { toast } from '../toast'
 import { friendlyError } from '../errors'
 import { confirmDialog } from '../dialog'
@@ -21,9 +21,11 @@ const props = defineProps<{ videoId?: number | null }>()
 const emit = defineEmits<{ open: [id: number] }>()
 
 const groups = ref<TaskGroup[]>([])
+const summaryFromApi = ref<TaskSummaryCounts | null>(null)
 const loading = ref(true)
 const error = ref('')
 const busy = ref<number | null>(null)
+const batchBusy = ref<'retry' | 'done' | 'all' | null>(null)
 const lastLoaded = ref('')
 // Logs are loaded per group on demand; progress arrives with the group list.
 const logsOpen = ref<number | null>(null)
@@ -44,12 +46,14 @@ function goPage(target: number) {
   void load()
 }
 
-let timer: number | undefined
 let seq = 0
+let fgPending = 0
+let logsSeq = 0
+let logsFgPending = 0
 
 const title = computed(() => (props.videoId ? '视频任务' : '任务中心'))
 const subtitle = computed(() =>
-  props.videoId ? '当前视频的全部任务组，可取消、重试或清理终态记录。' : '所有归档任务的执行状态；每 5 秒自动刷新。',
+  props.videoId ? '当前视频的全部任务组，可取消、重试或清理终态记录。' : '所有归档任务的执行状态，进度与日志实时推送。',
 )
 
 function statusIcon(status: string): Component {
@@ -131,7 +135,10 @@ async function refreshLogs(group: TaskGroup) {
 
 async function load(silent = false) {
   const current = ++seq
-  if (!silent) loading.value = true
+  if (!silent) {
+    fgPending++
+    loading.value = true
+  }
   error.value = ''
   try {
     const res = await api.tasks({ videoId: props.videoId ?? undefined, page: page.value, size: PAGE_SIZE })
@@ -139,12 +146,16 @@ async function load(silent = false) {
     groups.value = res.items
     total.value = res.total
     page.value = res.page
+    summaryFromApi.value = res.summary ?? null
     lastLoaded.value = new Date().toLocaleTimeString()
   } catch (e) {
     if (current !== seq) return
     error.value = friendlyError(e)
   } finally {
-    if (current === seq) loading.value = false
+    if (!silent && --fgPending <= 0) {
+      fgPending = 0
+      loading.value = false
+    }
   }
 }
 
@@ -159,25 +170,45 @@ function groupProgress(g: TaskGroup): { pct: number; text: string } {
   return { pct, text }
 }
 
+function evictGroupLogs(groupId: number) {
+  if (logsOpen.value === groupId) {
+    logsOpen.value = null
+    logsError.value = ''
+  }
+  if (groupId in logs.value) {
+    const next = { ...logs.value }
+    delete next[groupId]
+    logs.value = next
+  }
+}
+
 async function loadLogs(group: TaskGroup, silent = false) {
   const id = group.group_id
-  if (!silent) logsLoading.value = true
+  const current = ++logsSeq
+  if (!silent) {
+    logsFgPending++
+    logsLoading.value = true
+  }
   logsError.value = ''
   try {
     const res = await api.taskLogs(id)
-    if (logsOpen.value !== id) return
+    if (current !== logsSeq || logsOpen.value !== id) return
     logs.value = { ...logs.value, [id]: res.items }
   } catch (e) {
-    if (logsOpen.value !== id) return
+    if (current !== logsSeq || logsOpen.value !== id) return
     logsError.value = friendlyError(e)
   } finally {
-    if (logsOpen.value === id) logsLoading.value = false
+    if (!silent && --logsFgPending <= 0) {
+      logsFgPending = 0
+      logsLoading.value = false
+    }
   }
 }
 
 function toggleLogs(group: TaskGroup) {
   if (logsOpen.value === group.group_id) {
     logsOpen.value = null
+    logsError.value = ''
     return
   }
   logsOpen.value = group.group_id
@@ -221,6 +252,7 @@ async function act(group: TaskGroup, kind: 'cancel' | 'retry' | 'delete') {
       toast('已重新排队 ' + res.reset.length + ' 个任务', 'ok')
     } else {
       await api.deleteTask(group.group_id)
+      evictGroupLogs(group.group_id)
       toast('任务组记录已删除', 'ok')
     }
     await load(true)
@@ -250,22 +282,263 @@ function terminal(group: TaskGroup): boolean {
   return !active(group)
 }
 
-onMounted(() => {
-  void load()
-  timer = window.setInterval(() => {
-    if (document.visibilityState !== 'visible') return
-    void load(true)
-    const open = groups.value.find((g) => g.group_id === logsOpen.value)
-    if (open) void loadLogs(open, true)
+const summaryCounts = computed<TaskSummaryCounts>(() => {
+  if (summaryFromApi.value) return summaryFromApi.value
+  let processing = 0
+  let retryable = 0
+  let done = 0
+  let term = 0
+  for (const g of groups.value) {
+    if (active(g)) {
+      processing++
+    } else {
+      term++
+      if (g.status === 'done') done++
+      if (g.status === 'failed_retryable') retryable++
+    }
+  }
+  return { processing, retryable, done, terminal: term }
+})
+
+const anyBusy = computed(() => busy.value !== null || batchBusy.value !== null)
+
+async function batchRetryFailed() {
+  const n = summaryCounts.value.retryable
+  if (n <= 0 || anyBusy.value) return
+  const confirmed = await confirmDialog({
+    title: '批量重试失败项',
+    message: `重新排队全部 ${n} 个可重试的失败任务组？`,
+    confirmText: '重试失败项',
+  })
+  if (!confirmed) return
+  batchBusy.value = 'retry'
+  error.value = ''
+  try {
+    const res = await api.retryFailedTasks(props.videoId ?? undefined)
+    toast(`已重新排队 ${res.retried_groups} 个任务组（${res.reset_tasks} 个任务）`, 'ok')
+    await load(true)
+  } catch (e) {
+    error.value = friendlyError(e)
+    toast(error.value, 'error')
+  } finally {
+    batchBusy.value = null
+  }
+}
+
+async function batchCleanup(scope: 'done' | 'all') {
+  const n = scope === 'done' ? summaryCounts.value.done : summaryCounts.value.terminal
+  if (n <= 0 || anyBusy.value) return
+  const confirmed = await confirmDialog(
+    scope === 'done'
+      ? {
+          title: '清理成功项',
+          message: `清理全部 ${n} 个已完成的任务组记录？已生成的媒体和检索索引不会受影响。`,
+          confirmText: '清理成功项',
+        }
+      : {
+          title: '全部清理已结束记录',
+          message: `清理全部 ${n} 个已结束（含成功、失败、已取消）的任务组记录？正在运行的任务组会保留，已生成的媒体和检索索引不会删除。`,
+          confirmText: '全部清理',
+          danger: true,
+        },
+  )
+  if (!confirmed) return
+  batchBusy.value = scope
+  error.value = ''
+  try {
+    const openGroupBefore = logsOpen.value !== null ? groups.value.find((g) => g.group_id === logsOpen.value) : undefined
+    const res = await api.cleanupTasks(scope, props.videoId ?? undefined)
+    if (scope === 'all') {
+      logsOpen.value = null
+      logsError.value = ''
+      logs.value = {}
+    } else if (openGroupBefore?.status === 'done') {
+      evictGroupLogs(openGroupBefore.group_id)
+    }
+    page.value = 1
+    toast(
+      scope === 'done'
+        ? `已清理 ${res.deleted_groups} 个成功任务组记录`
+        : `已清理 ${res.deleted_groups} 个已结束任务组记录`,
+      'ok',
+    )
+    await runLiveRefresh()
+    if (logsOpen.value !== null && !groups.value.some((g) => g.group_id === logsOpen.value)) {
+      logsOpen.value = null
+      logsError.value = ''
+    }
+  } catch (e) {
+    error.value = friendlyError(e)
+    toast(error.value, 'error')
+  } finally {
+    batchBusy.value = null
+  }
+}
+
+const sseState = ref<'connecting' | 'live' | 'retrying' | 'closed'>('connecting')
+const retryCount = ref(0)
+const sseDegraded = computed(() => sseState.value === 'retrying' || sseState.value === 'closed')
+const sseLabel = computed(() =>
+  sseState.value === 'retrying' ? '连接中断，正在重连' : '实时连接已停止',
+)
+
+let source: EventSource | null = null
+let disposed = false
+let retryTimer: number | undefined
+let fallbackTimer: number | undefined
+let liveRefreshRunning = false
+let liveRefreshQueued = false
+let dirtyWhileHidden = false
+let forceCatchup = false
+
+async function runLiveRefresh() {
+  if (disposed) return
+  if (liveRefreshRunning) {
+    liveRefreshQueued = true
+    return
+  }
+  liveRefreshRunning = true
+  try {
+    do {
+      liveRefreshQueued = false
+      await load(true)
+      const open = logsOpen.value !== null ? groups.value.find((g) => g.group_id === logsOpen.value) : undefined
+      if (open) await loadLogs(open, true)
+    } while (liveRefreshQueued && !disposed)
+  } finally {
+    liveRefreshRunning = false
+  }
+}
+
+function scheduleLiveRefresh() {
+  if (disposed) return
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    dirtyWhileHidden = true
+    return
+  }
+  void runLiveRefresh()
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible' && dirtyWhileHidden) {
+    dirtyWhileHidden = false
+    void runLiveRefresh()
+  }
+}
+
+function startFallbackPolling() {
+  if (fallbackTimer !== undefined) return
+  fallbackTimer = window.setInterval(() => {
+    if (!disposed && sseState.value !== 'live') scheduleLiveRefresh()
   }, 5000)
+}
+
+function stopFallbackPolling() {
+  if (fallbackTimer !== undefined) {
+    window.clearInterval(fallbackTimer)
+    fallbackTimer = undefined
+  }
+}
+
+function closeSource() {
+  if (retryTimer !== undefined) {
+    window.clearTimeout(retryTimer)
+    retryTimer = undefined
+  }
+  stopFallbackPolling()
+  source?.close()
+  source = null
+}
+
+function markLive() {
+  const recovered = forceCatchup || retryCount.value > 0 || sseState.value === 'retrying'
+  forceCatchup = false
+  sseState.value = 'live'
+  retryCount.value = 0
+  stopFallbackPolling()
+  if (recovered) scheduleLiveRefresh()
+}
+
+function openSource() {
+  if (disposed) return
+  if (retryTimer !== undefined) {
+    window.clearTimeout(retryTimer)
+    retryTimer = undefined
+  }
+  source?.close()
+  if (typeof EventSource === 'undefined') {
+    sseState.value = 'closed'
+    startFallbackPolling()
+    return
+  }
+  sseState.value = 'connecting'
+  const qs = props.videoId ? '?video_item_id=' + encodeURIComponent(String(props.videoId)) : ''
+  const es = new EventSource('/api/v1/tasks/events' + qs)
+  source = es
+  es.onopen = () => {
+    if (disposed || source !== es) return
+    markLive()
+  }
+  es.addEventListener('ready', () => {
+    if (disposed || source !== es) return
+    markLive()
+  })
+  es.addEventListener('change', () => {
+    if (disposed || source !== es) return
+    sseState.value = 'live'
+    scheduleLiveRefresh()
+  })
+  es.onerror = () => {
+    if (disposed || source !== es) return
+    es.close()
+    source = null
+    sseState.value = 'retrying'
+    retryCount.value++
+    if (retryCount.value > 8) {
+      sseState.value = 'closed'
+      scheduleLiveRefresh()
+      startFallbackPolling()
+      return
+    }
+    retryTimer = window.setTimeout(() => {
+      if (!disposed) openSource()
+    }, Math.min(15000, 2000 * retryCount.value))
+  }
+}
+
+function reconnect() {
+  forceCatchup = true
+  retryCount.value = 0
+  openSource()
+  scheduleLiveRefresh()
+}
+
+onMounted(() => {
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  openSource()
+  void load()
 })
 onUnmounted(() => {
-  if (timer) window.clearInterval(timer)
+  disposed = true
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  closeSource()
+  sseState.value = 'closed'
 })
 watch(
   () => props.videoId,
   () => {
     page.value = 1
+    retryCount.value = 0
+    forceCatchup = false
+    dirtyWhileHidden = false
+    groups.value = []
+    total.value = 0
+    summaryFromApi.value = null
+    logsOpen.value = null
+    logsError.value = ''
+    error.value = ''
+    closeSource()
+    openSource()
     void load()
   },
 )
@@ -276,15 +549,71 @@ watch(
     <PageHeader :title="title" :subtitle="subtitle">
       <template #icon><ListTodo :size="19" /></template>
       <template #actions>
+        <template v-if="total > 0 || groups.length > 0">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            :disabled="anyBusy || summaryCounts.retryable === 0"
+            @click="batchRetryFailed"
+          >
+            <LoaderCircle v-if="batchBusy === 'retry'" :size="14" class="animate-spin" />
+            <RotateCcw v-else :size="14" />
+            重试失败项<span v-if="summaryCounts.retryable > 0" class="tabular-nums opacity-80">({{ summaryCounts.retryable }})</span>
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            :disabled="anyBusy || summaryCounts.done === 0"
+            @click="batchCleanup('done')"
+          >
+            <LoaderCircle v-if="batchBusy === 'done'" :size="14" class="animate-spin" />
+            <CheckCheck v-else :size="14" />
+            清理成功项<span v-if="summaryCounts.done > 0" class="tabular-nums opacity-80">({{ summaryCounts.done }})</span>
+          </Button>
+          <Button
+            type="button"
+            variant="danger-outline"
+            size="sm"
+            :disabled="anyBusy || summaryCounts.terminal === 0"
+            @click="batchCleanup('all')"
+          >
+            <LoaderCircle v-if="batchBusy === 'all'" :size="14" class="animate-spin" />
+            <Trash2 v-else :size="14" />
+            全部清理<span v-if="summaryCounts.terminal > 0" class="tabular-nums opacity-80">({{ summaryCounts.terminal }})</span>
+          </Button>
+          <span class="mx-0.5 h-4 w-px bg-border max-[640px]:hidden" aria-hidden="true" />
+        </template>
+        <template v-if="sseDegraded">
+          <span
+            role="status"
+            class="inline-flex h-7 items-center gap-1.5 rounded-full border border-warn/25 bg-warn/8 px-2.5 text-xs text-warn"
+          >
+            <i class="size-1.5 rounded-full bg-warn" />
+            {{ sseLabel }}
+          </span>
+          <Button
+            v-if="sseState === 'closed'"
+            type="button"
+            variant="ghost"
+            size="xs"
+            @click="reconnect"
+          >
+            <RotateCcw :size="12" />重连
+          </Button>
+        </template>
         <span
           class="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-card px-2.5 text-xs text-muted-foreground tabular-nums transition-opacity"
           :class="{ 'opacity-55': !lastLoaded }"
+          :title="sseState === 'live' ? '实时连接正常' : undefined"
         >
-          <Clock3 :size="13" />{{ lastLoaded || "—" }}
+          <i v-if="sseState === 'live'" class="size-1.5 rounded-full bg-ok" aria-hidden="true" />
+          <Clock3 v-else :size="13" />{{ lastLoaded || "—" }}
         </span>
         <RefreshButton
           :spinning="refreshing"
-          :disabled="loading && !refreshing"
+          :disabled="(loading && !refreshing) || anyBusy"
           label="刷新任务列表"
           @click="manualRefresh"
         />
@@ -367,20 +696,20 @@ watch(
         </AlertBanner>
 
         <div class="flex flex-wrap items-center gap-2 border-t border-border pt-3">
-          <Button v-if="active(g)" type="button" variant="outline" size="sm" :disabled="busy === g.group_id" @click="act(g, 'cancel')">
+          <Button v-if="active(g)" type="button" variant="outline" size="sm" :disabled="anyBusy" @click="act(g, 'cancel')">
             <X :size="14" />取消
           </Button>
           <Button
-            v-if="g.status === 'failed' || g.status === 'failed_retryable'"
+            v-if="g.status === 'failed_retryable'"
             type="button"
             variant="outline"
             size="sm"
-            :disabled="busy === g.group_id"
+            :disabled="anyBusy"
             @click="act(g, 'retry')"
           >
             <RotateCcw :size="14" />重试失败
           </Button>
-          <Button v-if="terminal(g)" type="button" variant="outline" size="sm" :disabled="busy === g.group_id" @click="act(g, 'delete')">
+          <Button v-if="terminal(g)" type="button" variant="outline" size="sm" :disabled="anyBusy" @click="act(g, 'delete')">
             <Trash2 :size="14" />删除记录
           </Button>
           <Button type="button" variant="link" size="inline" class="text-xs" :aria-expanded="logsOpen === g.group_id" @click="toggleLogs(g)">

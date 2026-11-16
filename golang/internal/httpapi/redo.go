@@ -21,14 +21,15 @@ import (
 var redoScopes = map[string][]string{
 	"visual":  {tasks.TypeVisual},
 	"asr":     {tasks.TypeASR},
+	"sprite":  {tasks.TypeSprite},
 	"summary": {tasks.TypeSummary},
 }
 
 func redoMediaScope(ingestMode string) []string {
 	if ingestMode == "FILE_UPLOAD" {
-		return []string{tasks.TypeDemux, tasks.TypeASR, tasks.TypeVisual}
+		return []string{tasks.TypeDemux, tasks.TypeASR, tasks.TypeSprite, tasks.TypeVisual}
 	}
-	return []string{tasks.TypeFetch, tasks.TypeASR, tasks.TypeVisual}
+	return []string{tasks.TypeFetch, tasks.TypeASR, tasks.TypeSprite, tasks.TypeVisual}
 }
 
 type redoRequest struct {
@@ -96,7 +97,7 @@ func (s *Server) redoVideo(c *gin.Context) {
 	slotCheck := scope
 	switch req.Target {
 	case "media":
-		slotCheck = []string{tasks.TypeFetch, tasks.TypeDemux, tasks.TypeASR, tasks.TypeVisual}
+		slotCheck = []string{tasks.TypeFetch, tasks.TypeDemux, tasks.TypeASR, tasks.TypeSprite, tasks.TypeVisual, tasks.TypeSummary}
 		switch ingestMode {
 		case "FILE_UPLOAD":
 			if len(videoHash) != 32 {
@@ -148,11 +149,19 @@ func (s *Server) redoVideo(c *gin.Context) {
 			fail(c, http.StatusConflict, "media_not_ready")
 			return
 		}
+		slotCheck = []string{tasks.TypeFetch, tasks.TypeDemux, tasks.TypeASR, tasks.TypeSummary}
 	case "visual":
 		if len(videoHash) != 32 {
 			fail(c, http.StatusConflict, "media_not_ready")
 			return
 		}
+		slotCheck = []string{tasks.TypeFetch, tasks.TypeDemux, tasks.TypeVisual}
+	case "sprite":
+		if len(videoHash) != 32 {
+			fail(c, http.StatusConflict, "media_not_ready")
+			return
+		}
+		slotCheck = []string{tasks.TypeFetch, tasks.TypeDemux, tasks.TypeSprite, tasks.TypeSummary}
 	case "summary":
 		if s.cfg != nil && !providers.LLMConfigured(ctx, s.cfg) {
 			fail(c, http.StatusConflict, "llm_not_configured")
@@ -162,6 +171,7 @@ func (s *Server) redoVideo(c *gin.Context) {
 			fail(c, http.StatusConflict, "no_subtitles")
 			return
 		}
+		slotCheck = []string{tasks.TypeFetch, tasks.TypeDemux, tasks.TypeASR, tasks.TypeSprite, tasks.TypeSummary}
 	}
 
 	if busy, cerr := tasks.SlotConflict(ctx, tx, videoID, slotCheck); cerr != nil {

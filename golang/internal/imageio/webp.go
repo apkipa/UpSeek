@@ -62,3 +62,20 @@ func EncodeWebPRGB(rgb []byte, width, height, stride int, quality float32) ([]by
 	defer C.WebPFree(unsafe.Pointer(out))
 	return C.GoBytes(unsafe.Pointer(out), C.int(n)), nil
 }
+
+// DecodeWebPRGB decodes a WebP image into tightly packed RGB24 pixels and its
+// dimensions (width, height).
+func DecodeWebPRGB(data []byte) ([]byte, int, int, error) {
+	if len(data) == 0 {
+		return nil, 0, 0, errors.New("imageio: empty webp data")
+	}
+	var w, h C.int
+	// SAFETY: data is non-empty, stays reachable across the cgo call, and WebPDecodeRGB only reads it.
+	out := C.WebPDecodeRGB((*C.uint8_t)(unsafe.Pointer(&data[0])), C.size_t(len(data)), &w, &h)
+	if out == nil || w <= 0 || h <= 0 {
+		return nil, 0, 0, errors.New("imageio: webp decode failed")
+	}
+	defer C.WebPFree(unsafe.Pointer(out))
+	size := int(w) * int(h) * 3
+	return C.GoBytes(unsafe.Pointer(out), C.int(size)), int(w), int(h), nil
+}

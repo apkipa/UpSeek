@@ -24,6 +24,7 @@ const TASK_TYPE_LABELS: Record<string, string> = {
   FETCH: '媒体抓取',
   DEMUX: '媒体解复用',
   ASR: '语音识别',
+  SPRITE: '雪碧图',
   VISUAL: '画面索引',
   SUMMARY: 'AI 导读',
 }

@@ -52,11 +52,11 @@ func TestMissingPartsCalculation(t *testing.T) {
 func TestFetchAndDemuxDAGNodes(t *testing.T) {
 	s := &Server{}
 	fetchNodes := s.fetchDAGNodes(context.Background(), map[string]any{"platform": "bilibili"})
-	if len(fetchNodes) != 3 || fetchNodes[0].Type != tasks.TypeFetch || fetchNodes[0].Payload == nil {
+	if len(fetchNodes) != 4 || fetchNodes[0].Type != tasks.TypeFetch || fetchNodes[0].Payload == nil || fetchNodes[2].Type != tasks.TypeSprite {
 		t.Fatalf("unexpected fetchDAGNodes: %+v", fetchNodes)
 	}
 	demuxNodes := s.demuxDAGNodes(context.Background())
-	if len(demuxNodes) != 3 || demuxNodes[0].Type != tasks.TypeDemux || demuxNodes[0].Payload != nil {
+	if len(demuxNodes) != 4 || demuxNodes[0].Type != tasks.TypeDemux || demuxNodes[0].Payload != nil || demuxNodes[2].Type != tasks.TypeSprite {
 		t.Fatalf("unexpected demuxDAGNodes: %+v", demuxNodes)
 	}
 }

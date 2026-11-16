@@ -14,10 +14,14 @@ func NewHub() *Hub {
 	return &Hub{subs: make(map[uint64]map[chan struct{}]struct{})}
 }
 
-// Subscribe registers a listener for one video. The returned cancel function
-// must be called when the stream ends.
+// Subscribe registers a listener for one video, or for every video when
+// videoID == 0 (used by the Task Center SSE stream). The returned cancel
+// function must be called when the stream ends.
 func (h *Hub) Subscribe(videoID uint64) (<-chan struct{}, func()) {
 	ch := make(chan struct{}, 1)
+	if h == nil {
+		return ch, func() {}
+	}
 
 	h.mu.Lock()
 	if h.subs[videoID] == nil {
@@ -39,10 +43,23 @@ func (h *Hub) Subscribe(videoID uint64) (<-chan struct{}, func()) {
 }
 
 // Publish is non-blocking: a full buffer already represents a pending refresh.
+// Publishing a non-zero videoID wakes both that video's subscribers and global
+// Task Center subscribers registered with videoID == 0.
 func (h *Hub) Publish(videoID uint64) {
+	if h == nil {
+		return
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for ch := range h.subs[videoID] {
+	if videoID != 0 {
+		for ch := range h.subs[videoID] {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+	for ch := range h.subs[0] {
 		select {
 		case ch <- struct{}{}:
 		default:

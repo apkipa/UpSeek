@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"upseek/internal/db"
+	"upseek/internal/progress"
+	"upseek/internal/tasklive"
 	"upseek/internal/tasks"
 )
 
@@ -18,9 +20,20 @@ const (
 	DefaultFailedDays = 90
 )
 
+// Hooks carries optional Redis live-telemetry and SSE notifications triggered
+// when expired task groups are removed.
+type Hooks struct {
+	Live *tasklive.Store
+	Hub  *progress.Hub
+}
+
 // Run performs one sweep at startup and then on every tick.
-func Run(ctx context.Context, database *db.DB, cfg *db.SysConfig, interval time.Duration) {
-	sweep(ctx, database, cfg)
+func Run(ctx context.Context, database *db.DB, cfg *db.SysConfig, interval time.Duration, hooks ...Hooks) {
+	var h Hooks
+	if len(hooks) > 0 {
+		h = hooks[0]
+	}
+	sweep(ctx, database, cfg, h)
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -28,15 +41,15 @@ func Run(ctx context.Context, database *db.DB, cfg *db.SysConfig, interval time.
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			sweep(ctx, database, cfg)
+			sweep(ctx, database, cfg, h)
 		}
 	}
 }
 
-func sweep(ctx context.Context, database *db.DB, cfg *db.SysConfig) {
+func sweep(ctx context.Context, database *db.DB, cfg *db.SysConfig, h Hooks) {
 	doneDays := cfg.Int(ctx, "task.retention", "done_days", DefaultDoneDays)
 	failedDays := cfg.Int(ctx, "task.retention", "failed_days", DefaultFailedDays)
-	n, err := Cleanup(ctx, database.DB, doneDays, failedDays)
+	n, err := Cleanup(ctx, database.DB, doneDays, failedDays, h)
 	if err != nil {
 		slog.Error("retention sweep", "err", err)
 		return
@@ -54,7 +67,11 @@ type groupAge struct {
 
 // Cleanup drops fully terminal dispatch groups past their retention window, keyed
 // by the record's last updated_at (§3.1 ⑧).
-func Cleanup(ctx context.Context, db *sql.DB, doneDays, failedDays int) (int, error) {
+func Cleanup(ctx context.Context, db *sql.DB, doneDays, failedDays int, hooks ...Hooks) (int, error) {
+	var h Hooks
+	if len(hooks) > 0 {
+		h = hooks[0]
+	}
 	rows, err := db.QueryContext(ctx, `SELECT group_id, MAX(updated_at) AS last_at,
 		SUM(status = 'FAILED') AS failed,
 		SUM(status IN ('WAITING','PENDING','RUNNING')) AS active
@@ -94,17 +111,36 @@ func Cleanup(ctx context.Context, db *sql.DB, doneDays, failedDays int) (int, er
 	}
 
 	removed := 0
+	touchedVideos := make(map[uint64]struct{})
+	defer func() {
+		if h.Hub == nil || removed == 0 {
+			return
+		}
+		if len(touchedVideos) > 0 {
+			for vid := range touchedVideos {
+				h.Hub.Publish(vid)
+			}
+		} else {
+			h.Hub.Publish(0)
+		}
+	}()
 	for _, g := range stale {
 		cutoff := cutoffFor(now, doneDays)
 		if g.failed > 0 {
 			cutoff = cutoffFor(now, failedDays)
 		}
-		ok, err := deleteExpiredGroup(ctx, db, g.groupID, cutoff)
+		vid, taskIDs, ok, err := deleteExpiredGroup(ctx, db, g.groupID, cutoff)
 		if err != nil {
 			return removed, err
 		}
 		if ok {
 			removed++
+			if h.Live != nil {
+				h.Live.DeleteGroup(context.WithoutCancel(ctx), g.groupID, taskIDs...)
+			}
+			if vid > 0 {
+				touchedVideos[vid] = struct{}{}
+			}
 		}
 	}
 	return removed, nil
@@ -120,10 +156,10 @@ func cutoffFor(now time.Time, days int) time.Time {
 // deleteExpiredGroup follows the same video_item -> video_task lock order as
 // close/retry/deleteTaskGroup so a concurrent retry cannot revive half a group
 // while retention deletes the rest (§3.1 ⑧).
-func deleteExpiredGroup(ctx context.Context, db *sql.DB, groupID uint64, cutoff time.Time) (bool, error) {
+func deleteExpiredGroup(ctx context.Context, db *sql.DB, groupID uint64, cutoff time.Time) (uint64, []uint64, bool, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return 0, nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -131,32 +167,33 @@ func deleteExpiredGroup(ctx context.Context, db *sql.DB, groupID uint64, cutoff 
 	if err := tx.QueryRowContext(ctx,
 		"SELECT video_item_id FROM video_task WHERE group_id = ? LIMIT 1", groupID).Scan(&videoID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
+			return 0, nil, false, nil
 		}
-		return false, err
+		return 0, nil, false, err
 	}
 	if err := tasks.LockVideo(ctx, tx, videoID); err != nil && !errors.Is(err, tasks.ErrVideoNotFound) {
-		return false, err
+		return 0, nil, false, err
 	}
 
 	rows, err := tx.QueryContext(ctx,
-		"SELECT status, updated_at FROM video_task WHERE group_id = ? FOR UPDATE", groupID)
+		"SELECT id, status, updated_at FROM video_task WHERE group_id = ? FOR UPDATE", groupID)
 	if err != nil {
-		return false, err
+		return 0, nil, false, err
 	}
-	count := 0
+	var taskIDs []uint64
 	var latest time.Time
 	eligible := true
 	for rows.Next() {
 		var (
+			id     uint64
 			status string
 			upd    time.Time
 		)
-		if err := rows.Scan(&status, &upd); err != nil {
+		if err := rows.Scan(&id, &status, &upd); err != nil {
 			_ = rows.Close()
-			return false, err
+			return 0, nil, false, err
 		}
-		count++
+		taskIDs = append(taskIDs, id)
 		if !tasks.IsTerminal(status) {
 			eligible = false
 		}
@@ -166,18 +203,18 @@ func deleteExpiredGroup(ctx context.Context, db *sql.DB, groupID uint64, cutoff 
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return false, err
+		return 0, nil, false, err
 	}
 	_ = rows.Close()
 
-	if count == 0 || !eligible || !latest.Before(cutoff) {
-		return false, nil
+	if len(taskIDs) == 0 || !eligible || !latest.Before(cutoff) {
+		return 0, nil, false, nil
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM video_task WHERE group_id = ?", groupID); err != nil {
-		return false, err
+		return 0, nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return false, err
+		return 0, nil, false, err
 	}
-	return true, nil
+	return videoID, taskIDs, true, nil
 }

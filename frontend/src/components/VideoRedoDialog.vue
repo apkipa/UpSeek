@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch, type Component } from 'vue'
-import { AudioLines, Captions, Film, LoaderCircle, ScanSearch, Sparkles, Wand2 } from '@lucide/vue'
+import { AudioLines, Captions, Film, LayoutGrid, LoaderCircle, ScanSearch, Sparkles, Wand2 } from '@lucide/vue'
 import type { Snapshot, Video } from '../api'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
@@ -60,22 +60,38 @@ const options = computed<RedoOption[]>(() => {
       desc: '重新解码抽帧并编码至当前启用的向量空间。',
       icon: ScanSearch,
       badge: v.visual_state === 'OUTDATED' ? { text: '空间已过期', variant: 'warn' } : undefined,
-      disabledReason: !v.has_video
-        ? '无原视频流'
-        : hasActiveSlot(['VISUAL', 'FETCH', 'DEMUX'])
-          ? '相关任务运行中'
-          : undefined,
+      disabledReason: hasActiveSlot(['VISUAL', 'FETCH', 'DEMUX'])
+        ? '相关任务运行中'
+        : v.media_status !== 'READY'
+          ? '媒体尚未就绪'
+          : !v.has_video
+            ? '无原视频流'
+            : undefined,
     },
     {
       target: 'asr',
       title: '语音识别与台词索引',
       desc: '重新运行 ASR 语音转写，并同步更新台词检索索引。',
       icon: AudioLines,
-      disabledReason: v.media_status !== 'READY'
-        ? '媒体尚未就绪'
-        : hasActiveSlot(['ASR', 'FETCH', 'DEMUX'])
-          ? '相关任务运行中'
+      disabledReason: hasActiveSlot(['ASR', 'FETCH', 'DEMUX', 'SUMMARY'])
+        ? '相关任务运行中'
+        : v.media_status !== 'READY'
+          ? '媒体尚未就绪'
           : undefined,
+    },
+    {
+      target: 'sprite',
+      title: '时间轴雪碧图',
+      desc: '从已归档原视频流按当前母版配置重新截取悬停预览雪碧图（零外网请求）。',
+      icon: LayoutGrid,
+      badge: v.has_video && !v.sprite_hash && v.sprite_status !== 'EMPTY' ? { text: '待生成' } : undefined,
+      disabledReason: hasActiveSlot(['SPRITE', 'FETCH', 'DEMUX', 'SUMMARY'])
+        ? '相关任务运行中'
+        : v.media_status !== 'READY'
+          ? '媒体尚未就绪'
+          : !v.has_video
+            ? '无原视频流'
+            : undefined,
     },
     {
       target: 'index',
@@ -90,11 +106,13 @@ const options = computed<RedoOption[]>(() => {
       title: 'AI 章节导读',
       desc: '基于当前可用字幕轨重新调用导读模型生成摘要与章节。',
       icon: Sparkles,
-      disabledReason: v.cc_status !== 'READY' && v.asr_status !== 'READY'
-        ? '尚无可用字幕轨'
-        : hasActiveSlot(['SUMMARY'])
-          ? '导读生成中'
-          : undefined,
+      disabledReason: hasActiveSlot(['SUMMARY'])
+        ? '导读生成中'
+        : hasActiveSlot(['FETCH', 'DEMUX', 'ASR', 'SPRITE'])
+          ? '相关任务运行中'
+          : v.cc_status !== 'READY' && v.asr_status !== 'READY'
+            ? '尚无可用字幕轨'
+            : undefined,
     },
   ]
 
@@ -103,12 +121,12 @@ const options = computed<RedoOption[]>(() => {
       target: 'media',
       title: '媒体与全量索引（不含导读）',
       desc: v.ingest_mode === 'FILE_UPLOAD'
-        ? '从已存原片重新解复用音轨与封面，并串联重跑语音识别和画面索引。'
-        : '重新拉取源站音视频与 CC 字幕，并串联重跑语音识别和画面索引。',
+        ? '从已存原片重新解复用音轨与封面，并串联重跑语音识别、雪碧图和画面索引。'
+        : '重新拉取源站音视频与 CC 字幕，并串联重跑语音识别、雪碧图和画面索引。',
       icon: Film,
       disabledReason: v.ingest_mode === 'URL_FETCH' && !v.source_url
         ? '缺少源站链接'
-        : hasActiveSlot(['FETCH', 'DEMUX', 'ASR', 'VISUAL'])
+        : hasActiveSlot(['FETCH', 'DEMUX', 'ASR', 'SPRITE', 'VISUAL', 'SUMMARY'])
           ? '相关任务运行中'
           : undefined,
     })

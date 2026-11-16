@@ -62,6 +62,7 @@ var llmLimiter = throttle.New(2, 1)
 
 type VisionLLM interface {
 	CompleteJSONWithImage(ctx context.Context, system, user, imageURL string, schema map[string]any) ([]byte, error)
+	CompleteJSONWithImages(ctx context.Context, system, user string, imageURLs []string, schema map[string]any) ([]byte, error)
 }
 
 // HTTPLLM speaks the OpenAI-compatible /chat/completions contract over SSE
@@ -92,34 +93,49 @@ func NewHTTPLLM(base, key, model string) *HTTPLLM {
 func (c *HTTPLLM) Name() string { return c.model }
 
 func (c *HTTPLLM) CompleteJSON(ctx context.Context, system, user string, schema map[string]any) ([]byte, error) {
-	return c.complete(ctx, system, user, "", schema)
+	return c.complete(ctx, system, user, nil, schema)
 }
 
 func (c *HTTPLLM) CompleteJSONWithImage(ctx context.Context, system, user, imageURL string, schema map[string]any) ([]byte, error) {
-	return c.complete(ctx, system, user, imageURL, schema)
+	var imgs []string
+	if imageURL != "" {
+		imgs = []string{imageURL}
+	}
+	return c.complete(ctx, system, user, imgs, schema)
 }
 
-func (c *HTTPLLM) complete(ctx context.Context, system, user, imageURL string, _ map[string]any) ([]byte, error) {
+func (c *HTTPLLM) CompleteJSONWithImages(ctx context.Context, system, user string, imageURLs []string, schema map[string]any) ([]byte, error) {
+	return c.complete(ctx, system, user, imageURLs, schema)
+}
+
+func (c *HTTPLLM) complete(ctx context.Context, system, user string, imageURLs []string, _ map[string]any) ([]byte, error) {
 	if err := llmLimiter.Wait(ctx); err != nil {
 		return nil, err
 	}
-	out, retryNoFormat, err := c.doStreamAttempt(ctx, system, user, imageURL, true)
+	out, retryNoFormat, err := c.doStreamAttempt(ctx, system, user, imageURLs, true)
 	if err != nil && retryNoFormat {
-		out, _, err = c.doStreamAttempt(ctx, system, user, imageURL, false)
+		out, _, err = c.doStreamAttempt(ctx, system, user, imageURLs, false)
 	}
 	return out, err
 }
 
 func (c *HTTPLLM) doStreamAttempt(
 	ctx context.Context,
-	system, user, imageURL string,
+	system, user string,
+	imageURLs []string,
 	useJSONObject bool,
 ) ([]byte, bool, error) {
 	var userContent any = user
-	if imageURL != "" {
-		userContent = []any{
-			map[string]any{"type": "text", "text": user},
-			map[string]any{"type": "image_url", "image_url": map[string]any{"url": imageURL}},
+	if len(imageURLs) > 0 {
+		parts := make([]any, 0, 1+len(imageURLs))
+		parts = append(parts, map[string]any{"type": "text", "text": user})
+		for _, u := range imageURLs {
+			if u != "" {
+				parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": u}})
+			}
+		}
+		if len(parts) > 1 {
+			userContent = parts
 		}
 	}
 	body := map[string]any{

@@ -25,6 +25,7 @@ import {
   TriangleAlert,
   ImagePlus,
   Crop,
+  LayoutGrid,
 } from '@lucide/vue'
 import { api, fmtSeconds, type Snapshot, type SubtitleHit, type TaskRow, type Video, type VisualHit } from '../api'
 import AlertBanner from '../components/AlertBanner.vue'
@@ -35,6 +36,7 @@ import SegmentedBar from '../components/SegmentedBar.vue'
 import SegmentedItem from '../components/SegmentedItem.vue'
 import VideoCover from '../components/VideoCover.vue'
 import VideoRedoDialog from '../components/VideoRedoDialog.vue'
+import VideoTimelineScrubber from '../components/VideoTimelineScrubber.vue'
 import VisualHitsDrawer from '../components/VisualHitsDrawer.vue'
 import VisualTimelineBar from '../components/VisualTimelineBar.vue'
 import { Badge } from '../components/ui/badge'
@@ -63,8 +65,9 @@ const TASK_STAGE_ORDER: Record<string, number> = {
   FETCH: 1,
   DEMUX: 2,
   ASR: 3,
-  VISUAL: 4,
-  SUMMARY: 5,
+  SPRITE: 4,
+  VISUAL: 5,
+  SUMMARY: 6,
 }
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
@@ -240,10 +243,13 @@ function applySnapshotToVideo(snap: Snapshot) {
   const v = video.value
   if (!v || v.id !== snap.video_item_id) return
   v.duration_sec = snap.duration_sec
+  if (snap.has_video !== undefined) v.has_video = snap.has_video
   v.cover_hash = snap.cover_hash
+  v.sprite_hash = snap.sprite_hash
   v.media_status = snap.media_status
   v.cc_status = snap.cc_status
   v.asr_status = snap.asr_status
+  v.sprite_status = snap.sprite_status
   v.visual_status = snap.visual_status
   v.visual_state = snap.visual_state
   v.visual_model = snap.visual_model
@@ -748,6 +754,8 @@ function taskIcon(type: string, status: string): Component {
       return Film
     case 'ASR':
       return AudioLines
+    case 'SPRITE':
+      return LayoutGrid
     case 'VISUAL':
       return ScanSearch
     case 'SUMMARY':
@@ -841,9 +849,11 @@ function jump(url: string | undefined) {
 
     <template v-else-if="video">
       <!-- Hero media card: continuous left column next to 16:9 cover with zero dead vertical whitespace -->
-      <Card
-        class="relative overflow-hidden p-5 after:pointer-events-none after:absolute after:-top-[120px] after:-right-20 after:size-80 after:bg-[radial-gradient(circle,rgba(124,150,255,.10),transparent_68%)] after:content-[''] max-[640px]:p-4"
-      >
+      <Card class="relative p-5 max-[640px]:p-4">
+        <div
+          aria-hidden="true"
+          class="pointer-events-none absolute inset-0 overflow-hidden rounded-[inherit] after:absolute after:-top-[120px] after:-right-20 after:size-80 after:bg-[radial-gradient(circle,rgba(124,150,255,.10),transparent_68%)] after:content-['']"
+        />
         <div class="relative z-10 grid grid-cols-[minmax(0,1fr)_248px] items-start gap-5 max-[760px]:grid-cols-1 max-[760px]:gap-3.5">
           <div class="grid min-w-0 content-start gap-2.5">
             <div class="grid gap-1">
@@ -977,6 +987,17 @@ function jump(url: string | undefined) {
             <VideoCover :id="video.id" :hash="video.cover_hash" :alt="video.title" />
           </div>
         </div>
+
+        <VideoTimelineScrubber
+          v-if="video.sprite_hash"
+          class="relative z-20 mt-3.5 border-t border-border/65 pt-3"
+          :video-id="video.id"
+          :sprite-hash="video.sprite_hash"
+          :duration-sec="video.duration_sec"
+          :platform="video.platform"
+          :source-url="video.source_url"
+          :chapters="summary?.chapters"
+        />
 
         <AlertBanner v-if="video.visual_state === 'OUTDATED'" tone="warn" class="relative z-10 mt-3.5">
           <span>画面索引属于旧模型空间（{{ video.visual_model || "未知" }}），与当前激活空间不同：可重做画面索引，或切回原模型。</span>
@@ -1257,6 +1278,8 @@ function jump(url: string | undefined) {
 
         <div v-if="visualHits.length" class="grid gap-2.5 rounded-[10px] border border-border bg-surface-empty p-3">
           <VisualTimelineBar
+            :video-id="video.id"
+            :sprite-hash="video.sprite_hash"
             :hits="visualHits"
             :duration-sec="video.duration_sec"
             :score-range="inVideoScoreRange"

@@ -105,6 +105,7 @@ function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
         progress_text: '请求摘要模型生成章节',
       },
       { id: 4, group_id: 10, type: 'VISUAL', status: 'DONE', retry_count: 0, error_msg: null, progress: 100 },
+      { id: 6, group_id: 10, type: 'SPRITE', status: 'DONE', retry_count: 0, error_msg: null, progress: 100 },
     ],
     group_id: 12,
     failed_group_id: 0,
@@ -137,11 +138,12 @@ describe('VideoDetail UI & interactions', () => {
     expect(wrapper.text()).toContain('连接中断，正在重连')
     expect(wrapper.text()).toContain('立即重连')
 
-    // Canonical stage order: 媒体抓取 -> 语音识别 -> 画面索引 -> AI 导读
+    // Canonical stage order: 媒体抓取 -> 语音识别 -> 雪碧图 -> 画面索引 -> AI 导读
     const statusArea = wrapper.find('[aria-label="任务状态"]')
     const statusText = statusArea.text()
     expect(statusText.indexOf('媒体抓取')).toBeLessThan(statusText.indexOf('语音识别'))
-    expect(statusText.indexOf('语音识别')).toBeLessThan(statusText.indexOf('画面索引'))
+    expect(statusText.indexOf('语音识别')).toBeLessThan(statusText.indexOf('雪碧图'))
+    expect(statusText.indexOf('雪碧图')).toBeLessThan(statusText.indexOf('画面索引'))
     expect(statusText.indexOf('画面索引')).toBeLessThan(statusText.indexOf('AI 导读'))
 
     // While SUMMARY is RUNNING without an existing summary, show live progress rather than "尚未生成导读"
@@ -289,6 +291,37 @@ describe('VideoDetail UI & interactions', () => {
       filters: { video_item_id: 42 },
       page: 1,
     })
+
+    wrapper.unmount()
+  })
+
+  it('mounts timeline hover scrubber when sprite_hash is present', async () => {
+    const hash = 'cd'.repeat(32)
+    vi.spyOn(api, 'video').mockResolvedValue(
+      makeVideo({ sprite_hash: hash, sprite_status: 'READY', task_status: 'DONE' }),
+    )
+    vi.spyOn(api, 'snapshot').mockResolvedValue(
+      makeSnapshot({ sprite_hash: hash, sprite_status: 'READY', tasks: [] }),
+    )
+    vi.spyOn(api, 'summary').mockResolvedValue({ available: false })
+    const manifestSpy = vi.spyOn(api, 'spriteManifest').mockResolvedValue({
+      sprite_hash: hash,
+      tile_w: 320,
+      tile_h: 180,
+      cols: 10,
+      rows: 10,
+      timestamps: [0, 5, 10, 15, 20],
+      pages: [{ offset: 0, size: 12000, width: 1600, height: 180, cols: 5, rows: 1, count: 5 }],
+    })
+
+    const wrapper = mount(VideoDetail, {
+      attachTo: document.body,
+      props: { id: 42, role: 'ADMIN' },
+    })
+    await flushPromises()
+
+    expect(manifestSpy).toHaveBeenCalledWith(42, hash)
+    expect(wrapper.find('[data-testid="video-timeline-scrubber"]').exists()).toBe(true)
 
     wrapper.unmount()
   })

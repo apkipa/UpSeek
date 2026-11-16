@@ -28,6 +28,7 @@ func NewMemoryTransport(bufSize int) *MemoryTransport {
 			"FETCH":   make(chan WorkMessage, bufSize),
 			"DEMUX":   make(chan WorkMessage, bufSize),
 			"ASR":     make(chan WorkMessage, bufSize),
+			"SPRITE":  make(chan WorkMessage, bufSize),
 			"VISUAL":  make(chan WorkMessage, bufSize),
 			"SUMMARY": make(chan WorkMessage, bufSize),
 		},

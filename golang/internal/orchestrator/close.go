@@ -17,12 +17,15 @@ import (
 
 	"upseek/internal/blob"
 	"upseek/internal/cas"
+	"upseek/internal/cluster"
 	"upseek/internal/db"
 	"upseek/internal/extractor"
+	"upseek/internal/media"
 	"upseek/internal/progress"
 	"upseek/internal/providers"
 	"upseek/internal/queue"
 	"upseek/internal/search"
+	"upseek/internal/sprite"
 	"upseek/internal/tasklive"
 	"upseek/internal/tasks"
 	"upseek/internal/vector"
@@ -210,6 +213,7 @@ type promotedBlobs struct {
 	avatar  []byte
 	cc      []byte
 	asr     []byte
+	sprite  []byte
 	summary []byte
 
 	visualSpace  string
@@ -376,6 +380,13 @@ func (s *Service) prepareOutputs(ctx context.Context, row *tasks.Row, res queue.
 			return out, fmt.Errorf("promote asr: %w", err)
 		}
 
+	case tasks.TypeSprite:
+		if res.Sprite != nil {
+			if out.sprite, err = s.promoteStaged(ctx, res.Sprite); err != nil {
+				return out, fmt.Errorf("promote sprite: %w", err)
+			}
+		}
+
 	case tasks.TypeSummary:
 		if res.Summary != nil {
 			if out.summary, err = s.promoteStaged(ctx, res.Summary); err != nil {
@@ -522,6 +533,31 @@ func (s *Service) applyFacts(ctx context.Context, tx *sql.Tx, row *tasks.Row, re
 			return fmt.Errorf("applyFacts(ASR): %w", err)
 		}
 		if err := cas.EnqueueReplaced(ctx, tx, cas.DefaultReplaceGrace, oldASR, p.asr); err != nil {
+			return err
+		}
+
+	case tasks.TypeSprite:
+		var oldSprite []byte
+		if err := tx.QueryRowContext(ctx,
+			"SELECT sprite_hash FROM video_item WHERE id = ?", row.VideoItemID).Scan(&oldSprite); err != nil {
+			return fmt.Errorf("applyFacts(SPRITE): %w", err)
+		}
+		status := tasks.TrackEmpty
+		if len(p.sprite) == 32 {
+			status = tasks.TrackReady
+		}
+		var backfillDur uint32
+		if res.DurationSec != nil && *res.DurationSec > 0 {
+			backfillDur = uint32(math.Round(*res.DurationSec))
+		}
+		if _, err := tx.ExecContext(ctx,
+			"UPDATE video_item SET sprite_status = ?, sprite_hash = ?, "+
+				"duration_sec = CASE WHEN duration_sec = 0 AND ? > 0 THEN ? ELSE duration_sec END "+
+				"WHERE id = ?",
+			status, nullableBytes(p.sprite), backfillDur, backfillDur, row.VideoItemID); err != nil {
+			return fmt.Errorf("applyFacts(SPRITE): %w", err)
+		}
+		if err := cas.EnqueueReplaced(ctx, tx, cas.DefaultReplaceGrace, oldSprite, p.sprite); err != nil {
 			return err
 		}
 
@@ -772,19 +808,20 @@ func (s *Service) BuildWorkMessage(ctx context.Context, taskID uint64) (*queue.W
 		coverHash   []byte
 		ccHash      []byte
 		asrHash     []byte
+		spriteHash  []byte
 		platform    string
 		creatorName string
 	)
 	err = s.db.QueryRowContext(ctx,
 		"SELECT v.creator_id, v.source_url, v.title, v.part_title, "+
 			"COALESCE(v.description, ''), v.duration_sec, v.pub_time, v.tags_json, "+
-			"v.video_hash, v.audio_hash, v.cover_hash, v.cc_hash, v.asr_hash, "+
+			"v.video_hash, v.audio_hash, v.cover_hash, v.cc_hash, v.asr_hash, v.sprite_hash, "+
 			"c.platform, c.name "+
 			"FROM video_item v JOIN creator c ON c.id = v.creator_id WHERE v.id = ?",
 		row.VideoItemID).Scan(
 		&creatorID, &sourceURL, &title, &partTitle,
 		&description, &durationSec, &pubTime, &tagsJSON,
-		&videoHash, &audioHash, &coverHash, &ccHash, &asrHash,
+		&videoHash, &audioHash, &coverHash, &ccHash, &asrHash, &spriteHash,
 		&platform, &creatorName,
 	)
 	if err != nil {
@@ -812,6 +849,7 @@ func (s *Service) BuildWorkMessage(ctx context.Context, taskID uint64) (*queue.W
 		CoverHash:   cas.EncodeHex(coverHash),
 		CCHash:      cas.EncodeHex(ccHash),
 		ASRHash:     cas.EncodeHex(asrHash),
+		SpriteHash:  cas.EncodeHex(spriteHash),
 		CreatorName: creatorName,
 		Title:       title,
 		PartTitle:   partTitle,
@@ -842,6 +880,21 @@ func (s *Service) BuildWorkMessage(ctx context.Context, taskID uint64) (*queue.W
 			return nil, errors.New("DEMUX task missing video_item.video_hash")
 		}
 
+	case tasks.TypeSprite:
+		if wm.VideoHash == "" {
+			return nil, errors.New("SPRITE task missing video_item.video_hash")
+		}
+		minInt := sprite.DefaultMasterMinIntervalSec
+		maxSheets := sprite.DefaultMasterMaxSheets
+		if s.cfg != nil {
+			minInt = s.cfg.Int(ctx, "sprite.master", "min_interval_sec", minInt)
+			maxSheets = s.cfg.Int(ctx, "sprite.master", "max_sheets", maxSheets)
+		}
+		wm.SpriteSpec = &queue.SpriteMasterSpec{
+			MinIntervalSec: minInt,
+			MaxSheets:      maxSheets,
+		}
+
 	case tasks.TypeASR:
 		wm.Hotwords = BuildHotwords(creatorName, tagsJSON)
 		if s.cfg != nil {
@@ -864,6 +917,19 @@ func (s *Service) BuildWorkMessage(ctx context.Context, taskID uint64) (*queue.W
 				s.pinPayloadField(ctx, row.ID, payloadMap, "space", spec.Space)
 			}
 		}
+		madThr := media.DefaultFold.MADThreshold
+		maxGap := int(media.DefaultFold.MaxGapSec)
+		tau := cluster.DefaultClusterTau
+		if s.cfg != nil {
+			madThr = s.cfg.Float(ctx, "visual.frames", "mad_threshold", madThr)
+			maxGap = s.cfg.Int(ctx, "visual.frames", "max_gap_sec", maxGap)
+			tau = s.cfg.Float(ctx, "visual.frames", "cluster_tau", tau)
+		}
+		wm.VisualFrames = &queue.VisualFramesSpec{
+			MADThreshold: madThr,
+			MaxGapSec:    maxGap,
+			ClusterTau:   tau,
+		}
 
 	case tasks.TypeSummary:
 		if s.cfg != nil {
@@ -875,6 +941,22 @@ func (s *Service) BuildWorkMessage(ctx context.Context, taskID uint64) (*queue.W
 			if _, has := payloadMap["model"]; !has && spec.Model != "" {
 				s.pinPayloadField(ctx, row.ID, payloadMap, "model", spec.Model)
 			}
+		}
+		sumMin := sprite.DefaultSummaryMinIntervalSec
+		sumCols := sprite.DefaultSummaryCols
+		sumRows := sprite.DefaultSummaryRows
+		sumMax := sprite.DefaultSummaryMaxSheets
+		if s.cfg != nil {
+			sumMin = s.cfg.Int(ctx, "summary.sprite", "min_interval_sec", sumMin)
+			sumCols = s.cfg.Int(ctx, "summary.sprite", "cols", sumCols)
+			sumRows = s.cfg.Int(ctx, "summary.sprite", "rows", sumRows)
+			sumMax = s.cfg.Int(ctx, "summary.sprite", "max_sheets", sumMax)
+		}
+		wm.SummarySprite = &queue.SummarySpriteSpec{
+			MinIntervalSec: sumMin,
+			Cols:           sumCols,
+			Rows:           sumRows,
+			MaxSheets:      sumMax,
 		}
 	}
 

@@ -157,6 +157,8 @@ func (s *Server) Router() *gin.Engine {
 	authed.GET("/videos", s.requireRole("VIEWER"), s.listVideos)
 	authed.GET("/videos/:id", s.requireRole("VIEWER"), s.getVideo)
 	authed.GET("/videos/:id/cover", s.requireRole("VIEWER"), s.getCover)
+	authed.GET("/videos/:id/sprite", s.requireRole("VIEWER"), s.getSpriteManifest)
+	authed.GET("/videos/:id/sprite/:page", s.requireRole("VIEWER"), s.getSpritePage)
 	authed.POST("/videos", s.requireRole("MEMBER"), s.rateLimit("ingest"), s.createVideo)
 	authed.DELETE("/videos/:id", s.requireRole("ADMIN"), s.deleteVideo)
 
@@ -166,6 +168,9 @@ func (s *Server) Router() *gin.Engine {
 	authed.DELETE("/uploads/:session_id", s.requireRole("MEMBER"), s.uploadAbort)
 
 	authed.GET("/tasks", s.requireRole("MEMBER"), s.listTasks)
+	authed.GET("/tasks/events", s.requireRole("MEMBER"), s.taskEvents)
+	authed.POST("/tasks/cleanup", s.requireRole("MEMBER"), s.cleanupTasks)
+	authed.POST("/tasks/retry-failed", s.requireRole("MEMBER"), s.retryFailedTasks)
 	authed.GET("/tasks/:group_id/logs", s.requireRole("MEMBER"), s.getTaskLogs)
 	authed.POST("/tasks/:group_id/retry", s.requireRole("MEMBER"), s.retryTaskGroup)
 	authed.POST("/tasks/:group_id/cancel", s.requireRole("MEMBER"), s.cancelTaskGroup)

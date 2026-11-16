@@ -7,7 +7,27 @@ export interface Me {
 }
 
 export type TrackStatus = 'PENDING' | 'READY' | 'EMPTY'
-export type TaskType = 'FETCH' | 'DEMUX' | 'ASR' | 'VISUAL' | 'SUMMARY'
+export type TaskType = 'FETCH' | 'DEMUX' | 'ASR' | 'SPRITE' | 'VISUAL' | 'SUMMARY'
+
+export interface SpritePageMeta {
+  offset: number
+  size: number
+  width: number
+  height: number
+  cols: number
+  rows: number
+  count: number
+}
+
+export interface SpriteManifest {
+  sprite_hash: string
+  tile_w: number
+  tile_h: number
+  cols: number
+  rows: number
+  timestamps: number[]
+  pages: SpritePageMeta[]
+}
 
 export interface Creator {
   id: number
@@ -67,6 +87,7 @@ export interface Video {
   ingest_mode: string
   duration_sec: number
   cover_hash: string
+  sprite_hash?: string
   has_video: boolean
   source_url: string
   description: string | null
@@ -77,6 +98,7 @@ export interface Video {
   media_status: TrackStatus
   cc_status: TrackStatus
   asr_status: TrackStatus
+  sprite_status?: TrackStatus
   visual_status: TrackStatus
   summary_status: TrackStatus
   norm_version: number
@@ -171,20 +193,31 @@ export interface TaskGroup {
   members: TaskRow[]
 }
 
+export interface TaskSummaryCounts {
+  processing: number
+  retryable: number
+  done: number
+  terminal: number
+}
+
 export interface TaskPage {
   items: TaskGroup[]
   total: number
   page: number
   size: number
+  summary?: TaskSummaryCounts
 }
 
 export interface Snapshot {
   video_item_id: number
   duration_sec: number
+  has_video?: boolean
   cover_hash: string
+  sprite_hash?: string
   media_status: TrackStatus
   cc_status: TrackStatus
   asr_status: TrackStatus
+  sprite_status?: TrackStatus
   visual_status: TrackStatus
   visual_state: string
   visual_model: string
@@ -220,6 +253,7 @@ export interface SubtitleVideo {
   duration_sec: number
   pub_time?: string | null
   cover_hash: string
+  sprite_hash?: string
   source_url: string
   media_status: TrackStatus
   score: number
@@ -244,6 +278,7 @@ export interface VisualVideo {
   duration_sec: number
   pub_time?: string | null
   cover_hash: string
+  sprite_hash?: string
   source_url: string
   media_status: TrackStatus
   score: number
@@ -519,6 +554,12 @@ export const api = {
   // ?h={cover_hash} unlocks 1-year private immutable caching on CAS blobs.
   cover: (id: number, coverHash = '') =>
     '/api/v1/videos/' + id + '/cover' + (coverHash ? '?h=' + encodeURIComponent(coverHash) : ''),
+  spriteManifest: (id: number, spriteHash = '') =>
+    call<SpriteManifest>(
+      '/api/v1/videos/' + id + '/sprite' + (spriteHash ? '?h=' + encodeURIComponent(spriteHash) : ''),
+    ),
+  spritePageUrl: (id: number, page: number, spriteHash = '') =>
+    '/api/v1/videos/' + id + '/sprite/' + page + (spriteHash ? '?h=' + encodeURIComponent(spriteHash) : ''),
   extractPreview: (url: string, limit = 20, signal?: AbortSignal) =>
     call<PreviewExtractResponse>(
       '/api/v1/extract/preview',
@@ -573,6 +614,16 @@ export const api = {
   retryTask: (groupId: number) => call<{ group_id: number; reset: number[] }>('/api/v1/tasks/' + groupId + '/retry', { method: 'POST' }),
   cancelTask: (groupId: number) => call<{ group_id: number; cancelled: number }>('/api/v1/tasks/' + groupId + '/cancel', { method: 'POST' }),
   deleteTask: (groupId: number) => call<{ deleted: number }>('/api/v1/tasks/' + groupId, { method: 'DELETE' }),
+  cleanupTasks: (scope: 'done' | 'all', videoId?: number) =>
+    call<{ deleted_groups: number; deleted_tasks: number }>(
+      '/api/v1/tasks/cleanup',
+      jsonInit(videoId ? { scope, video_item_id: videoId } : { scope }),
+    ),
+  retryFailedTasks: (videoId?: number) =>
+    call<{ retried_groups: number; reset_tasks: number }>(
+      '/api/v1/tasks/retry-failed',
+      jsonInit(videoId ? { video_item_id: videoId } : {}),
+    ),
   triggerSummary: (id: number) => call<{ group_id: number; task_id: number }>('/api/v1/videos/' + id + '/summary', { method: 'POST' }),
   redoVideo: (id: number, target: string) =>
     call<{ group_id?: number; tasks?: Record<string, number>; reindexed?: number; norm_version?: number }>('/api/v1/videos/' + id + '/redo', jsonInit({ target }), 120_000),

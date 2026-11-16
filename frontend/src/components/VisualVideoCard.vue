@@ -51,6 +51,8 @@ function jumpTo(url: string | undefined) {
   >
     <div class="mt-0.5 grid gap-2">
       <VisualTimelineBar
+        :video-id="video.video_item_id"
+        :sprite-hash="video.sprite_hash"
         :hits="video.hits"
         :duration-sec="video.duration_sec"
         :score-range="scoreRange"

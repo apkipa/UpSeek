@@ -14,12 +14,12 @@
 ### 无 `ref_count` 列的事件驱动增量 Online GC
 - **背景**：CAS 共享对象需要安全的垃圾回收，常见直觉是在 `cas_blob` 上维护整数 `ref_count`。
 - **问题**：对象存储（S3）与关系库（MySQL）之间不存在跨系统事务；进程崩溃、重试或并发秒传极易造成 `ref_count` 永久漂移（多减导致误删在用资产，少减导致永久泄漏），而定时全表扫描在数据增长后代价过高。
-- **结论**：不设 `ref_count` 列。仅在「新晋升登记、重做替换旧哈希、删除视频行」三处事务内幂等写入 `cas_gc_queue(sha256, review_after)`；后台 GC 对到期哈希加 `cas_blob FOR UPDATE` 行锁（与并发晋升/秒传严格互斥），通过 `video_item` 6 个 `*_hash` 二级索引与 `creator.avatar_hash` 二级索引执行 `EXISTS` 判活，确认零引用后再调幂等 `DeleteObject`，实现零漂移与 $O(\text{变更量})$ 回收。
+- **结论**：不设 `ref_count` 列。仅在「新晋升登记、重做替换旧哈希、删除视频行」三处事务内幂等写入 `cas_gc_queue(sha256, review_after)`；后台 GC 对到期哈希加 `cas_blob FOR UPDATE` 行锁（与并发晋升/秒传严格互斥），通过 `video_item` 7 个 `*_hash` 二级索引与 `creator.avatar_hash` 二级索引执行 `EXISTS` 判活，确认零引用后再调幂等 `DeleteObject`，实现零漂移与 $O(\text{变更量})$ 回收。
 
 ### 显式轨道状态 + 内容哈希列（废除 `*_ver = task_id` 一列四用）
 - **背景**：v1 曾将 `video_item.{media,cc,asr,visual,summary}_ver` 指向产出该资产的 `video_task.id`，一列同时充当「三态枚举、S3 路径版本号、Qdrant 过滤键、前端缓存破坏键」。
 - **问题**：资产主表与历史任务表强耦合，无法独立清理过期 `video_task` 记录；无法自然表达“任务已完成但源视频确无 CC 字幕 / 无音轨”（缺席 $\ne$ 未跑完）；视觉检索每次查询完 Qdrant 都必须回表核对 `point.visual_ver == video_item.visual_ver` 过滤历史孤儿点，拖慢热路径且堆积陈旧向量。
-- **结论**：拆分为 5 个显式状态列（`PENDING | READY | EMPTY`）与 6 个 `BINARY(32)` 内容哈希列；`VISUAL` 收尾与视频删除时由 Master 直接对 Qdrant 执行 `DeleteByFilter(video_item_id) + Upsert` 原位覆盖，库内永无旧代孤儿点，检索端零版本过滤开销。
+- **结论**：拆分为 6 个显式状态列（`media_status` 为 `PENDING | READY`，其余五轨为 `PENDING | READY | EMPTY`）与 7 个 `BINARY(32)` 内容哈希列；`VISUAL` 收尾与视频删除时由 Master 直接对 Qdrant 执行 `DeleteByFilter(video_item_id) + Upsert` 原位覆盖，库内永无旧代孤儿点，检索端零版本过滤开销。
 
 ### 封面与头像 `?h={sha256}` 强不可变缓存（废除伪造 `ETag`）
 - **背景**：早期封面接口直接拼接查询参数构造响应 `ETag`，浏览器仍需发起条件请求往返，且查询参数与真实对象内容不一致时存在缓存污染隐患。
@@ -28,7 +28,7 @@
 ### 剥离客户端 `uploads` 会话（废除伪造来源键与全表硬唯一锁）
 - **背景**：v1 将浏览器分片上传也建成 `video_task` 行，并在 `video_item` 上对 `(creator_id, external_id, part_id)` 建强唯一索引；无外链的本地上传被迫伪造 `up_<uuid>` / `url_<hash>` 塞进 `external_id`。
 - **问题**：用户关掉网页即留下半截僵尸 `video_item` / `video_task`；平台私有标识（B 站 `cid`、`page_no`）侵入主表模式；强唯一键既阻碍源站“换源重传”时并列保留新旧媒体快照，又迫使本地抢救性上传去请求可能已 404/风控的源站接口。
-- **结论**：`video_task` 只承载服务端可独立调度的 5 类算力工单；客户端上传剥离为 `redis-core` + S3 Multipart 纯字节会话（`tmp/uploads/{session_id}/raw`），`complete` 验算通过后才单事务建档，中途放弃零数据库残留。平台私有拉流参数收敛进 `Extractor` 与 `FETCH.payload_json`，主表仅留可重复的不透明软关联键 `source_key`（无源上传置空串 `''`），本地上传对可选 `source_url` 仅做纯离线规范化（0 外网请求），防重交由 `URL_FETCH` 建档行锁判重与 `FILE_UPLOAD` 的 `video_hash` 秒传软确认。
+- **结论**：`video_task` 只承载服务端可独立调度的 6 类算力工单；客户端上传剥离为 `redis-core` + S3 Multipart 纯字节会话（`tmp/uploads/{session_id}/raw`），`complete` 验算通过后才单事务建档，中途放弃零数据库残留。平台私有拉流参数收敛进 `Extractor` 与 `FETCH.payload_json`，主表仅留可重复的不透明软关联键 `source_key`（无源上传置空串 `''`），本地上传对可选 `source_url` 仅做纯离线规范化（0 外网请求），防重交由 `URL_FETCH` 建档行锁判重与 `FILE_UPLOAD` 的 `video_hash` 秒传软确认。
 
 ### 流式静帧折叠与 Master 内联建索引（废除 `FRAMES` 与 `INDEX` 工单）
 - **背景**：v1 设有独立 `FRAMES` 工单（抽帧打包落 S3 再由 `VISUAL` 拉回编码）与独立 `INDEX` 工单（异步建 Bleve 字幕倒排）。
@@ -61,13 +61,20 @@
 - **问题**：定位长视频任务无限重跑时发现 RocketMQ `5.0 ~ 5.5.x` Local Mode 存在上游续租缺陷（`LocalMessageService#changeInvisibleTime`）：当单 Topic 多 Tag 过滤或批量拉取使消息偏移量 `offset` 大于拉取起始点 `startOffset` 时，Broker 侧 `ChangeInvisibleTimeProcessor#appendCheckPointThenAckOrigin` 以 `ck.setStartOffset(offset)` 写入新 Checkpoint，但 `LocalMessageService` 组装返回给客户端的新 `ReceiptHandle` 时仍填入了旧的 `handle.getStartOffset()`。自第二次续租起，后续续租与最终 `Ack` 携带的 `startOffset` 均无法命中新 Checkpoint，每次续租到期都会向 `%RETRY%` 裂变出一条幽灵重投消息。
 - **结论**：Compose 切换为官方主干 **Cluster Mode**（独立 `rmqbroker` + `rmqproxy`，`ClusterMessageService` 经 `MQClientAPIImpl` 原生以 `offset` 构造新 `ReceiptHandle`，客户端无需侵入解析私有句柄格式）。同时保留纵深防线：`queue.RenewMessageLease` 在 RPC 报错或返回空句柄时回滚原 `ReceiptHandle`（防止 Go SDK 置空句柄），`WaitGroup` 串行等待续租协程退出后再发 `Ack`，且 Master 在任务进入终态或收到已终态任务的迟到 `TASK_EVENT` 时统一写 `tmp/cancel/{task_id}` 墓碑（重试派发前清理），确保任何至少一次重投都能被无状态 Worker 毫秒级短路。
 
+### 独立 `SPRITE` 节点与单包两级雪碧图（废除入口混装与临时多图散存）
+- **背景**：时间轴悬停预览与多模态 AI 导读均需要视频关键帧雪碧图。但前端预览需要高密度（如 B 站 `5s` 最小步长、`10×10` 分页至多 `18` 张共 `1,800` 帧，详参 [`docs/research/sprite_sheet_sampling.md`](research/sprite_sheet_sampling.md)），而多模态 LLM 视觉编码器单图长边约 `1024~1536px`，直接塞 `10×10` 会压糊文字且单次塞十几张消耗数万视觉 Token。
+- **为什么不塞进 `FETCH / DEMUX` 或 `VISUAL`**：塞进 `FETCH` 会迫使原本零落盘流式直传 S3 的外网拉流节点混入本地 FFmpeg 解码，且历史稿件补刷或调整母版参数时若走 `DEMUX` 特判 `payload_json` 会导致同一条 `URL_FETCH` 视频同时出现 `FETCH` 与 `DEMUX` 两个互斥入口状态；塞进 `VISUAL` 则把纯 CPU 预览资产强绑到慢速 GPU 服务与 `visual_model` 空间重算上，并阻塞导读。至于早年废除的 `FRAMES` 只是 `VISUAL` 上游用完即焚的临时跳板，而 `SPRITE` 是与 `ASR` 平级的一等持久化资产。
+- **结论**：
+  1. **中游对称分支 `FETCH|DEMUX → {ASR, SPRITE, VISUAL}` + `{ASR, SPRITE} → SUMMARY`**：`SPRITE` 仅读本地 `blobs/xx/{video_hash}` 做 Cgo 关键帧跳解，可独立 `redo("sprite")` 零外网补刷，同时解除自动导读对慢速 GPU `VISUAL` 的无谓等待。
+  2. **确定性单包容器 `USPR` + 两级解耦采样**：多张 `320×180 @ 10×10` WebP 分页与时间戳清单封装进单一 `USPR` 二进制对象（`video_item.sprite_hash` 一列接入无计数器 CAS Online GC，前端接口通过 S3 `Range` 零解包按页直出 WebP）；`SUMMARY` 阶段按 `sys_config`（`summary.sprite`，默认 `4×4` 最多 `18` 张）从母版等距挑格零缩放拼成 `1280×720` Contact Sheet 推送给多模态 LLM。
+
 ---
 
 ## 工程经验
 
 ### RocketMQ 5.5 启动与批量初始化踩坑
 - **Broker 冷启动首次向 NameServer 注册存在硬编码 `10s` 延迟，且健康检查不宜直接跑 `mqadmin`**：`BrokerController.start()` 末尾虽然同步调用了一次 `registerBrokerAll`，但 `BrokerOuterAPI.registerBrokerAll` 入口检查 `getAvailableNameSrvList().size() > 0`，而该列表由异步线程 `NettyRemotingClient.scanAvailableNameSrv()` 连接成功后才写入——冷启动时主线程跑在扫描线程之前，首次同步注册被静默跳过（无报错、无日志），真正的首次注册来自 `scheduleAtFixedRate(..., 10000L, ...)` 的 10 秒后定时触发。由于 `rmqproxy` 启动时自动建 `DefaultHeartBeatSyncerTopic` 与 `rocketmq-init` 均依赖 `DefaultCluster` 已在 NameServer 可见，健康判据必须验证「本轮启动已完成注册」而不能只看 `:10911` 端口；若健康检查直接调 `sh mqadmin clusterList`，每次探针都会拉起 `-Xms1g` JVM 并在退出时卡满 `NettyRemotingClient.shutdown()` -> `EventLoopGroup.shutdownGracefully()` 的硬编码 `2s` quietPeriod（单次耗时 `~3.3s` 且稳态持续轮询吃资源），因此 compose 改为在容器每次启动前向 `broker.log` 写入 `=== BOOT ===` 标记，由 `:10911` TCP + `awk` 检查标记后出现 `Registering current broker to name server completed`（单次 `~2ms`，配合 `start_interval: 500ms` 毫秒级放行）。同时官方 `mqnamesrv` / `mqbroker` / `mqproxy` 启动脚本未用 `exec`，直接运行会让 PID 1 `sh` 吞掉 `SIGTERM` 导致 `stop` 硬等 `10s` 触发 `SIGKILL` 并留下 `store/abort`，因此统一 `trap` 转发至 `mqshutdown` 优雅停机。
-- **`sh mqadmin` 单次调用耗时 `~3.3–3.6s`**：`tools.sh` 默认带 `-Xms1g` 起完整 JVM，且 `NettyRemotingClient.shutdown()` 无参调用 `shutdownGracefully()` 每次退出固定等待 `2s`；逐条创建 2 个业务 Topic + 6 个 `%DLQ%` + 7 个订阅组共 15 次调用需 `~55s`；改为 `updateTopicList` / `updateSubGroupList` 读 `deploy/rocketmq/{topics,groups}.json` 批量提交后，仅需 2~3 次 JVM 启动（`dev.sh` 热重启在配置与 `rmqbroker` 容器未变更时进一步跳过重复 `rocketmq-init`）。
+- **`sh mqadmin` 单次调用耗时 `~3.3–3.6s`**：`tools.sh` 默认带 `-Xms1g` 起完整 JVM，且 `NettyRemotingClient.shutdown()` 无参调用 `shutdownGracefully()` 每次退出固定等待 `2s`；逐条创建 2 个业务 Topic + 7 个 `%DLQ%` + 8 个订阅组共 17 次调用需 `~60s`；改为 `updateTopicList` / `updateSubGroupList` 读 `deploy/rocketmq/{topics,groups}.json` 批量提交后，仅需 2~3 次 JVM 启动（`dev.sh` 热重启在配置与 `rmqbroker` 容器未变更时进一步跳过重复 `rocketmq-init`）。
 - **批量 JSON 中 Topic 属性键必须带 `+` 补丁前缀**：`AttributeUtil#alterCurrentAttributes` 在新建与更新两条路径都把 `TopicConfig.attributes` 当作增量补丁解析，裸写 `"message.type": "DELAY"` 会报 `"only add attribute is supported while creating topic"` 或 `"wrong format key"`，必须写为 `"+message.type": "DELAY"`（落盘时自动剥除 `+`）。
 - **`apache/rocketmq:5.5.0` `updateTopicList` 批量早退上游缺陷（`apache/rocketmq#11519` / PR `#11520`，与 Proxy 模式无关）**：反编译 `AdminBrokerProcessor#updateAndCreateTopicList`（字节码偏移 `643–768`）及核对上游源码确认，该逻辑位于 Broker Remoting 管理面（`mqadmin` 直连 NameServer/Broker，不经过 `rmqproxy`）：遍历批量列表时只要遇到**第一个已存在且配置未变**的 Topic（如排首位的 `UPSEEK_INGEST_TASK`），就直接执行 `return response;` 提前结束整个方法，跳过排在后面的全部新增 Topic，而 `mqadmin` 仍打印成功并退出 `0`。因此 `deploy/rocketmq/init.sh` 先调 `topicList` 过滤出缺失子集再提交批量创建（修改已有 Topic 属性时手工跑单条 `updateTopic`）。
 

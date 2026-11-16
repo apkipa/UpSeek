@@ -52,6 +52,16 @@
     "attributes": {}
   },
   {
+    "topicName": "%DLQ%CG_GO_SPRITE",
+    "readQueueNums": 8,
+    "writeQueueNums": 8,
+    "perm": 6,
+    "topicFilterType": "SINGLE_TAG",
+    "topicSysFlag": 0,
+    "order": false,
+    "attributes": {}
+  },
+  {
     "topicName": "%DLQ%CG_GO_VISUAL",
     "readQueueNums": 8,
     "writeQueueNums": 8,

@@ -244,7 +244,7 @@ func main() {
 
 	go orch.RunRecoverStale(ctx, 5*time.Minute)
 	go cas.RunGC(ctx, database.DB, storage, 5*time.Minute)
-	go retention.Run(ctx, database, cfgStore, 24*time.Hour)
+	go retention.Run(ctx, database, cfgStore, 24*time.Hour, retention.Hooks{Live: live, Hub: hub})
 
 	sessions := auth.NewSessions(core, cfg.SessionTTL)
 	limiter := ratelimit.New(core, cfgStore)

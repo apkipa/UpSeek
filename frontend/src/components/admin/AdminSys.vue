@@ -559,7 +559,14 @@ onMounted(() => {
           :key="row.key"
           class="border-t border-border py-3.5 last:pb-0.5"
         >
-          <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-8 gap-y-3 max-[760px]:grid-cols-1">
+          <div
+            class="grid items-center gap-x-8 gap-y-3"
+            :class="
+              specOfKey(row.key).length >= 3
+                ? 'grid-cols-[minmax(240px,1fr)_auto] max-[1080px]:grid-cols-1'
+                : 'grid-cols-[minmax(220px,1fr)_auto] max-[760px]:grid-cols-1'
+            "
+          >
             <div class="grid min-w-0 gap-1">
               <div class="flex flex-wrap items-center gap-2">
                 <strong class="text-[13.5px] font-semibold">{{ row.title }}</strong>
@@ -597,7 +604,10 @@ onMounted(() => {
               </p>
             </div>
 
-            <div class="flex flex-wrap items-center justify-end gap-2 max-[760px]:justify-start">
+            <div
+              class="flex max-w-full flex-wrap items-center justify-end gap-2"
+              :class="specOfKey(row.key).length >= 3 ? 'max-[1080px]:justify-start' : 'max-[760px]:justify-start'"
+            >
               <template v-for="f in specOfKey(row.key)" :key="f.name">
                 <div v-if="f.type === 'bool'" class="inline-flex items-center gap-2.5">
                   <span
@@ -633,7 +643,7 @@ onMounted(() => {
                     :min="f.min"
                     :max="f.max"
                     :step="f.step"
-                    inputmode="numeric"
+                    :inputmode="f.type === 'float' ? 'decimal' : 'numeric'"
                     class="w-full min-w-0 flex-1 bg-transparent text-right text-[13px] text-foreground tabular-nums outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                     :value="textValue(row.key, f.name)"
                     :aria-label="fieldLabel(row.key, f.name)"

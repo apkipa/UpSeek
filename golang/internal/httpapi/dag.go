@@ -7,12 +7,13 @@ import (
 	"upseek/internal/tasks"
 )
 
-// fetchDAGNodes materializes the URL_FETCH compute graph: FETCH -> {ASR, VISUAL},
+// fetchDAGNodes materializes the URL_FETCH compute graph: FETCH -> {ASR, SPRITE, VISUAL},
 // plus SUMMARY when summary.auto is enabled (DESIGN_v2 §3.2).
 func (s *Server) fetchDAGNodes(ctx context.Context, fetchPayload any) []tasks.Node {
 	nodes := []tasks.Node{
 		{Type: tasks.TypeFetch, Payload: fetchPayload},
 		{Type: tasks.TypeASR},
+		{Type: tasks.TypeSprite},
 		{Type: tasks.TypeVisual},
 	}
 	if s.summaryAuto(ctx) {
@@ -21,12 +22,13 @@ func (s *Server) fetchDAGNodes(ctx context.Context, fetchPayload any) []tasks.No
 	return nodes
 }
 
-// demuxDAGNodes materializes the FILE_UPLOAD compute graph: DEMUX -> {ASR, VISUAL},
+// demuxDAGNodes materializes the FILE_UPLOAD compute graph: DEMUX -> {ASR, SPRITE, VISUAL},
 // plus SUMMARY when summary.auto is enabled (DESIGN_v2 §3.2).
 func (s *Server) demuxDAGNodes(ctx context.Context) []tasks.Node {
 	nodes := []tasks.Node{
 		{Type: tasks.TypeDemux},
 		{Type: tasks.TypeASR},
+		{Type: tasks.TypeSprite},
 		{Type: tasks.TypeVisual},
 	}
 	if s.summaryAuto(ctx) {

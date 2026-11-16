@@ -228,6 +228,42 @@ func (c *Client) GetStream(ctx context.Context, key string) (io.ReadCloser, int6
 	return out.Body, aws.ToInt64(out.ContentLength), nil
 }
 
+// GetRangeStream opens a byte-range slice [offset, offset+length-1] of key for
+// zero-unpack HTTP page streaming (USPR sprite pages). Caller must close Body.
+func (c *Client) GetRangeStream(ctx context.Context, key string, offset, length int64) (io.ReadCloser, int64, error) {
+	if offset < 0 || length <= 0 || offset > (1<<62)-length {
+		return nil, 0, fmt.Errorf("GetRangeStream %s: invalid range offset=%d length=%d", key, offset, length)
+	}
+	rng := fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)
+	out, err := c.s3.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(c.Bucket),
+		Key:    aws.String(key),
+		Range:  aws.String(rng),
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return out.Body, aws.ToInt64(out.ContentLength), nil
+}
+
+// GetRangeBytes reads up to length bytes starting at offset (<= 16 MiB).
+func (c *Client) GetRangeBytes(ctx context.Context, key string, offset, length int64) ([]byte, error) {
+	const maxRangeBytes = 16 << 20
+	if length > maxRangeBytes {
+		return nil, fmt.Errorf("GetRangeBytes %s: length %d exceeds %d", key, length, maxRangeBytes)
+	}
+	rc, _, err := c.GetRangeStream(ctx, key, offset, length)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rc.Close() }()
+	buf, err := io.ReadAll(io.LimitReader(rc, length))
+	if err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
 // GetBytes reads a bounded object (<= 64 MiB) into memory.
 func (c *Client) GetBytes(ctx context.Context, key string) ([]byte, error) {
 	const maxBytes = 64 << 20

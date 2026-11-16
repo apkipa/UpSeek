@@ -79,7 +79,10 @@ describe('VideoRedoDialog', () => {
     expect(dialog).not.toBeNull()
 
     const radios = Array.from(dialog!.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
-    expect(radios.length).toBe(5)
+    expect(radios.length).toBe(6)
+
+    const spriteRadio = radios.find((el) => el.textContent?.includes('时间轴雪碧图'))
+    expect(spriteRadio?.disabled).toBe(false)
 
     // Summary must be disabled when neither CC nor ASR track is READY
     const summaryRadio = radios.find((el) => el.textContent?.includes('AI 章节导读'))

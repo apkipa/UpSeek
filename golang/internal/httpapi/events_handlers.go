@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -31,10 +32,13 @@ type taskSnapshot struct {
 type videoSnapshot struct {
 	VideoItemID   uint64          `json:"video_item_id"`
 	DurationSec   uint32          `json:"duration_sec"`
+	HasVideo      bool            `json:"has_video"`
 	CoverHash     string          `json:"cover_hash"`
+	SpriteHash    string          `json:"sprite_hash"`
 	MediaStatus   string          `json:"media_status"`
 	CCStatus      string          `json:"cc_status"`
 	ASRStatus     string          `json:"asr_status"`
+	SpriteStatus  string          `json:"sprite_status"`
 	VisualStatus  string          `json:"visual_status"`
 	VisualState   string          `json:"visual_state"`
 	VisualModel   string          `json:"visual_model"`
@@ -72,6 +76,16 @@ func (s *Server) videoEvents(c *gin.Context) {
 	ch, cancel := s.hub.Subscribe(videoID)
 	defer cancel()
 
+	snap, err := s.readSnapshot(c, videoID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			fail(c, http.StatusNotFound, "not_found")
+			return
+		}
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+
 	h := c.Writer.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -80,11 +94,6 @@ func (s *Server) videoEvents(c *gin.Context) {
 	c.Writer.WriteHeader(http.StatusOK)
 	c.Writer.Flush()
 
-	snap, err := s.readSnapshot(c, videoID)
-	if err != nil {
-		writeSSE(c, "error", gin.H{"error": err.Error()})
-		return
-	}
 	writeSSE(c, "snapshot", snap)
 
 	ticker := time.NewTicker(15 * time.Second)
@@ -96,10 +105,91 @@ func (s *Server) videoEvents(c *gin.Context) {
 		case <-ch:
 			next, err := s.readSnapshot(c, videoID)
 			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return
+				}
 				continue
 			}
 			writeSSE(c, "snapshot", next)
 		case <-ticker.C:
+			_, _ = fmt.Fprint(c.Writer, ": ping\n\n")
+			c.Writer.Flush()
+		}
+	}
+}
+
+const taskEventsMinInterval = 150 * time.Millisecond
+
+// taskEvents streams coalesced task-mutation signals for the Task Center (all
+// videos when video_item_id is omitted/0, or scoped to one video_item_id).
+func (s *Server) taskEvents(c *gin.Context) {
+	var videoID uint64
+	if raw := c.Query("video_item_id"); raw != "" {
+		parsed, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			fail(c, http.StatusBadRequest, "invalid_video_item_id")
+			return
+		}
+		videoID = parsed
+	}
+
+	ch, cancel := s.hub.Subscribe(videoID)
+	defer cancel()
+
+	h := c.Writer.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	c.Writer.WriteHeader(http.StatusOK)
+	c.Writer.Flush()
+
+	writeSSE(c, "ready", gin.H{"ts": time.Now().UnixMilli()})
+
+	ping := time.NewTicker(15 * time.Second)
+	defer ping.Stop()
+
+	var (
+		coolTimer *time.Timer
+		cooldown  <-chan time.Time
+		pending   bool
+	)
+	defer func() {
+		if coolTimer != nil {
+			coolTimer.Stop()
+		}
+	}()
+
+	startCooldown := func() {
+		if coolTimer == nil {
+			coolTimer = time.NewTimer(taskEventsMinInterval)
+		} else {
+			coolTimer.Reset(taskEventsMinInterval)
+		}
+		cooldown = coolTimer.C
+	}
+
+	for {
+		select {
+		case <-c.Request.Context().Done():
+			return
+		case <-ch:
+			if cooldown == nil {
+				writeSSE(c, "change", gin.H{"ts": time.Now().UnixMilli()})
+				pending = false
+				startCooldown()
+			} else {
+				pending = true
+			}
+		case <-cooldown:
+			if pending {
+				writeSSE(c, "change", gin.H{"ts": time.Now().UnixMilli()})
+				pending = false
+				startCooldown()
+			} else {
+				cooldown = nil
+			}
+		case <-ping.C:
 			_, _ = fmt.Fprint(c.Writer, ": ping\n\n")
 			c.Writer.Flush()
 		}
@@ -122,21 +212,25 @@ const currentTasksSQL = "SELECT t.id, t.group_id, t.task_type, t.status, t.retry
 func (s *Server) readSnapshot(c *gin.Context, videoID uint64) (videoSnapshot, error) {
 	ctx := c.Request.Context()
 	var (
-		snap      videoSnapshot
-		coverHash []byte
+		snap       videoSnapshot
+		videoHash  []byte
+		coverHash  []byte
+		spriteHash []byte
 	)
 	err := s.db.QueryRowContext(ctx,
-		"SELECT id, duration_sec, cover_hash, media_status, cc_status, asr_status, visual_status, visual_model, summary_status, norm_version "+
+		"SELECT id, duration_sec, video_hash, cover_hash, sprite_hash, media_status, cc_status, asr_status, sprite_status, visual_status, visual_model, summary_status, norm_version "+
 			"FROM video_item WHERE id = ?",
 		videoID).Scan(
-		&snap.VideoItemID, &snap.DurationSec, &coverHash,
-		&snap.MediaStatus, &snap.CCStatus, &snap.ASRStatus,
+		&snap.VideoItemID, &snap.DurationSec, &videoHash, &coverHash, &spriteHash,
+		&snap.MediaStatus, &snap.CCStatus, &snap.ASRStatus, &snap.SpriteStatus,
 		&snap.VisualStatus, &snap.VisualModel, &snap.SummaryStatus, &snap.NormVersion,
 	)
 	if err != nil {
 		return snap, err
 	}
+	snap.HasVideo = len(videoHash) == 32
 	snap.CoverHash = cas.EncodeHex(coverHash)
+	snap.SpriteHash = cas.EncodeHex(spriteHash)
 
 	active, aerr := providers.LoadVisual(ctx, s.cfg)
 	snap.VisualState = computeVisualState(ctx, s.cfg, snap.VisualStatus, snap.VisualModel, active.Space, aerr == nil)

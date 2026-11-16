@@ -65,12 +65,14 @@ type videoView struct {
 	DurationSec uint32   `json:"duration_sec"`
 	PubTime     *string  `json:"pub_time"`
 	CoverHash   string   `json:"cover_hash"`
+	SpriteHash  string   `json:"sprite_hash"`
 	HasVideo    bool     `json:"has_video"`
 	SourceURL   string   `json:"source_url"`
 
 	MediaStatus   string `json:"media_status"`
 	CCStatus      string `json:"cc_status"`
 	ASRStatus     string `json:"asr_status"`
+	SpriteStatus  string `json:"sprite_status"`
 	VisualStatus  string `json:"visual_status"`
 	SummaryStatus string `json:"summary_status"`
 
@@ -86,8 +88,8 @@ type videoView struct {
 
 const videoColumns = `v.id, v.creator_id, COALESCE(c.name, ''), COALESCE(c.platform, 'other'), COALESCE(c.space_url, ''), v.ingest_mode,
 	v.title, v.part_title, v.description, v.duration_sec, v.pub_time,
-	v.cover_hash, v.video_hash IS NOT NULL, v.source_url,
-	v.media_status, v.cc_status, v.asr_status, v.visual_status, v.summary_status,
+	v.cover_hash, v.sprite_hash, v.video_hash IS NOT NULL, v.source_url,
+	v.media_status, v.cc_status, v.asr_status, v.sprite_status, v.visual_status, v.summary_status,
 	v.norm_version, v.visual_model, v.created_at, v.updated_at,
 	` + db.LatestTaskStatusExpr
 
@@ -690,19 +692,20 @@ type rowScanner interface {
 
 func scanVideo(sc rowScanner) (videoView, error) {
 	var (
-		v         videoView
-		desc      sql.NullString
-		pub       sql.NullTime
-		coverHash []byte
-		created   time.Time
-		updated   time.Time
+		v          videoView
+		desc       sql.NullString
+		pub        sql.NullTime
+		coverHash  []byte
+		spriteHash []byte
+		created    time.Time
+		updated    time.Time
 	)
 	if err := sc.Scan(
 		&v.ID, &v.CreatorID, &v.CreatorName, &v.Platform, &v.CreatorSpaceURL,
 		&v.IngestMode,
 		&v.Title, &v.PartTitle, &desc, &v.DurationSec, &pub,
-		&coverHash, &v.HasVideo, &v.SourceURL,
-		&v.MediaStatus, &v.CCStatus, &v.ASRStatus, &v.VisualStatus, &v.SummaryStatus,
+		&coverHash, &spriteHash, &v.HasVideo, &v.SourceURL,
+		&v.MediaStatus, &v.CCStatus, &v.ASRStatus, &v.SpriteStatus, &v.VisualStatus, &v.SummaryStatus,
 		&v.NormVersion, &v.VisualModel, &created, &updated, &v.TaskStatus,
 	); err != nil {
 		return videoView{}, err
@@ -715,6 +718,7 @@ func scanVideo(sc rowScanner) (videoView, error) {
 		v.PubTime = &s
 	}
 	v.CoverHash = cas.EncodeHex(coverHash)
+	v.SpriteHash = cas.EncodeHex(spriteHash)
 	v.CreatedAt = created.Format(time.RFC3339)
 	v.UpdatedAt = updated.Format(time.RFC3339)
 	return v, nil

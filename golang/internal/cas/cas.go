@@ -368,6 +368,7 @@ const refExistsQuery = `SELECT
 	EXISTS(SELECT 1 FROM video_item WHERE cover_hash = ?) OR
 	EXISTS(SELECT 1 FROM video_item WHERE cc_hash = ?) OR
 	EXISTS(SELECT 1 FROM video_item WHERE asr_hash = ?) OR
+	EXISTS(SELECT 1 FROM video_item WHERE sprite_hash = ?) OR
 	EXISTS(SELECT 1 FROM video_item WHERE summary_hash = ?) OR
 	EXISTS(SELECT 1 FROM creator WHERE avatar_hash = ?)`
 
@@ -400,7 +401,7 @@ func reviewOne(ctx context.Context, db *sql.DB, blobs *blob.Client, rawHash []by
 
 	var referenced bool
 	if err := tx.QueryRowContext(ctx, refExistsQuery,
-		rawHash, rawHash, rawHash, rawHash, rawHash, rawHash, rawHash,
+		rawHash, rawHash, rawHash, rawHash, rawHash, rawHash, rawHash, rawHash,
 	).Scan(&referenced); err != nil {
 		return false, false, err
 	}

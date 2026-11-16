@@ -136,6 +136,7 @@ type videoRow struct {
 	ccHash      string
 	asrStatus   string
 	asrHash     string
+	spriteHash  string
 	mediaStatus string
 }
 

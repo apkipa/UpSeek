@@ -42,6 +42,11 @@ func TestEncodeWebPProducesWebPContainer(t *testing.T) {
 	if err != nil || format != "webp" || cfg.Width != 320 || cfg.Height != 180 {
 		t.Fatalf("decode rgb webp: err=%v format=%s %dx%d", err, format, cfg.Width, cfg.Height)
 	}
+
+	decRGB, dw, dh, err := DecodeWebPRGB(rawRGB)
+	if err != nil || dw != 320 || dh != 180 || len(decRGB) != 320*180*3 {
+		t.Fatalf("DecodeWebPRGB: err=%v %dx%d len=%d", err, dw, dh, len(decRGB))
+	}
 }
 
 func TestThumbnailCapsLongSideWithoutUpscaling(t *testing.T) {

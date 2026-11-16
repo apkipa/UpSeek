@@ -39,7 +39,7 @@ func TestMemoryTransportWorkEventDone(t *testing.T) {
 		t.Fatal("delayed work did not arrive")
 	}
 
-	for _, stage := range []string{"FETCH", "DEMUX", "ASR", "VISUAL", "SUMMARY"} {
+	for _, stage := range []string{"FETCH", "DEMUX", "ASR", "SPRITE", "VISUAL", "SUMMARY"} {
 		if mt.WorkChan(stage) == nil {
 			t.Fatalf("missing memory channel for %s", stage)
 		}
@@ -47,7 +47,7 @@ func TestMemoryTransportWorkEventDone(t *testing.T) {
 			t.Fatalf("missing tag/group mapping for %s", stage)
 		}
 	}
-	if got := len(DLQTopics()); got != 6 {
-		t.Fatalf("DLQTopics count = %d, want 6", got)
+	if got := len(DLQTopics()); got != 7 {
+		t.Fatalf("DLQTopics count = %d, want 7", got)
 	}
 }

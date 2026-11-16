@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
@@ -76,7 +75,61 @@ type taskGroupView struct {
 	UpdatedAt   string           `json:"updated_at"`
 	Members     []taskMemberView `json:"members"`
 
-	latest time.Time
+	latest   time.Time
+	hasVideo bool
+}
+
+type taskSummaryCounts struct {
+	Processing int `json:"processing"`
+	Retryable  int `json:"retryable"`
+	Done       int `json:"done"`
+	Terminal   int `json:"terminal"`
+}
+
+func (s *Server) queryTaskSummary(ctx *gin.Context, videoID uint64) (taskSummaryCounts, error) {
+	var summary taskSummaryCounts
+	rows, err := s.db.QueryContext(ctx.Request.Context(), `
+		SELECT
+			SUM(t.status IN ('WAITING','PENDING','RUNNING')) AS active_cnt,
+			SUM(t.status = 'FAILED') AS failed_cnt,
+			SUM(t.status = 'CANCELLED') AS cancel_cnt,
+			SUM(t.status = 'DONE') AS done_cnt,
+			SUM(CASE WHEN t.status = 'FAILED' AND t.id = h.max_id AND v.id IS NOT NULL THEN 1 ELSE 0 END) AS retryable_failed
+		FROM video_task t
+		LEFT JOIN video_item v ON v.id = t.video_item_id
+		JOIN (
+			SELECT video_item_id, task_type, MAX(id) AS max_id
+			FROM video_task
+			WHERE (? = 0 OR video_item_id = ?)
+			GROUP BY video_item_id, task_type
+		) h ON h.video_item_id = t.video_item_id AND h.task_type = t.task_type
+		WHERE (? = 0 OR t.video_item_id = ?)
+		GROUP BY t.group_id`,
+		videoID, videoID, videoID, videoID,
+	)
+	if err != nil {
+		return summary, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var activeCnt, failedCnt, cancelCnt, doneCnt, retryableFailed sql.NullInt64
+		if err := rows.Scan(&activeCnt, &failedCnt, &cancelCnt, &doneCnt, &retryableFailed); err != nil {
+			return summary, err
+		}
+		if activeCnt.Int64 > 0 {
+			summary.Processing++
+			continue
+		}
+		summary.Terminal++
+		if failedCnt.Int64 == 0 && cancelCnt.Int64 == 0 && doneCnt.Int64 > 0 {
+			summary.Done++
+		}
+		if cancelCnt.Int64 == 0 && retryableFailed.Int64 > 0 {
+			summary.Retryable++
+		}
+	}
+	return summary, rows.Err()
 }
 
 func (s *Server) listTasks(c *gin.Context) {
@@ -103,6 +156,12 @@ func (s *Server) listTasks(c *gin.Context) {
 		size = 100
 	}
 
+	summary, err := s.queryTaskSummary(c, videoID)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+
 	where := " WHERE (? = 0 OR t.video_item_id = ?)"
 	var total int
 	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(DISTINCT t.group_id) FROM video_task t"+where, videoID, videoID).Scan(&total); err != nil {
@@ -110,7 +169,7 @@ func (s *Server) listTasks(c *gin.Context) {
 		return
 	}
 	if total == 0 {
-		c.JSON(http.StatusOK, gin.H{"items": []taskGroupView{}, "total": 0, "page": page, "size": size})
+		c.JSON(http.StatusOK, gin.H{"items": []taskGroupView{}, "total": 0, "page": page, "size": size, "summary": summary})
 		return
 	}
 	maxPage := (total + size - 1) / size
@@ -143,7 +202,7 @@ func (s *Server) listTasks(c *gin.Context) {
 		return
 	}
 	if len(groupIDs) == 0 {
-		c.JSON(http.StatusOK, gin.H{"items": []taskGroupView{}, "total": total, "page": page, "size": size})
+		c.JSON(http.StatusOK, gin.H{"items": []taskGroupView{}, "total": total, "page": page, "size": size, "summary": summary})
 		return
 	}
 
@@ -155,7 +214,7 @@ func (s *Server) listTasks(c *gin.Context) {
 	}
 	rows, err := s.db.QueryContext(ctx,
 		"SELECT t.id, t.video_item_id, t.task_type, t.group_id, t.status, t.retry_count, t.error_msg, "+
-			"COALESCE(v.title, ''), COALESCE(c.name, ''), t.updated_at "+
+			"COALESCE(v.title, ''), COALESCE(c.name, ''), v.id IS NOT NULL, t.updated_at "+
 			"FROM video_task t LEFT JOIN video_item v ON v.id = t.video_item_id "+
 			"LEFT JOIN creator c ON c.id = v.creator_id "+
 			"WHERE t.group_id IN ("+strings.Join(marks, ",")+") ORDER BY t.group_id DESC, t.id ASC",
@@ -170,15 +229,16 @@ func (s *Server) listTasks(c *gin.Context) {
 	groups := make(map[uint64]*taskGroupView, len(groupIDs))
 	for rows.Next() {
 		var (
-			m       taskMemberView
-			gid     uint64
-			itemID  uint64
-			errMsg  sql.NullString
-			title   string
-			creator string
-			updated time.Time
+			m        taskMemberView
+			gid      uint64
+			itemID   uint64
+			errMsg   sql.NullString
+			title    string
+			creator  string
+			hasVideo bool
+			updated  time.Time
 		)
-		if err := rows.Scan(&m.ID, &itemID, &m.Type, &gid, &m.Status, &m.RetryCount, &errMsg, &title, &creator, &updated); err != nil {
+		if err := rows.Scan(&m.ID, &itemID, &m.Type, &gid, &m.Status, &m.RetryCount, &errMsg, &title, &creator, &hasVideo, &updated); err != nil {
 			fail(c, http.StatusInternalServerError, "db_error")
 			return
 		}
@@ -187,7 +247,7 @@ func (s *Server) listTasks(c *gin.Context) {
 		}
 		g, ok := groups[gid]
 		if !ok {
-			g = &taskGroupView{GroupID: gid, VideoItemID: itemID, Title: title, CreatorName: creator, latest: updated}
+			g = &taskGroupView{GroupID: gid, VideoItemID: itemID, Title: title, CreatorName: creator, latest: updated, hasVideo: hasVideo}
 			g.UpdatedAt = updated.Format(time.RFC3339)
 			groups[gid] = g
 			order = append(order, gid)
@@ -232,22 +292,30 @@ func (s *Server) listTasks(c *gin.Context) {
 		}
 		q := "SELECT video_item_id, task_type, MAX(id) FROM video_task WHERE video_item_id IN (" +
 			strings.Join(marks, ",") + ") GROUP BY video_item_id, task_type"
-		if slotRows, serr := s.db.QueryContext(ctx, q, args...); serr == nil {
-			for slotRows.Next() {
-				var (
-					vid uint64
-					typ string
-					mid uint64
-				)
-				if slotRows.Scan(&vid, &typ, &mid) == nil {
-					current[fmt.Sprintf("%d:%s", vid, typ)] = mid
-				}
-			}
-			if rerr := slotRows.Err(); rerr != nil {
-				slog.Warn("task slot scan", "err", rerr)
-			}
-			_ = slotRows.Close()
+		slotRows, serr := s.db.QueryContext(ctx, q, args...)
+		if serr != nil {
+			fail(c, http.StatusInternalServerError, "db_error")
+			return
 		}
+		for slotRows.Next() {
+			var (
+				vid uint64
+				typ string
+				mid uint64
+			)
+			if err := slotRows.Scan(&vid, &typ, &mid); err != nil {
+				_ = slotRows.Close()
+				fail(c, http.StatusInternalServerError, "db_error")
+				return
+			}
+			current[fmt.Sprintf("%d:%s", vid, typ)] = mid
+		}
+		if rerr := slotRows.Err(); rerr != nil {
+			_ = slotRows.Close()
+			fail(c, http.StatusInternalServerError, "db_error")
+			return
+		}
+		_ = slotRows.Close()
 	}
 
 	items := make([]taskGroupView, 0, len(order))
@@ -259,7 +327,7 @@ func (s *Server) listTasks(c *gin.Context) {
 		g.Status = aggregateStatus(g, current)
 		items = append(items, *g)
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
+	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size, "summary": summary})
 }
 
 func aggregateStatus(g *taskGroupView, current map[string]uint64) string {
@@ -287,12 +355,15 @@ func aggregateStatus(g *taskGroupView, current map[string]uint64) string {
 	case cancel > 0:
 		return "cancelled"
 	case failed > 0:
+		if !g.hasVideo {
+			return "failed"
+		}
 		for _, m := range g.Members {
-			if m.Status == tasks.StatusFailed && current[fmt.Sprintf("%d:%s", g.VideoItemID, m.Type)] != m.ID {
-				return "failed"
+			if m.Status == tasks.StatusFailed && current[fmt.Sprintf("%d:%s", g.VideoItemID, m.Type)] == m.ID {
+				return "failed_retryable"
 			}
 		}
-		return "failed_retryable"
+		return "failed"
 	case done > 0:
 		return "done"
 	default:

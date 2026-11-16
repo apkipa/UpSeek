@@ -92,6 +92,22 @@ describe('draft state', () => {
     expect(defaultText(auto, 'enabled')).toBe('关闭')
     expect(defaultSummaryText(retention)).toBe('成功 30 天 · 失败 90 天')
     expect(defaultSummaryText(login)).toBe('20 次 / 60 秒')
+
+    const visualFrames: SysConfigItem = {
+      key: 'visual.frames',
+      value: { mad_threshold: 3, max_gap_sec: 10, cluster_tau: 0.96 },
+      defaultValue: { mad_threshold: 3, max_gap_sec: 10, cluster_tau: 0.96 },
+      isOverridden: false,
+      updatedAt: null,
+      fields: [
+        { name: 'mad_threshold', type: 'float', min: 0.5, max: 15, step: 0.5 },
+        { name: 'max_gap_sec', type: 'int', min: 2, max: 60, step: 1 },
+        { name: 'cluster_tau', type: 'float', min: 0.85, max: 0.995, step: 0.005 },
+      ],
+    }
+    expect(defaultSummaryText(visualFrames)).toBe('MAD 3 · 间隔 10 秒 · 聚簇 τ 0.96')
+    expect(isFieldDirty(visualFrames, { mad_threshold: '3.0', max_gap_sec: '10', cluster_tau: '0.96' }, 'mad_threshold')).toBe(false)
+    expect(validateField(visualFrames, 'cluster_tau', '0.999')).toBe('聚簇阈值 不能大于 0.995')
   })
 
   it('compares trimmed text, so re-typing a value is not a change', () => {

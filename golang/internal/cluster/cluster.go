@@ -8,6 +8,8 @@ import (
 )
 
 const (
+	// DefaultClusterTau is the default Medoid-Ball cosine threshold (DESIGN_v2 §4.1).
+	DefaultClusterTau = 0.96
 	// enableParallelInitialMatrix stays false until the DESIGN_v2 §4.1 large-n
 	// benchmark is settled: keeping a single VISUAL worker single-threaded avoids
 	// oversubscribing CPU cores when multiple pipeline tasks run concurrently,

@@ -26,6 +26,7 @@ const (
 	typeFetch   = "FETCH"
 	typeDemux   = "DEMUX"
 	typeASR     = "ASR"
+	typeSprite  = "SPRITE"
 	typeVisual  = "VISUAL"
 	typeSummary = "SUMMARY"
 
@@ -151,6 +152,8 @@ func (r *Runner) dispatchStage(ctx context.Context, wm queue.WorkMessage) (queue
 		return r.runMediaDemux(ctx, wm)
 	case typeASR:
 		return r.runASR(ctx, wm)
+	case typeSprite:
+		return r.runSprite(ctx, wm)
 	case typeVisual:
 		return r.runVisual(ctx, wm)
 	case typeSummary:
@@ -236,6 +239,7 @@ func (r *Runner) RunMemory(ctx context.Context, mem *queue.MemoryTransport) {
 		{typeFetch, 2},
 		{typeDemux, 2},
 		{typeASR, 1},
+		{typeSprite, 2},
 		{typeVisual, 1},
 		{typeSummary, 2},
 	}
@@ -275,6 +279,7 @@ func (r *Runner) RunMQ(ctx context.Context, endpoint, accessKey, secretKey strin
 		{queue.GroupFetch, queue.TagFetch},
 		{queue.GroupDemux, queue.TagDemux},
 		{queue.GroupASR, queue.TagASR},
+		{queue.GroupSprite, queue.TagSprite},
 		{queue.GroupVisual, queue.TagVisual},
 		{queue.GroupSummary, queue.TagSummary},
 	}

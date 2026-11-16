@@ -92,6 +92,7 @@ describe('videoMeta', () => {
 
   it('maps task stage labels and status tones consistently across views', () => {
     expect(taskTypeLabel('ASR')).toBe('语音识别')
+    expect(taskTypeLabel('SPRITE')).toBe('雪碧图')
     expect(taskTypeLabel('VISUAL')).toBe('画面索引')
     expect(taskStatusLabel('RUNNING')).toBe('运行中')
     expect(taskStatusLabel('CANCELLED')).toBe('已取消')

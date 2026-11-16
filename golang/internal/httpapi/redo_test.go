@@ -11,6 +11,7 @@ func TestRedoClosuresMatchDesign(t *testing.T) {
 	want := map[string]string{
 		"visual":  "VISUAL",
 		"asr":     "ASR",
+		"sprite":  "SPRITE",
 		"summary": "SUMMARY",
 	}
 	if len(want) != len(redoScopes) {
@@ -25,11 +26,11 @@ func TestRedoClosuresMatchDesign(t *testing.T) {
 			t.Fatalf("%s scope = %s, want %s", target, got, joined)
 		}
 	}
-	if got := strings.Join(redoMediaScope("URL_FETCH"), ","); got != "FETCH,ASR,VISUAL" {
-		t.Fatalf("URL_FETCH media scope = %s, want FETCH,ASR,VISUAL", got)
+	if got := strings.Join(redoMediaScope("URL_FETCH"), ","); got != "FETCH,ASR,SPRITE,VISUAL" {
+		t.Fatalf("URL_FETCH media scope = %s, want FETCH,ASR,SPRITE,VISUAL", got)
 	}
-	if got := strings.Join(redoMediaScope("FILE_UPLOAD"), ","); got != "DEMUX,ASR,VISUAL" {
-		t.Fatalf("FILE_UPLOAD media scope = %s, want DEMUX,ASR,VISUAL", got)
+	if got := strings.Join(redoMediaScope("FILE_UPLOAD"), ","); got != "DEMUX,ASR,SPRITE,VISUAL" {
+		t.Fatalf("FILE_UPLOAD media scope = %s, want DEMUX,ASR,SPRITE,VISUAL", got)
 	}
 }
 
@@ -42,15 +43,18 @@ func TestRedoNodesStartWithWaitingDownstream(t *testing.T) {
 		{"media_fetch", redoMediaScope("URL_FETCH"), map[string]string{
 			tasks.TypeFetch:  tasks.StatusPending,
 			tasks.TypeASR:    tasks.StatusWaiting,
+			tasks.TypeSprite: tasks.StatusWaiting,
 			tasks.TypeVisual: tasks.StatusWaiting,
 		}},
 		{"media_demux", redoMediaScope("FILE_UPLOAD"), map[string]string{
 			tasks.TypeDemux:  tasks.StatusPending,
 			tasks.TypeASR:    tasks.StatusWaiting,
+			tasks.TypeSprite: tasks.StatusWaiting,
 			tasks.TypeVisual: tasks.StatusWaiting,
 		}},
 		{"visual", redoScopes["visual"], map[string]string{tasks.TypeVisual: tasks.StatusPending}},
 		{"asr", redoScopes["asr"], map[string]string{tasks.TypeASR: tasks.StatusPending}},
+		{"sprite", redoScopes["sprite"], map[string]string{tasks.TypeSprite: tasks.StatusPending}},
 		{"summary", redoScopes["summary"], map[string]string{tasks.TypeSummary: tasks.StatusPending}},
 	}
 	for _, tc := range cases {

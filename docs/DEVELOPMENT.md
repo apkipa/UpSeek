@@ -116,9 +116,12 @@ pnpm run build     # 产物输出至 dist/
 |---|---|---|
 | `ai.visual.config` | `active_model: "wemm_2b_2048d"`（`local_python` `127.0.0.1:8102`，`dim: 2048`，`batch_size: 32`） | `models` 的 key 即向量空间 `visual_frames_{key}`；支持 `local_python \| openai_compat \| bailian` |
 | `ai.asr.config` | `active_model: "moss_transcribe"`（`local_python` `127.0.0.1:8101`） | 一期实现 `local_python` |
-| `ai.llm.config` | `{"active_model":"","models":{}}`（默认未启用） | 支持 `openai_compat`；`active_model` 为空表示未启用导读；条目设 `"vision": true` 时导读附送封面图 |
+| `ai.llm.config` | `{"active_model":"","models":{}}`（默认未启用） | 支持 `openai_compat`；`active_model` 为空表示未启用导读；条目设 `"vision": true` 时导读附送重拼后的 `4×4` 雪碧图（无雪碧图时回退封面） |
 | `extractor.bilibili` | `{"sessdata":""}` | 留空或失效时需登录的 CC 字幕保持 `PENDING`，公开元数据与音视频正常抓取 |
-| `summary.auto` | `{"enabled":false}` | 建档时是否自动挂载末位 `SUMMARY` 工单 |
+| `summary.auto` | `{"enabled":false}` | 建档时是否自动挂载末位 `SUMMARY` 工单（等 `ASR` 与 `SPRITE` 完成） |
+| `visual.frames` | `{"mad_threshold":3,"max_gap_sec":10,"cluster_tau":0.96}` | 视觉锚点静帧折叠阈值、最大静态间隔与 Medoid-Ball 聚簇余弦阈值（新归档与重做画面索引生效） |
+| `sprite.master` | `{"min_interval_sec":5,"max_sheets":18}` | 母版雪碧图采样步长下限与 `10×10`（`320×180`）最大页数（重做雪碧图后生效） |
+| `summary.sprite` | `{"min_interval_sec":5,"cols":4,"rows":4,"max_sheets":18}` | 视觉导读 Contact Sheet 重采样参数（`max_sheets: 0` 时仅传封面图） |
 | `task.retention` | `{"done_days":30,"failed_days":90}` | 终态任务组自动清理天数 |
 | `search.subtitle.candidates` | `{"c":300}` | 字幕 BM25 粗召回候选轨数（范围 `50 ~ 5000`） |
 | `search.subtitle.m` | `{"m":2000}` | 字幕精排归组前截断上限 Top-M |

@@ -90,6 +90,7 @@ type VisualVideo struct {
 	CreatorName string      `json:"creator_name"`
 	Platform    string      `json:"platform"`
 	CoverHash   string      `json:"cover_hash"`
+	SpriteHash  string      `json:"sprite_hash,omitempty"`
 	DurationSec uint32      `json:"duration_sec"`
 	PubTime     *string     `json:"pub_time,omitempty"`
 	SourceURL   string      `json:"source_url"`
@@ -307,6 +308,7 @@ func (s *VisualService) attachMeta(ctx context.Context, groups []visualGroup) ([
 				CreatorName: row.creator,
 				Platform:    row.platform,
 				CoverHash:   row.coverHash,
+				SpriteHash:  row.spriteHash,
 				DurationSec: row.durationSec,
 				PubTime:     row.pubTime,
 				SourceURL:   row.sourceURL,

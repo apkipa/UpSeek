@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"reflect"
 
+	"upseek/internal/cluster"
 	"upseek/internal/db"
+	"upseek/internal/media"
 	"upseek/internal/ratelimit"
 	"upseek/internal/retention"
 	"upseek/internal/search"
+	"upseek/internal/sprite"
 )
 
 // Field kinds decide how a raw JSON value is parsed and which control the
@@ -147,6 +150,21 @@ var sysKeys = []sysKey{
 	}},
 	{Key: "summary.auto", Fields: []sysField{
 		{Name: "enabled", Kind: kindBool, Default: false},
+	}},
+	{Key: "visual.frames", Fields: []sysField{
+		{Name: "mad_threshold", Kind: kindFloat, HasMin: true, Min: 0.5, HasMax: true, Max: 15, Step: 0.5, Default: media.DefaultFold.MADThreshold},
+		{Name: "max_gap_sec", Kind: kindInt, HasMin: true, Min: 2, HasMax: true, Max: 60, Step: 1, Default: int(media.DefaultFold.MaxGapSec)},
+		{Name: "cluster_tau", Kind: kindFloat, HasMin: true, Min: 0.85, HasMax: true, Max: 0.995, Step: 0.005, Default: cluster.DefaultClusterTau},
+	}},
+	{Key: "sprite.master", Fields: []sysField{
+		{Name: "min_interval_sec", Kind: kindInt, HasMin: true, Min: 1, HasMax: true, Max: 60, Step: 1, Default: sprite.DefaultMasterMinIntervalSec},
+		{Name: "max_sheets", Kind: kindInt, HasMin: true, Min: 1, HasMax: true, Max: 36, Step: 1, Default: sprite.DefaultMasterMaxSheets},
+	}},
+	{Key: "summary.sprite", Fields: []sysField{
+		{Name: "min_interval_sec", Kind: kindInt, HasMin: true, Min: 1, HasMax: true, Max: 300, Step: 1, Default: sprite.DefaultSummaryMinIntervalSec},
+		{Name: "cols", Kind: kindInt, HasMin: true, Min: 2, HasMax: true, Max: 6, Step: 1, Default: sprite.DefaultSummaryCols},
+		{Name: "rows", Kind: kindInt, HasMin: true, Min: 2, HasMax: true, Max: 6, Step: 1, Default: sprite.DefaultSummaryRows},
+		{Name: "max_sheets", Kind: kindInt, HasMin: true, Min: 0, HasMax: true, Max: 36, Step: 1, Default: sprite.DefaultSummaryMaxSheets},
 	}},
 	{Key: "task.retention", Fields: []sysField{
 		{Name: "done_days", Kind: kindInt, HasMin: true, Min: 1, Step: 1, Default: retention.DefaultDoneDays},

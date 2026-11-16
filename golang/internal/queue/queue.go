@@ -23,6 +23,7 @@ const (
 	TagFetch   = "FETCH_MEDIA"
 	TagDemux   = "DEMUX_MEDIA"
 	TagASR     = "TRANSCRIBE_AUDIO"
+	TagSprite  = "GENERATE_SPRITE"
 	TagVisual  = "EMBED_VISUAL"
 	TagSummary = "GENERATE_SUMMARY"
 	TagDone    = "TASK_DONE"
@@ -34,13 +35,14 @@ const (
 	GroupFetch   = "CG_GO_FETCH"
 	GroupDemux   = "CG_GO_DEMUX"
 	GroupASR     = "CG_GO_ASR"
+	GroupSprite  = "CG_GO_SPRITE"
 	GroupVisual  = "CG_GO_VISUAL"
 	GroupSummary = "CG_GO_SUMMARY"
 	GroupOrch    = "CG_GO_ORCH"
 	GroupDLQ     = "CG_GO_DLQ"
 )
 
-// TagForType maps one of the 5 compute task types to its RocketMQ tag.
+// TagForType maps one of the 6 compute task types to its RocketMQ tag.
 func TagForType(taskType string) string {
 	switch taskType {
 	case "FETCH":
@@ -49,6 +51,8 @@ func TagForType(taskType string) string {
 		return TagDemux
 	case "ASR":
 		return TagASR
+	case "SPRITE":
+		return TagSprite
 	case "VISUAL":
 		return TagVisual
 	case "SUMMARY":
@@ -66,6 +70,8 @@ func GroupForType(taskType string) string {
 		return GroupDemux
 	case "ASR":
 		return GroupASR
+	case "SPRITE":
+		return GroupSprite
 	case "VISUAL":
 		return GroupVisual
 	case "SUMMARY":
@@ -74,12 +80,13 @@ func GroupForType(taskType string) string {
 	return ""
 }
 
-// DLQTopics returns all six dead-letter topics monitored by Master's CG_GO_DLQ.
+// DLQTopics returns all seven dead-letter topics monitored by Master's CG_GO_DLQ.
 func DLQTopics() []string {
 	return []string{
 		"%DLQ%" + GroupFetch,
 		"%DLQ%" + GroupDemux,
 		"%DLQ%" + GroupASR,
+		"%DLQ%" + GroupSprite,
 		"%DLQ%" + GroupVisual,
 		"%DLQ%" + GroupSummary,
 		"%DLQ%" + GroupOrch,
@@ -97,6 +104,27 @@ type ModelSpec struct {
 	Dim        int    `json:"dim,omitempty"`
 	BatchSize  int    `json:"batch_size,omitempty"`
 	Vision     bool   `json:"vision,omitempty"`
+}
+
+// VisualFramesSpec carries the resolved visual.frames snapshot injected by Master.
+type VisualFramesSpec struct {
+	MADThreshold float64 `json:"mad_threshold"`
+	MaxGapSec    int     `json:"max_gap_sec"`
+	ClusterTau   float64 `json:"cluster_tau"`
+}
+
+// SpriteMasterSpec carries the resolved sprite.master snapshot injected by Master.
+type SpriteMasterSpec struct {
+	MinIntervalSec int `json:"min_interval_sec"`
+	MaxSheets      int `json:"max_sheets"`
+}
+
+// SummarySpriteSpec carries the resolved summary.sprite snapshot injected by Master.
+type SummarySpriteSpec struct {
+	MinIntervalSec int `json:"min_interval_sec"`
+	Cols           int `json:"cols"`
+	Rows           int `json:"rows"`
+	MaxSheets      int `json:"max_sheets"`
 }
 
 // WorkMessage is a self-contained compute assignment dispatched by Master to a
@@ -118,11 +146,12 @@ type WorkMessage struct {
 	BiliSessdata string         `json:"bili_sessdata,omitempty"`
 
 	// CAS hex digests resolved from video_item at dispatch time
-	VideoHash string `json:"video_hash,omitempty"`
-	AudioHash string `json:"audio_hash,omitempty"`
-	CoverHash string `json:"cover_hash,omitempty"`
-	CCHash    string `json:"cc_hash,omitempty"`
-	ASRHash   string `json:"asr_hash,omitempty"`
+	VideoHash  string `json:"video_hash,omitempty"`
+	AudioHash  string `json:"audio_hash,omitempty"`
+	CoverHash  string `json:"cover_hash,omitempty"`
+	CCHash     string `json:"cc_hash,omitempty"`
+	ASRHash    string `json:"asr_hash,omitempty"`
+	SpriteHash string `json:"sprite_hash,omitempty"`
 
 	// Item metadata needed by ASR hotwords, VISUAL clustering, or SUMMARY prompt
 	CreatorName string   `json:"creator_name,omitempty"`
@@ -133,7 +162,10 @@ type WorkMessage struct {
 	PubTS       int64    `json:"pub_ts,omitempty"`
 	Hotwords    []string `json:"hotwords,omitempty"`
 
-	ModelSpec *ModelSpec `json:"model_spec,omitempty"`
+	ModelSpec     *ModelSpec         `json:"model_spec,omitempty"`
+	VisualFrames  *VisualFramesSpec  `json:"visual_frames,omitempty"`
+	SpriteSpec    *SpriteMasterSpec  `json:"sprite_spec,omitempty"`
+	SummarySprite *SummarySpriteSpec `json:"summary_sprite,omitempty"`
 }
 
 // NewTraceID correlates the dispatch chain of one record (§6.3).
@@ -194,6 +226,7 @@ type DoneResult struct {
 	Avatar  *StagedBlob `json:"avatar,omitempty"`
 	CC      *StagedBlob `json:"cc,omitempty"`
 	ASR     *StagedBlob `json:"asr,omitempty"`
+	Sprite  *StagedBlob `json:"sprite,omitempty"`
 	Summary *StagedBlob `json:"summary,omitempty"`
 
 	VisualSpace  string `json:"visual_space,omitempty"`

@@ -16,6 +16,7 @@ import (
 	"upseek/internal/blob"
 	"upseek/internal/infer"
 	"upseek/internal/queue"
+	"upseek/internal/sprite"
 	"upseek/internal/subtitle"
 )
 
@@ -40,7 +41,7 @@ const summarySystemPrompt = `你是专业的中文视频结构化导读编辑。
 1. 顶层键名必须严格为 "overall_summary" 与 "chapters"；章节元素键名必须严格为 "start_sec"、"end_sec"、"title"、"summary"。
 2. "start_sec" 与 "end_sec" 必须是数字类型且单位为【秒】，请直接采用字幕行前缀 [Ns-Ms | MM:SS] 中的秒数 N、M，绝对不要把分:秒（如 01:25）错写成小数 1.25 或 125。
 3. 按内容自然划分 2~10 个按 start_sec 升序排列的章节（超短视频可为 1 个章节），满足 0 <= start_sec < end_sec <= 视频总时长；若开场存在无词前奏或画面引入，首章可从 0 秒起覆盖。
-4. 严禁编造字幕、简介与封面之外的事实；"overall_summary" 及所有章节的 "title"、"summary" 均不得为空字符串。`
+4. 严禁编造字幕、简介、封面与关键帧雪碧图画面之外的事实；"overall_summary" 及所有章节的 "title"、"summary" 均不得为空字符串。`
 
 var summarySchema = map[string]any{
 	"type": "object",
@@ -129,22 +130,11 @@ func (r *Runner) runSummary(ctx context.Context, wm queue.WorkMessage) (queue.Do
 	})
 
 	var raw []byte
-	if spec.Vision && wm.CoverHash != "" {
+	if spec.Vision && r.blob != nil {
 		if vl, ok := llm.(infer.VisionLLM); ok {
-			if coverBytes, cerr := r.blob.GetBytes(ctx, blob.CASKey(wm.CoverHash)); cerr == nil && len(coverBytes) > 0 {
-				dataURI := "data:image/webp;base64," + base64.StdEncoding.EncodeToString(coverBytes)
-				raw, err = vl.CompleteJSONWithImage(streamCtx, summarySystemPrompt, user, dataURI, summarySchema)
-				if err != nil {
-					if ctx.Err() == nil && strings.Contains(err.Error(), "llm: 400") {
-						slog.Warn("vision summary rejected with 400, falling back to text-only", "task_id", wm.TaskID, "err", err)
-						r.emitLog(ctx, wm, "warn", "模型未接受封面图像输入，自动回退纯文本流式生成")
-						raw = nil
-					} else {
-						return queue.DoneResult{}, err
-					}
-				}
-			} else if cerr != nil {
-				slog.Warn("read cover blob for vision summary failed, falling back to text", "task_id", wm.TaskID, "err", cerr)
+			raw, err = r.tryVisionSummary(ctx, streamCtx, wm, vl, user)
+			if err != nil {
+				return queue.DoneResult{}, err
 			}
 		}
 	}
@@ -205,6 +195,105 @@ func buildSummaryUserPrompt(wm queue.WorkMessage, subs string) string {
 	}
 	b.WriteString("\n字幕时间轴（前缀格式为 [起始秒-结束秒 | 分:秒]）：\n")
 	b.WriteString(subs)
+	return b.String()
+}
+
+func (r *Runner) tryVisionSummary(
+	ctx, streamCtx context.Context,
+	wm queue.WorkMessage,
+	vl infer.VisionLLM,
+	basePrompt string,
+) ([]byte, error) {
+	sumCfg := sprite.SummaryConfig{
+		MinIntervalSec: sprite.DefaultSummaryMinIntervalSec,
+		Cols:           sprite.DefaultSummaryCols,
+		Rows:           sprite.DefaultSummaryRows,
+		MaxSheets:      sprite.DefaultSummaryMaxSheets,
+	}
+	if wm.SummarySprite != nil {
+		if wm.SummarySprite.MinIntervalSec > 0 {
+			sumCfg.MinIntervalSec = wm.SummarySprite.MinIntervalSec
+		}
+		if wm.SummarySprite.Cols > 0 {
+			sumCfg.Cols = wm.SummarySprite.Cols
+		}
+		if wm.SummarySprite.Rows > 0 {
+			sumCfg.Rows = wm.SummarySprite.Rows
+		}
+		sumCfg.MaxSheets = wm.SummarySprite.MaxSheets
+	}
+
+	if wm.SpriteHash != "" && sumCfg.MaxSheets > 0 {
+		if packBytes, gerr := r.blob.GetBytes(ctx, blob.CASKey(wm.SpriteHash)); gerr == nil && len(packBytes) > 0 {
+			sheets, berr := sprite.BuildContactSheets(packBytes, float64(wm.DurationSec), sumCfg)
+			if berr != nil {
+				slog.Warn("resample contact sheets failed, falling back to cover", "task_id", wm.TaskID, "err", berr)
+			} else if len(sheets) > 0 {
+				imgs := make([]string, len(sheets))
+				for i, s := range sheets {
+					imgs[i] = s.DataURI
+				}
+				promptWithGrid := appendContactSheetLegend(basePrompt, sheets)
+				r.emitLog(ctx, wm, "info", fmt.Sprintf("附送 %d 张 %d×%d 画面雪碧图参与多模态导读", len(sheets), sumCfg.Cols, sumCfg.Rows))
+				raw, cerr := vl.CompleteJSONWithImages(streamCtx, summarySystemPrompt, promptWithGrid, imgs, summarySchema)
+				if cerr == nil {
+					return raw, nil
+				}
+				if ctx.Err() == nil && isMultimodalRejected(cerr) {
+					slog.Warn("multi-image contact sheet rejected, falling back to cover", "task_id", wm.TaskID, "sheets", len(sheets), "err", cerr)
+					r.emitLog(ctx, wm, "warn", "网关未接受多图雪碧图输入，自动回退单张封面重试")
+				} else {
+					return nil, cerr
+				}
+			}
+		} else if gerr != nil {
+			slog.Warn("read sprite pack for vision summary failed, falling back to cover", "task_id", wm.TaskID, "err", gerr)
+		}
+	}
+
+	if wm.CoverHash != "" {
+		if coverBytes, cerr := r.blob.GetBytes(ctx, blob.CASKey(wm.CoverHash)); cerr == nil && len(coverBytes) > 0 {
+			dataURI := "data:image/webp;base64," + base64.StdEncoding.EncodeToString(coverBytes)
+			raw, verr := vl.CompleteJSONWithImage(streamCtx, summarySystemPrompt, basePrompt, dataURI, summarySchema)
+			if verr == nil {
+				return raw, nil
+			}
+			if ctx.Err() == nil && isMultimodalRejected(verr) {
+				slog.Warn("vision cover summary rejected, falling back to text-only", "task_id", wm.TaskID, "err", verr)
+				r.emitLog(ctx, wm, "warn", "模型未接受图像输入，自动回退纯文本流式生成")
+				return nil, nil
+			}
+			return nil, verr
+		} else if cerr != nil {
+			slog.Warn("read cover blob for vision summary failed, falling back to text", "task_id", wm.TaskID, "err", cerr)
+		}
+	}
+	return nil, nil
+}
+
+func isMultimodalRejected(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "llm: 400") || strings.Contains(msg, "llm: 413") || strings.Contains(msg, "llm: 422")
+}
+
+func appendContactSheetLegend(basePrompt string, sheets []sprite.ContactSheet) string {
+	var b strings.Builder
+	b.WriteString(basePrompt)
+	b.WriteString("\n\n附视频关键帧雪碧图（每格按左→右、上→下时序排列，左下角已印有精确秒数）：\n")
+	for i, s := range sheets {
+		b.WriteString(fmt.Sprintf("- 第 %d 张（%d×%d）：", i+1, s.Cols, s.Rows))
+		for j, ts := range s.Timestamps {
+			if j > 0 {
+				b.WriteString(", ")
+			}
+			sec := int(math.Round(ts))
+			b.WriteString(fmt.Sprintf("%ds(%02d:%02d)", sec, sec/60, sec%60))
+		}
+		b.WriteByte('\n')
+	}
 	return b.String()
 }
 

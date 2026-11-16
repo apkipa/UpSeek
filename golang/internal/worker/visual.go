@@ -69,7 +69,21 @@ func (r *Runner) runVisual(ctx context.Context, wm queue.WorkMessage) (queue.Don
 	}
 
 	r.emitProgress(ctx, wm, 20, "流式抽帧与视觉向量化")
-	r.emitLog(ctx, wm, "info", "开始流式静态段折叠与批量向量化")
+	foldOpts := media.DefaultFold
+	clusterTau := cluster.DefaultClusterTau
+	if wm.VisualFrames != nil {
+		if wm.VisualFrames.MADThreshold > 0 {
+			foldOpts.MADThreshold = wm.VisualFrames.MADThreshold
+		}
+		if wm.VisualFrames.MaxGapSec > 0 {
+			foldOpts.MaxGapSec = float64(wm.VisualFrames.MaxGapSec)
+		}
+		if wm.VisualFrames.ClusterTau > 0 && wm.VisualFrames.ClusterTau <= 1 {
+			clusterTau = wm.VisualFrames.ClusterTau
+		}
+	}
+	r.emitLog(ctx, wm, "info", fmt.Sprintf("开始流式静态段折叠与批量向量化（MAD<=%.1f, MaxGap=%ds, τ=%.3f）",
+		foldOpts.MADThreshold, int(foldOpts.MaxGapSec), clusterTau))
 
 	foldCtx, cancelFold := context.WithCancel(ctx)
 	defer cancelFold()
@@ -79,7 +93,7 @@ func (r *Runner) runVisual(ctx context.Context, wm queue.WorkMessage) (queue.Don
 
 	go func() {
 		defer close(frameCh)
-		frames, info, ferr := media.Fold(localVideo, media.DefaultFold, func(seq int, info media.Info, render func(w, h int) ([]byte, error)) error {
+		frames, info, ferr := media.Fold(localVideo, foldOpts, func(seq int, info media.Info, render func(w, h int) ([]byte, error)) error {
 			select {
 			case <-foldCtx.Done():
 				return foldCtx.Err()
@@ -180,7 +194,7 @@ func (r *Runner) runVisual(ctx context.Context, wm queue.WorkMessage) (queue.Don
 	}
 
 	r.emitProgress(ctx, wm, 85, "Medoid-Ball 聚簇代表帧")
-	clusters := cluster.ClusterVectors(vecs, 0.96)
+	clusters := cluster.ClusterVectors(vecs, clusterTau)
 	r.emitProgress(ctx, wm, 90, fmt.Sprintf("聚簇完成：%d 个代表帧", len(clusters)))
 	r.emitLog(ctx, wm, "info", fmt.Sprintf("聚簇完成：%d 锚点帧合并为 %d 个代表帧", len(vecs), len(clusters)))
 

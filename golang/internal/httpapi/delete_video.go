@@ -12,7 +12,7 @@ import (
 )
 
 // deleteVideo removes a video item from Bleve, Qdrant, and MySQL, enqueueing
-// its 6 CAS hashes onto cas_gc_queue so Online GC reaps unshared S3 blobs
+// its 7 CAS hashes onto cas_gc_queue so Online GC reaps unshared S3 blobs
 // asynchronously without risking shared deduplicated objects (DESIGN_v2 §3.1).
 func (s *Server) deleteVideo(c *gin.Context) {
 	videoID, ok := s.videoIDParam(c)
@@ -44,21 +44,43 @@ func (s *Server) deleteVideo(c *gin.Context) {
 	}
 
 	var (
-		videoHash, audioHash, coverHash, ccHash, asrHash, summaryHash []byte
-		visualModel                                                   string
+		videoHash, audioHash, coverHash, ccHash, asrHash, spriteHash, summaryHash []byte
+		visualModel                                                               string
 	)
 	if err := tx.QueryRowContext(ctx,
-		"SELECT video_hash, audio_hash, cover_hash, cc_hash, asr_hash, summary_hash, visual_model FROM video_item WHERE id = ?",
-		videoID).Scan(&videoHash, &audioHash, &coverHash, &ccHash, &asrHash, &summaryHash, &visualModel); err != nil {
+		"SELECT video_hash, audio_hash, cover_hash, cc_hash, asr_hash, sprite_hash, summary_hash, visual_model FROM video_item WHERE id = ?",
+		videoID).Scan(&videoHash, &audioHash, &coverHash, &ccHash, &asrHash, &spriteHash, &summaryHash, &visualModel); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
 
 	if err := cas.EnqueueGC(ctx, tx, cas.DefaultReplaceGrace,
-		videoHash, audioHash, coverHash, ccHash, asrHash, summaryHash); err != nil {
+		videoHash, audioHash, coverHash, ccHash, asrHash, spriteHash, summaryHash); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
+
+	groupTasks := make(map[uint64][]uint64)
+	trows, terr := tx.QueryContext(ctx, "SELECT group_id, id FROM video_task WHERE video_item_id = ?", videoID)
+	if terr != nil {
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+	for trows.Next() {
+		var gid, tid uint64
+		if err := trows.Scan(&gid, &tid); err != nil {
+			_ = trows.Close()
+			fail(c, http.StatusInternalServerError, "db_error")
+			return
+		}
+		groupTasks[gid] = append(groupTasks[gid], tid)
+	}
+	if err := trows.Err(); err != nil {
+		_ = trows.Close()
+		fail(c, http.StatusInternalServerError, "db_error")
+		return
+	}
+	_ = trows.Close()
 
 	if _, err := tx.ExecContext(ctx, "DELETE FROM video_task WHERE video_item_id = ?", videoID); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
@@ -74,6 +96,9 @@ func (s *Server) deleteVideo(c *gin.Context) {
 	}
 
 	postCtx := context.WithoutCancel(ctx)
+	for gid, tids := range groupTasks {
+		s.live.DeleteGroup(postCtx, gid, tids...)
+	}
 	if s.search != nil {
 		if err := s.search.RemoveVideo(postCtx, videoID); err != nil {
 			slog.Warn("deleteVideo remove bleve docs", "video_id", videoID, "err", err)

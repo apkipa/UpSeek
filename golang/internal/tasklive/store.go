@@ -163,6 +163,42 @@ func (s *Store) Logs(ctx context.Context, groupID uint64, limit int) ([]Entry, e
 	return out, nil
 }
 
+// DeleteGroup removes transient Redis logs and progress hashes for a deleted task group.
+func (s *Store) DeleteGroup(ctx context.Context, groupID uint64, taskIDs ...uint64) {
+	if s == nil || s.rdb == nil {
+		return
+	}
+	keys := make([]string, 0, 1+len(taskIDs))
+	if groupID > 0 {
+		keys = append(keys, s.logKey(groupID))
+	}
+	for _, id := range taskIDs {
+		if id > 0 {
+			keys = append(keys, s.progressKey(id))
+		}
+	}
+	if len(keys) > 0 {
+		_ = s.rdb.Del(ctx, keys...).Err()
+	}
+}
+
+// ClearProgress removes stale per-task progress entries (e.g. "失败：...") when
+// failed task IDs are reset for a fresh retry run.
+func (s *Store) ClearProgress(ctx context.Context, taskIDs ...uint64) {
+	if s == nil || s.rdb == nil || len(taskIDs) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(taskIDs))
+	for _, id := range taskIDs {
+		if id > 0 {
+			keys = append(keys, s.progressKey(id))
+		}
+	}
+	if len(keys) > 0 {
+		_ = s.rdb.Del(ctx, keys...).Err()
+	}
+}
+
 // truncateText cuts at a rune boundary so a long Chinese error message cannot
 // end in half a character after JSON encoding.
 func truncateText(value string, max int) string {

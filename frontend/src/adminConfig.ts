@@ -35,11 +35,14 @@ export const SYS_GROUPS: SysGroupSpec[] = [
   },
   {
     id: 'archive',
-    title: '归档与任务',
-    desc: '归档时是否顺带生成导读，以及历史任务记录保留多久。',
+    title: '归档、抽帧与任务',
+    desc: '视觉锚点抽帧聚簇、时间轴雪碧图采样、多模态导读重拼、自动导读与历史任务保留周期。',
     variant: 'fields',
     rows: [
-      { key: 'summary.auto', title: '自动生成 AI 导读', desc: '开启后新归档任务在同一组里追加 SUMMARY，等画面与台词索引完成。' },
+      { key: 'summary.auto', title: '自动生成 AI 导读', desc: '开启后新归档任务在同一组里追加 SUMMARY，等语音识别与雪碧图完成后自动执行。' },
+      { key: 'visual.frames', title: '画面索引抽帧与聚簇', desc: '静帧灰度差阈值与最长静态间隔控制送入向量模型的帧密度，聚簇阈值控制代表帧合并粒度（新归档与重做画面索引生效）。' },
+      { key: 'sprite.master', title: '母版雪碧图采样', desc: '固定 10×10（单格 320×180）；最小步长防短视频冗余，最大页数封顶超长视频体积（修改后重做雪碧图生效）。' },
+      { key: 'summary.sprite', title: 'AI 导读雪碧图重采样', desc: '激活视觉 LLM 时从母版等距挑格重拼 Contact Sheet（最多张数设为 0 时仅传封面图）。' },
       { key: 'task.retention', title: '任务记录保留', desc: '按组清理已结束任务；存在运行中成员时跳过该组。天数必须大于等于 1。' },
     ],
   },
@@ -71,6 +74,15 @@ const FIELD_LABELS: Record<string, string> = {
   'search.subtitle.m.m': 'Top-M',
   'search.visual.k.k': '候选帧数',
   'summary.auto.enabled': '启用',
+  'visual.frames.mad_threshold': '灰度差阈值',
+  'visual.frames.max_gap_sec': '最长间隔',
+  'visual.frames.cluster_tau': '聚簇阈值',
+  'sprite.master.min_interval_sec': '最小步长',
+  'sprite.master.max_sheets': '最大页数',
+  'summary.sprite.min_interval_sec': '最小步长',
+  'summary.sprite.cols': '列数',
+  'summary.sprite.rows': '行数',
+  'summary.sprite.max_sheets': '最多张数',
   'task.retention.done_days': '成功保留天数',
   'task.retention.failed_days': '失败保留天数',
   'ratelimit.login.limit': '次数上限',
@@ -91,6 +103,13 @@ export function fieldLabel(key: string, field: string): string {
 const FIELD_UNITS: Record<string, string> = {
   'search.subtitle.candidates.c': '轨',
   'search.visual.k.k': '帧',
+  'visual.frames.max_gap_sec': '秒',
+  'sprite.master.min_interval_sec': '秒',
+  'sprite.master.max_sheets': '页',
+  'summary.sprite.min_interval_sec': '秒',
+  'summary.sprite.cols': '列',
+  'summary.sprite.rows': '行',
+  'summary.sprite.max_sheets': '张',
   'task.retention.done_days': '天',
   'task.retention.failed_days': '天',
   'ratelimit.login.limit': '次',
@@ -110,6 +129,15 @@ export function fieldUnit(key: string, field: string): string {
 // Only a key with more than one number needs an inline prefix; a single field
 // repeats its own row title otherwise.
 const INLINE_LABELS: Record<string, string> = {
+  'visual.frames.mad_threshold': 'MAD',
+  'visual.frames.max_gap_sec': '间隔',
+  'visual.frames.cluster_tau': '聚簇 τ',
+  'sprite.master.min_interval_sec': '最小步长',
+  'sprite.master.max_sheets': '上限',
+  'summary.sprite.min_interval_sec': '最小步长',
+  'summary.sprite.cols': '列',
+  'summary.sprite.rows': '行',
+  'summary.sprite.max_sheets': '上限',
   'task.retention.done_days': '成功',
   'task.retention.failed_days': '失败',
 }
@@ -179,6 +207,15 @@ export function defaultSummaryText(item: SysConfigItem): string {
 
 function sameValue(field: SysFieldSpec, a: DraftValue | undefined, b: DraftValue | undefined): boolean {
   if (field.type === 'bool') return Boolean(a) === Boolean(b)
+  if (field.type === 'float') {
+    const ta = asText(a).trim()
+    const tb = asText(b).trim()
+    if (ta !== '' && tb !== '') {
+      const na = Number(ta)
+      const nb = Number(tb)
+      if (Number.isFinite(na) && Number.isFinite(nb)) return na === nb
+    }
+  }
   return asText(a).trim() === asText(b).trim()
 }
 

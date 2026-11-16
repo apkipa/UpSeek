@@ -55,13 +55,16 @@ func (s *Server) createSummary(c *gin.Context) {
 		return
 	}
 
-	cur, err := tasks.CurrentRow(ctx, tx, videoID, tasks.TypeSummary, true)
-	if err != nil {
+	summaryConflicts := []string{tasks.TypeSummary, tasks.TypeFetch, tasks.TypeDemux, tasks.TypeASR, tasks.TypeSprite}
+	if busy, cerr := tasks.SlotConflict(ctx, tx, videoID, summaryConflicts); cerr != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
-	}
-	if cur != nil && !tasks.IsTerminal(cur.Status) {
-		fail(c, http.StatusConflict, "task_in_progress")
+	} else if busy != "" {
+		if busy == tasks.TypeSummary {
+			fail(c, http.StatusConflict, "task_in_progress")
+		} else {
+			c.JSON(http.StatusConflict, gin.H{"error": "slot_busy", "task_type": busy})
+		}
 		return
 	}
 

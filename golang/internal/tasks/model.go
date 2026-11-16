@@ -14,6 +14,7 @@ const (
 	TypeFetch   = "FETCH"
 	TypeDemux   = "DEMUX"
 	TypeASR     = "ASR"
+	TypeSprite  = "SPRITE"
 	TypeVisual  = "VISUAL"
 	TypeSummary = "SUMMARY"
 
@@ -32,20 +33,21 @@ const (
 	TrackEmpty   = "EMPTY"
 )
 
-// Y-shaped pure server-side compute DAG:
-// URL_FETCH:   FETCH -> {ASR, VISUAL} (-> SUMMARY)
-// FILE_UPLOAD: DEMUX -> {ASR, VISUAL} (-> SUMMARY)
+// Symmetric server-side compute DAG:
+// URL_FETCH:   FETCH -> {ASR, SPRITE, VISUAL}; {ASR, SPRITE} -> SUMMARY
+// FILE_UPLOAD: DEMUX -> {ASR, SPRITE, VISUAL}; {ASR, SPRITE} -> SUMMARY
 var dagChildren = map[string][]string{
-	TypeFetch:  {TypeASR, TypeVisual},
-	TypeDemux:  {TypeASR, TypeVisual},
+	TypeFetch:  {TypeASR, TypeSprite, TypeVisual},
+	TypeDemux:  {TypeASR, TypeSprite, TypeVisual},
 	TypeASR:    {TypeSummary},
-	TypeVisual: {TypeSummary},
+	TypeSprite: {TypeSummary},
 }
 
 var dagInputs = map[string][]string{
 	TypeASR:     {TypeFetch, TypeDemux},
+	TypeSprite:  {TypeFetch, TypeDemux},
 	TypeVisual:  {TypeFetch, TypeDemux},
-	TypeSummary: {TypeASR, TypeVisual},
+	TypeSummary: {TypeASR, TypeSprite},
 }
 
 func ChildrenOf(t string) []string { return dagChildren[t] }
