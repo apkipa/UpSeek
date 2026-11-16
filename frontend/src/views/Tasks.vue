@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
-import { ListTodo, LoaderCircle, CircleCheck, CircleX, Clock3, Ban, X, RotateCcw, Trash2, CheckCheck, ExternalLink, ListChecks, ChevronDown, ChevronUp, ScrollText } from '@lucide/vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
+import { ListTodo, LoaderCircle, CircleCheck, CircleX, Clock3, Ban, X, RotateCcw, Trash2, CheckCheck, ExternalLink, ListChecks, ChevronDown, ChevronUp, ScrollText, ArrowDown, ArrowDownToLine } from '@lucide/vue'
 import { api, type TaskGroup, type TaskLog, type TaskRow, type TaskSummaryCounts } from '../api'
 import { toast } from '../toast'
 import { friendlyError } from '../errors'
@@ -32,6 +32,12 @@ const logsOpen = ref<number | null>(null)
 const logs = ref<Record<number, TaskLog[]>>({})
 const logsLoading = ref(false)
 const logsError = ref('')
+const logsListEl = ref<HTMLElement | null>(null)
+const logsPinned = ref(true)
+const logsHasUnread = ref(false)
+const logsScrollable = ref(false)
+let lastLogsScrollTop = 0
+const LOGS_BOTTOM_THRESHOLD = 24
 // The API paginates by task group. Keep the page on the server so the task
 // center can reach groups beyond the first response and auto-refresh still
 // preserves the user's position.
@@ -170,10 +176,64 @@ function groupProgress(g: TaskGroup): { pct: number; text: string } {
   return { pct, text }
 }
 
+function setLogsListEl(el: unknown) {
+  logsListEl.value = el instanceof HTMLElement ? el : null
+}
+
+function isNearLogsBottom(el: HTMLElement): boolean {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= LOGS_BOTTOM_THRESHOLD
+}
+
+function syncLogsScrollable() {
+  const el = logsListEl.value
+  logsScrollable.value = Boolean(el && el.scrollHeight > el.clientHeight + 2)
+}
+
+function scrollLogsToBottom() {
+  logsPinned.value = true
+  logsHasUnread.value = false
+  const el = logsListEl.value
+  if (!el) return
+  el.scrollTop = el.scrollHeight
+  lastLogsScrollTop = el.scrollTop
+  syncLogsScrollable()
+}
+
+function resetLogsScrollState() {
+  logsPinned.value = true
+  logsHasUnread.value = false
+  logsScrollable.value = false
+  lastLogsScrollTop = 0
+}
+
+function toggleLogsPin() {
+  if (logsPinned.value) {
+    logsPinned.value = false
+    syncLogsScrollable()
+  } else {
+    scrollLogsToBottom()
+  }
+}
+
+function onLogsScroll() {
+  const el = logsListEl.value
+  if (!el) return
+  syncLogsScrollable()
+  const cur = el.scrollTop
+  if (isNearLogsBottom(el)) {
+    logsPinned.value = true
+    logsHasUnread.value = false
+  } else if (cur < lastLogsScrollTop) {
+    logsPinned.value = false
+  }
+  lastLogsScrollTop = cur
+}
+
 function evictGroupLogs(groupId: number) {
   if (logsOpen.value === groupId) {
     logsOpen.value = null
     logsError.value = ''
+    resetLogsScrollState()
   }
   if (groupId in logs.value) {
     const next = { ...logs.value }
@@ -193,7 +253,19 @@ async function loadLogs(group: TaskGroup, silent = false) {
   try {
     const res = await api.taskLogs(id)
     if (current !== logsSeq || logsOpen.value !== id) return
+    const prev = logs.value[id] ?? []
+    const prevLastId = prev.length ? prev[prev.length - 1].id : null
+    const nextLastId = res.items.length ? res.items[res.items.length - 1].id : null
+    const appended = res.items.length > 0 && (res.items.length > prev.length || nextLastId !== prevLastId)
     logs.value = { ...logs.value, [id]: res.items }
+    await nextTick()
+    if (logsOpen.value !== id) return
+    syncLogsScrollable()
+    if (logsPinned.value) {
+      scrollLogsToBottom()
+    } else if (appended) {
+      logsHasUnread.value = true
+    }
   } catch (e) {
     if (current !== logsSeq || logsOpen.value !== id) return
     logsError.value = friendlyError(e)
@@ -209,10 +281,15 @@ function toggleLogs(group: TaskGroup) {
   if (logsOpen.value === group.group_id) {
     logsOpen.value = null
     logsError.value = ''
+    resetLogsScrollState()
     return
   }
   logsOpen.value = group.group_id
   logsError.value = ''
+  resetLogsScrollState()
+  void nextTick(() => {
+    if (logsOpen.value === group.group_id) scrollLogsToBottom()
+  })
   void loadLogs(group)
 }
 
@@ -351,6 +428,7 @@ async function batchCleanup(scope: 'done' | 'all') {
     if (scope === 'all') {
       logsOpen.value = null
       logsError.value = ''
+      resetLogsScrollState()
       logs.value = {}
     } else if (openGroupBefore?.status === 'done') {
       evictGroupLogs(openGroupBefore.group_id)
@@ -366,6 +444,7 @@ async function batchCleanup(scope: 'done' | 'all') {
     if (logsOpen.value !== null && !groups.value.some((g) => g.group_id === logsOpen.value)) {
       logsOpen.value = null
       logsError.value = ''
+      resetLogsScrollState()
     }
   } catch (e) {
     error.value = friendlyError(e)
@@ -536,6 +615,7 @@ watch(
     summaryFromApi.value = null
     logsOpen.value = null
     logsError.value = ''
+    resetLogsScrollState()
     error.value = ''
     closeSource()
     openSource()
@@ -724,38 +804,70 @@ watch(
         <div v-if="logsOpen === g.group_id" class="grid gap-2 border-t border-dashed border-border pt-2.5">
           <div class="flex items-center justify-between gap-2.5 text-xs text-muted-foreground">
             <span class="inline-flex items-center gap-1.5"><ScrollText :size="13" />任务日志</span>
-            <RefreshButton
-              inline
-              :spinning="logsRefreshing"
-              :disabled="logsLoading && !logsRefreshing"
-              label="刷新任务日志"
-              @click="refreshLogs(g)"
-            />
+            <div class="inline-flex items-center gap-2">
+              <button
+                v-if="logs[g.group_id]?.length"
+                type="button"
+                class="inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[11px] transition-colors"
+                :class="logsPinned
+                  ? 'border-brand/30 bg-brand-soft text-brand'
+                  : 'border-border bg-card text-muted-foreground hover:text-foreground'"
+                :aria-pressed="logsPinned"
+                @click="toggleLogsPin"
+              >
+                <ArrowDownToLine :size="11" />
+                {{ logsPinned ? "跟随底部" : "已暂停跟随" }}
+              </button>
+              <RefreshButton
+                inline
+                :spinning="logsRefreshing"
+                :disabled="logsLoading && !logsRefreshing"
+                label="刷新任务日志"
+                @click="refreshLogs(g)"
+              />
+            </div>
           </div>
           <AlertBanner v-if="logsError" tone="err">{{ logsError }}</AlertBanner>
           <p v-else-if="logsLoading && !(logs[g.group_id]?.length)" class="m-0 text-xs text-muted-foreground">加载日志…</p>
           <p v-else-if="!(logs[g.group_id]?.length)" class="m-0 text-xs text-muted-foreground">暂无日志；阶段开始或失败时会记录。</p>
-          <ul v-else class="m-0 grid max-h-[260px] list-none gap-1 overflow-auto p-0 text-xs">
-            <li
-              v-for="entry in logs[g.group_id]"
-              :key="entry.id"
-              class="grid grid-cols-[62px_84px_1fr] items-baseline gap-2 rounded-[7px] px-2 py-1 max-[760px]:grid-cols-[52px_66px_1fr] max-[760px]:gap-1.5"
-              :class="entry.level === 'warn'
-                ? 'bg-warn/8'
-                : entry.level === 'error'
-                  ? 'bg-err/8'
-                  : 'bg-surface-subtle'"
+          <div v-else class="relative">
+            <ul
+              :ref="setLogsListEl"
+              class="m-0 grid max-h-[260px] list-none gap-1 overflow-auto p-0 text-xs [overflow-anchor:none]"
+              @scroll.passive="onLogsScroll"
             >
-              <time class="text-muted-foreground tabular-nums">{{ logTime(entry.created_at) }}</time>
-              <span class="whitespace-nowrap text-brand">{{ taskTypeLabel(entry.type) }}</span>
-              <span
-                class="break-words"
-                :class="entry.level === 'warn' ? 'text-warn' : entry.level === 'error' ? 'text-err' : 'text-foreground'"
+              <li
+                v-for="entry in logs[g.group_id]"
+                :key="entry.id"
+                class="grid grid-cols-[62px_84px_1fr] items-baseline gap-2 rounded-[7px] px-2 py-1 max-[760px]:grid-cols-[52px_66px_1fr] max-[760px]:gap-1.5"
+                :class="entry.level === 'warn'
+                  ? 'bg-warn/8'
+                  : entry.level === 'error'
+                    ? 'bg-err/8'
+                    : 'bg-surface-subtle'"
               >
-                {{ entry.message }}
-              </span>
-            </li>
-          </ul>
+                <time class="text-muted-foreground tabular-nums">{{ logTime(entry.created_at) }}</time>
+                <span class="whitespace-nowrap text-brand">{{ taskTypeLabel(entry.type) }}</span>
+                <span
+                  class="break-words"
+                  :class="entry.level === 'warn' ? 'text-warn' : entry.level === 'error' ? 'text-err' : 'text-foreground'"
+                >
+                  {{ entry.message }}
+                </span>
+              </li>
+            </ul>
+            <button
+              v-if="!logsPinned && logsScrollable"
+              type="button"
+              class="absolute right-2 bottom-2 inline-flex h-7 items-center gap-1.5 rounded-full border border-brand/40 bg-card/95 px-2.5 text-[11px] font-medium text-brand shadow-[var(--shadow-sm)] backdrop-blur-sm transition-colors hover:bg-brand-soft"
+              aria-label="回到底部并锁定跟随"
+              @click="scrollLogsToBottom"
+            >
+              <span v-if="logsHasUnread" class="size-1.5 rounded-full bg-brand" aria-hidden="true" />
+              <ArrowDown :size="12" />
+              {{ logsHasUnread ? "有新日志 · 回到底部" : "回到底部" }}
+            </button>
+          </div>
         </div>
       </Card>
     </ul>

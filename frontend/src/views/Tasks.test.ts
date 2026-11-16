@@ -175,4 +175,106 @@ describe('Tasks bulk actions and SSE live refresh', () => {
     wrapper.unmount()
     expect(es.closed).toBe(true)
   })
+
+  it('locks task logs to bottom by default, pauses on upward scroll, marks unread logs, and re-locks on scroll/click', async () => {
+    let mockScrollHeight = 600
+    const origScrollHeight = Object.getOwnPropertyDescriptor(HTMLUListElement.prototype, 'scrollHeight')
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLUListElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLUListElement.prototype, 'scrollHeight', {
+      configurable: true,
+      get(this: HTMLUListElement) {
+        return this.className.includes('max-h-[260px]') ? mockScrollHeight : 0
+      },
+    })
+    Object.defineProperty(HTMLUListElement.prototype, 'clientHeight', {
+      configurable: true,
+      get(this: HTMLUListElement) {
+        return this.className.includes('max-h-[260px]') ? 200 : 0
+      },
+    })
+
+    try {
+      vi.spyOn(api, 'tasks').mockResolvedValue(samplePage())
+      const logsSpy = vi.spyOn(api, 'taskLogs').mockResolvedValueOnce({
+        group_id: 30,
+        items: [
+          { id: 1, task_id: 31, type: 'VISUAL', level: 'info', message: '开始抽帧', created_at: '2026-11-16T08:00:00Z' },
+          { id: 2, task_id: 31, type: 'VISUAL', level: 'info', message: '完成聚簇', created_at: '2026-11-16T08:01:00Z' },
+        ],
+      })
+
+      const wrapper = mount(Tasks, { attachTo: document.body })
+      await flushPromises()
+
+      const es = FakeEventSource.instances[0]
+      const logBtn = wrapper.findAll('button').find((b) => b.text().includes('运行日志'))
+      await logBtn!.trigger('click')
+      await flushPromises()
+
+      const ul = wrapper.find('ul[class*="max-h-[260px]"]').element as HTMLUListElement
+      const pinBtn = () => wrapper.findAll('button').find((b) => b.attributes('aria-pressed') !== undefined)!
+      const jumpBtn = () => wrapper.find('button[aria-label="回到底部并锁定跟随"]')
+
+      // Default pinned to bottom on open
+      expect(ul.scrollTop).toBe(600)
+      expect(pinBtn().attributes('aria-pressed')).toBe('true')
+      expect(pinBtn().text()).toContain('跟随底部')
+      expect(jumpBtn().exists()).toBe(false)
+
+      // Scroll up -> unlock without waiting for a click
+      ul.scrollTop = 100
+      ul.dispatchEvent(new Event('scroll'))
+      await flushPromises()
+
+      expect(pinBtn().attributes('aria-pressed')).toBe('false')
+      expect(pinBtn().text()).toContain('已暂停跟随')
+      expect(jumpBtn().exists()).toBe(true)
+      expect(jumpBtn().text()).toContain('回到底部')
+      expect(jumpBtn().text()).not.toContain('有新日志')
+
+      // Incoming SSE update while unlocked preserves reading scrollTop and flags unread
+      mockScrollHeight = 760
+      logsSpy.mockResolvedValueOnce({
+        group_id: 30,
+        items: [
+          { id: 1, task_id: 31, type: 'VISUAL', level: 'info', message: '开始抽帧', created_at: '2026-11-16T08:00:00Z' },
+          { id: 2, task_id: 31, type: 'VISUAL', level: 'info', message: '完成聚簇', created_at: '2026-11-16T08:01:00Z' },
+          { id: 3, task_id: 31, type: 'VISUAL', level: 'info', message: '写入向量索引', created_at: '2026-11-16T08:02:00Z' },
+        ],
+      })
+      es.emit('change')
+      await flushPromises()
+
+      expect(ul.scrollTop).toBe(100)
+      expect(pinBtn().attributes('aria-pressed')).toBe('false')
+      expect(jumpBtn().text()).toContain('有新日志 · 回到底部')
+
+      // Click floating jump button -> snaps to bottom and re-locks
+      await jumpBtn().trigger('click')
+      await flushPromises()
+
+      expect(ul.scrollTop).toBe(760)
+      expect(pinBtn().attributes('aria-pressed')).toBe('true')
+      expect(jumpBtn().exists()).toBe(false)
+
+      // Scroll up again, then manually scroll back near bottom (within 24px threshold) -> auto re-locks
+      ul.scrollTop = 200
+      ul.dispatchEvent(new Event('scroll'))
+      await flushPromises()
+      expect(pinBtn().attributes('aria-pressed')).toBe('false')
+
+      ul.scrollTop = 550 // 760 - 550 - 200 = 10 <= 24
+      ul.dispatchEvent(new Event('scroll'))
+      await flushPromises()
+      expect(pinBtn().attributes('aria-pressed')).toBe('true')
+      expect(jumpBtn().exists()).toBe(false)
+
+      wrapper.unmount()
+    } finally {
+      if (origScrollHeight) Object.defineProperty(HTMLUListElement.prototype, 'scrollHeight', origScrollHeight)
+      else delete (HTMLUListElement.prototype as unknown as Record<string, unknown>).scrollHeight
+      if (origClientHeight) Object.defineProperty(HTMLUListElement.prototype, 'clientHeight', origClientHeight)
+      else delete (HTMLUListElement.prototype as unknown as Record<string, unknown>).clientHeight
+    }
+  })
 })
