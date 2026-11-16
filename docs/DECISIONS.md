@@ -52,8 +52,11 @@
 - **踩坑复盘（两重陷阱）**：
   1. **坑一（早期 §3.3 单边偏置）**：`EXPERIMENTS_VISUAL.md §3.3` 在查询侧对比时漏测了与入库端同构的对称指令 `DOC_PROMPT`；而 `CROP_PROMPT` 相对 `DOC_PROMPT` 将查询向量偏转约 $41.8^\circ$（同图余弦仅 `0.7457`），把同舞台镜头得分全部压扁到 `0.68 ~ 0.73` 极窄带内——既把 `13:13` 放大封面推后到 `#26/#62`，又放大了 Qdrant `turbo8`（单对相对误差达 `~0.017`）的量化乱序。
   2. **坑二（「全零指令 `ALL NO-PROMPT`」的小样本稀疏池假象）**：随后的局部消融在一个 **46 帧稀疏采样池**（平均每分钟仅 1 帧、缺少同色异姿舞台竞争帧）上测出 `ALL NO-PROMPT` 领先；**但实际切回全零指令重刷全库 `5,897` 个 `turbo8` 点后再跑同口径 32 样本全库盲测，`ALL NO-PROMPT` 严重退化**——`G1_zoom_cover Top-5` 从 `10/11` 跌至 `5/11`（`MeanRank` 从 `2.55` 恶化到 `6.09`），`G3_sub_crop` 中位排名从 `5.5` 退化到 `8.0`。逐帧解码 `#4` 误排前五的画面（`01:56.7` 抱胸、`00:20.1` 垂手、`00:19.2` 大字 T-pose）与像素级真值帧 `13:13.13`（`RGB_MAD = 20.04`）证实：**去掉 `DOC_PROMPT` 后模型退化为底层灯光/色彩直方图匹配**——只要舞台恰好切着同款青蓝色聚光灯，动作完全无关的帧余弦就能飙到 `0.935 ~ 0.939`，压过真正比剪刀手的帧；而加上 `DOC_PROMPT` 强迫模型做视觉语义描述后，上述青蓝灯光异姿态干扰帧被压低 `~0.020`（`0.916` vs `0.9387`），`13:13.13` / `13:13.97` 立刻回到前排。
-- **结论（定案，保持 `turbo8` 不变）**：
-  - 原版 `DOC_PROMPT` 是抑制色彩/灯光直方图退化的必要语义正则，绝不能删；入库、纯文本、图文融合保持原版指令不动，**仅将纯图查询从 `CROP_PROMPT` 改为与入库对称的 `DOC_PROMPT`（`"Describe the visual content of this video frame."`）**。
+- **结论（定案，全部对齐官方源码模版并保持 `turbo8` 不变）**：
+  - 核查官方 `Tencent/WeMM-Embedding` 仓 `mmeb_v3_eval/src/data/eval_dataset/` 硬编码模板与 `ziyjiang/MMEB_Test_Instruct` 原始数据，确认：
+    1. 入库 `DOC_PROMPT`（`"Describe the visual content of this video frame."`）直接对应官方 `msvd_dataset.py` 候选指令 `"Describe the visual content of this video."`：单帧把宾语 `video` 替换为 `video frame` 属安全名词槽位内插（同图余弦 **`0.9881`** / $8.86^\circ$，正负安全分差反而略高 `+0.0340` vs `+0.0328`），是防止色彩直方图退化的必要护栏；
+    2. 官方 MMEB `I-VG`（`RefCOCO` / `MSCOCO` / `Visual7W-Pointing`）实为**反向选择题**（`全图 + 指代文字 → 从候选裁剪框里挑对的框`，候选小图只带描述句 `"Represent the given cropped image of the object"`），**训练期从未包含“纯裁剪图 → 大图”的空间包含算子**，因此 `"contains this cropped region"` 属算子级 OOD；
+    3. 仅保留纯图查询与入库同构对称的 `DOC_PROMPT`、纯文本保留 `"Find the video frame that matches this description:"`、**图文融合 `image_text` 同步改用官方 `momentseeker_dataset.py` 同构句 `"Select the video frame that aligns with the given text and image:"`**（15 样本自然视频 CIR + `redis` OCR 实测总均值 **`12.00` vs 旧版 `12.93`**，彻底消除整图换场景 `self-stuck` 自吸附且兼顾局部框消歧 `REF MeanRank 5.00`）。
   - 在「`DOC_PROMPT` 入库 + `turbo8`」基线上对比 `CROP_PROMPT` vs 对称 `DOC_PROMPT` 共 **6 组 62 样本实测**中，对称 `DOC_PROMPT` 全胜：`G1_zoom_cover`（`MeanRank 2.55 vs 6.36`，`13:13` 封面 `#3 vs #26`）、`G2_whole_frame`（`1.36 vs 1.82`）、`G3_sub_crop`（`7.80 vs 25.00`）、`redis` 66 帧终端 OCR（`2.20 vs 2.70`）、154 帧混合池 `9%~16%` 极小裁剪（`9.08 vs 12.00`）与 `25%~36%` 中等裁剪（`3.75 vs 5.62`）。
 
 ### 字幕倒排关闭位置向量，改用不可变 `NormSeq` 单趟线性扫描

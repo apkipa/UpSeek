@@ -47,7 +47,7 @@ func TestEmbeddingInstructionPerInputShape(t *testing.T) {
 	}{
 		{"text only", DefaultVisualPrompts, "", "一只猫", false, "Find the video frame that matches this description: 一只猫"},
 		{"image only", DefaultVisualPrompts, "data:image/png;base64,AA==", "", true, infer.DocumentInstruction},
-		{"image and text", DefaultVisualPrompts, "data:image/png;base64,AA==", "一只猫", true, "Find the video frame that contains this cropped region and matches this description: 一只猫"},
+		{"image and text", DefaultVisualPrompts, "data:image/png;base64,AA==", "一只猫", true, "Select the video frame that aligns with the given text and image: 一只猫"},
 		{"empty prompts text only", VisualPrompts{}, "", "一只猫", false, "一只猫"},
 		{"empty prompts image only", VisualPrompts{}, "data:image/png;base64,AA==", "", true, ""},
 		{"empty prompts image and text", VisualPrompts{}, "data:image/png;base64,AA==", "一只猫", true, "一只猫"},

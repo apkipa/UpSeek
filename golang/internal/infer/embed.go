@@ -14,7 +14,12 @@ import (
 )
 
 // DocumentInstruction is the candidate-frame semantic regularization prompt
-// (DESIGN_v2 §4.1); pure image queries use the same symmetric instruction.
+// (DESIGN_v2 §4.1, DECISIONS.md). Derived from WeMM-Embedding mmeb_v3_eval's
+// msvd_dataset.py TASK_INST_TGT ("Describe the visual content of this video.")
+// for single <|image_pad|> frames (cos=0.9881 vs raw "video"); acts as an
+// attention readout probe so VLM encoding focuses on scene/action semantics
+// rather than raw lighting/color histograms. Pure image queries use the exact
+// same instruction to stay in the 0-deg symmetric subspace.
 const DocumentInstruction = "Describe the visual content of this video frame."
 
 // embedLimiter is shared by every HTTPEmbedder instance so per-query clients do

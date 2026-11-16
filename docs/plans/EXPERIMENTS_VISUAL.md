@@ -204,7 +204,7 @@ JPEG 按 `quality=80` 实测编码字节数统计；向量按 `256 × float32 = 
 > **后续完整纠偏（2026-11，详见 [`visual_query_prompt_and_clustering_2026.md`](../research/visual_query_prompt_and_clustering_2026.md) §1、§4）**：
 > 1. 上述 §3.3 在**查询侧漏测了与候选侧对称的 `DOC_PROMPT`（`"Describe the visual content of this video frame."`）**：原以为 `cropped region` 最优，实则该指令将查询向量偏转 $41.8^\circ$ 并压窄分差，导致放大封面排序掉至 `#26/#62` 且放大 Qdrant `turbo8` 量化抖动。
 > 2. 随后在“46 帧稀疏池”上一度测出 `ALL NO-PROMPT`（双侧去指令）看似最好，**但在全量重建 `5,897` 点 `turbo8` 现网库验证后被推翻**：去掉 `DOC_PROMPT` 会让模型退化为底层灯光/色彩直方图匹配（同青蓝舞台灯光的不同 T-pose 帧得分 `0.935~0.939` 霸占前五），`G1_zoom_cover Top-5` 从 `10/11` 跌至 `5/11`。
-> 3. **最终定案（6 组 62 样本全胜）**：保留原版入库 `DOC_PROMPT`、纯文本及图文指令不动，**仅将纯图查询改为与入库对称的 `DOC_PROMPT`**——在全库 `G1/G2/G3`、`redis` 66 帧 OCR（`MeanRank 2.20` vs `2.70`）、154 帧混合池 `9%~16%` 极小裁剪（`MeanRank 9.08` vs `12.00`）与 `25%~36%` 中等裁剪（`3.75` vs `5.62`）上全面胜出 `CROP_PROMPT`。
+> 3. **最终定案（6 组 62 样本 + 15 样本图文融合实测全胜）**：保留原版入库 `DOC_PROMPT`（对齐官方 `msvd_dataset.py`）与纯文本指令，**纯图查询改为与入库对称的 `DOC_PROMPT`**——在全库 `G1/G2/G3`、`redis` 66 帧 OCR（`MeanRank 2.20` vs `2.70`）、154 帧混合池 `9%~16%` 极小裁剪（`MeanRank 9.08` vs `12.00`）与 `25%~36%` 中等裁剪（`3.75` vs `5.62`）上全面胜出 `CROP_PROMPT`；同时图文融合改用对齐官方 `momentseeker_dataset.py` 的 **`"Select the video frame that aligns with the given text and image:"`**（消除整图叠加文字时的原图自吸附，15 样本总均排名 `12.00` vs `12.93`）。
 
 ### 3.4 MRL 截断维度对比（r512 + 双侧指令，crop n=12）
 

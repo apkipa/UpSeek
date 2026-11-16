@@ -181,14 +181,49 @@
 | 154 帧混合池 `9%~16%` 极小裁剪 (`n=12`) | `Top-3 = 4/12, Top-5 = 6/12, Mean = 12.00` | **`Top-3 = 5/12, Top-5 = 7/12, Mean = 9.08`** |
 | 154 帧混合池 `25%~36%` 中等裁剪 (`n=8`) | `Top-1 = 4/8, Top-3 = 4/8, Mean = 5.62` | **`Top-1 = 5/8, Top-3 = 7/8, Mean = 3.75`** |
 
+### 4.5 官方 `mmeb_v3_eval` 源码与 `MMEB_Test_Instruct` 原始样本溯源（为什么名词替换不 OOD 而 `cropped region` 会 OOD）
+
+为彻底厘清“哪些改写安全、哪些指令才是分布外（OOD）”以及确定图文融合（`image_text`）的最终默认 Prompt，直接拉取官方 `Tencent/WeMM-Embedding`（`mmeb_v3_eval/README.md` 声明 *"Dataset instructions aligned with our released model. Instruction strings are hardcoded in the per-dataset parser files."*）源码树及 HuggingFace 原始评测集 `ziyjiang/MMEB_Test_Instruct` 进行逐行核验，并在 `:8102` + 现网 `5,648` 点 `turbo8` Qdrant 上补齐对比实测：
+
+1. **官方评测源码硬编码原句核查**：
+   - `msvd_dataset.py`（视频检索）：`TASK_INST_QRY = "Retrieve a video that matches this description:"` / `TASK_INST_TGT = "Describe the visual content of this video."`（UpSeek 入库帧即改自此句）；
+   - `msrvtt_dataset.py`（视频检索）：`TASK_INST_QRY = "Find a video that contains the following visual content:"` / `TASK_INST_TGT = "Understand the content of the provided video."`；
+   - `momentseeker_dataset.py`（文本 / 图+文 搜视频片段）：`TASK_INST_QRY_IMG = "Select the video clip that aligns with the given text and image:"` / `TASK_INST_TGT = "Understand the content of the provided video clip."`；
+   - `visrag_dataset.py` / `vidore_dataset.py`（含 PPT / 文档页）：`TASK_INST_QRY = "Find a document image that matches the given query:"` / `TASK_INST_TGT = "Describe the content of this document image."`。
+2. **官方 `I-VG`（`RefCOCO` / `MSCOCO` / `Visual7W-Pointing`）为什么不是 `crop → full frame`？**
+   - 拉取 `ziyjiang/MMEB_Test_Instruct` 原始样本确认：`qry_img_path` 为单张完整原图（`RefCOCO/image_1537681.jpg` + `"Select the portion of the image that follows the language expressions."` + 指代短语），`tgt_img_path` 才是候选裁剪小图数组（`RefCOCO/image_1537681_crop.jpg` + `"Represent the given cropped image of the object"`）。学术界为将目标定位改造成“多选一向量排序”，构建的是 **单向 `全图 + 文字 → 裁剪小图`**；官方从未在训练集中教授 **`纯裁剪图 → 包含它的大图`** 这一反向空间算子。
+   - **安全词替换 vs 算子级 OOD 实测验证**（`#3/#4/#5` 真实 8 帧，`2048d`）：
+
+| `DOC_PROMPT` 词槽对照 | 与现网 `...video frame.` 同图平均余弦（最小） | 向量夹角 | `#4 @ 13:13` 放大封面得分 \| 对青蓝灯光异姿态负样本间隔 (`Margin↑`) |
+|---|---:|---:|---|
+| `"Describe the visual content of this video frame."`（现网） | `1.0000` | `0.00°` | `0.9424` \| **`+0.0340`**（最高，贴合单帧 `<\|image_pad\|>` 输入） |
+| `"Describe the visual content of this video."`（官方 `msvd` 原句） | `0.98806` (`0.97726`) | `8.86°` | `0.9409` \| `+0.0328` |
+| `"Describe the visual content of this image."` | `0.98407` (`0.97722`) | `10.24°` | `0.9415` \| `+0.0295` |
+| 对比：`CROP_PROMPT`（自拟空间包含算子 `Find ... contains this cropped region.`） | **`0.7457`** | **`41.78°`** | 将同舞台镜头压缩到 `0.68 ~ 0.73` 窄带并放大 `turbo8` 噪声 |
+
+   - 结论：**只替换宾语名词槽位（`video` → `video frame`）落在模型语义内插区内，无 OOD 风险且无需重刷 Qdrant**；真正造成 OOD 偏转的是自创且从未被训练过的空间包含指令 `contains this cropped region`。
+3. **图文融合（`image_text`）15 样本跨场景对比（去掉 `cropped`）**：
+   - 在现网 `5,648` 点 Qdrant 上测 **7 条自然视频**（4 条「整图换场景 `CIR`」+ 3 条「局部框+文字消歧」）并叠加 `redis_p05/p11` 66 帧池 **8 条终端 OCR**（4 条 `MOD` 跨命令切换 + 4 条 `REF` 小框消歧）：
+
+| `image_text` 候选指令 | 15 样本总均排名 (`↓`) | 自然视频整图换场景 `CIR` (`n=4`, `Mean↓`) | 自然视频 `CROP+TXT` (`n=3`, `Mean↓`) | `redis` `MOD` (`n=4`, `Mean↓` \| 自吸附) | `redis` `REF` (`n=4`, `Mean↓`) |
+|---|---:|---:|---:|---|---:|
+| 旧版 `Find the video frame that contains this cropped region and matches this description:` | `12.93` | `31.25` `[17, 19, 10, 79]`（`#5` 锁死 `25s` 原图） | **`6.00`** `[10, 1, 7]` | `8.00` \| ❌ `1/4` 自吸附 | **`4.75`** |
+| `Find the video frame that matches this image and description:` | `12.67` | `26.50` `[7, 13, 6, 80]` | `9.67` `[18, 1, 10]` | `8.50` \| ❌ `1/4` 自吸附 | `5.25` |
+| `Given this image, find the video frame that matches this description:`（`CIRR` 风格） | `12.33` | **`21.75`** `[10, 14, 5, 58]` | `12.33` `[21, 1, 15]` | `8.00` \| ✅ `0/4` 自吸附 | `7.25` |
+| **官方 `MomentSeeker` 同构**：<br>**`Select the video frame that aligns with the given text and image:`** ⭐ | **`12.00`** | `24.50` `[8, 15, 11, 64]` | `10.00` `[22, 1, 7]` | **`8.00` \| ✅ `0/4` 自吸附** | **`5.00`** |
+
+   - **机制权衡与选型**：`Given this image...` 虽然最弱化原图版式绑定、跨场景跳转距离最远（`CIR Mean 21.75`），但在需要保留局部细节像素锚定的小框消歧（`redis REF` `7.25`）上偏松；而官方 `momentseeker_dataset.py` 同构句 **`"Select the video frame that aligns with the given text and image:"`** 在将两类图池的原图自吸附均降为 `0` 的同时，兼顾局部小框消歧（`5.00` 紧贴旧版 `4.75`），15 样本总均排名 `12.00` 全场最佳。
+
 ---
 
-## 5. 最终工程定案（对称 `DOC_PROMPT` + 保留原版其余三条指令 + `turbo8` 不变）
+## 5. 最终工程定案（全对齐官方模板 + 对称纯图 + `turbo8` 不变）
 
-- **Prompt 契约**：
-  - 入库侧 [`golang/internal/infer/embed.go`](../../golang/internal/infer/embed.go#L18-L62)：恢复 `DocumentInstruction = "Describe the visual content of this video frame."`；
-  - 查询侧 [`golang/internal/search/visual.go`](../../golang/internal/search/visual.go#L140-L155)：纯文本保留 `textInstruction`（`"Find the video frame that matches this description: "`）、图文融合保留 `imageTextInstruction`（`"Find the video frame that contains this cropped region and matches this description: "`），**纯图查询与局部裁剪统一改用对称的 `imageInstruction = infer.DocumentInstruction`**（仍严格单指令、`batch=1`，零额外推理耗时）。
-- **结论依据**：既守住原版 `DOC_PROMPT` 防止退化为色彩直方图匹配的护栏，又在全部 6 组覆盖整图、缩放封面、中等裁剪、极小裁剪与终端 OCR 的测试中全面跑赢 `CROP_PROMPT`（并自然抗住 Qdrant `turbo8` 的量化噪声）。
+- **Prompt 契约**（均接入 `sys_config` `search.visual.prompts` 热配置与缓存版本自动隔离）：
+  - **入库侧** [`golang/internal/infer/embed.go`](../../golang/internal/infer/embed.go#L18-L62)：`DocumentInstruction = "Describe the visual content of this video frame."`（对应 `msvd_dataset.py`，单帧替换余弦 `0.9881`）；
+  - **纯文本** [`DefaultVisualTextPrompt`](../../golang/internal/search/visual.go#L140-L170)：`"Find the video frame that matches this description:"`；
+  - **纯图与局部裁剪** [`DefaultVisualImagePrompt`](../../golang/internal/search/visual.go#L140-L170)：`infer.DocumentInstruction`（`"Describe the visual content of this video frame."`，严格单指令、`batch=1` 对称空间对齐）；
+  - **图文融合** [`DefaultVisualImageTextPrompt`](../../golang/internal/search/visual.go#L140-L170)：`"Select the video frame that aligns with the given text and image:"`（对应 `momentseeker_dataset.py`，替代带 `cropped region` 的自拟 OOD 句式）。
+- **结论依据**：既守住原版 `DOC_PROMPT` 防止退化为色彩直方图匹配的护栏、清除自造 `cropped region` 算子带来的偏转与原图自吸附，又在全部 6 组纯视觉对比与 15 样本图文融合测试中取得最佳平衡。
 
 ---
 

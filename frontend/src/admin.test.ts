@@ -62,12 +62,12 @@ describe('Admin lazy sub-sections', () => {
           value: {
             text: 'Find the video frame that matches this description:',
             image: 'Describe the visual content of this video frame.',
-            image_text: 'Find the video frame that contains this cropped region and matches this description:',
+            image_text: 'Select the video frame that aligns with the given text and image:',
           },
           defaultValue: {
             text: 'Find the video frame that matches this description:',
             image: 'Describe the visual content of this video frame.',
-            image_text: 'Find the video frame that contains this cropped region and matches this description:',
+            image_text: 'Select the video frame that aligns with the given text and image:',
           },
           isOverridden: false,
           updatedAt: null,

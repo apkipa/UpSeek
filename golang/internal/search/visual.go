@@ -140,13 +140,23 @@ const DefaultVisualK = 1000
 // KeyVisualPrompts stores hot-editable query-side instructions for visual search.
 const KeyVisualPrompts = "search.visual.prompts"
 
-// Default visual query-side instructions (§5.2). Values are stored trimmed so
-// admin inputs never carry invisible trailing whitespace; joining with query text
-// adds a single space whenever a prompt is non-empty.
+// Default visual query-side instructions (DESIGN_v2 §5.2, DECISIONS.md).
+// Values are stored trimmed so admin inputs never carry invisible trailing
+// whitespace; joining with query text adds a single space when non-empty.
+//
+// Each default aligns with Tencent/WeMM-Embedding's mmeb_v3_eval templates
+// while substituting only the target noun ("video frame"), keeping all three
+// in-distribution without self-coined spatial operators such as "contains this
+// cropped region" (MMEB I-VG only trained reverse full_image+text -> cropped_box,
+// so cropped->full causes a 41.8 deg OOD skew and full-image self-attraction):
+//   - Text: aligns with msvd/vidore retrieval prompts ("Retrieve/Find...").
+//   - Image: mirrors infer.DocumentInstruction symmetrically (0 deg subspace).
+//   - Image+Text: adapts momentseeker_dataset.py TASK_INST_QRY_IMG
+//     ("Select the video clip that aligns with the given text and image:").
 const (
 	DefaultVisualTextPrompt      = "Find the video frame that matches this description:"
 	DefaultVisualImagePrompt     = infer.DocumentInstruction
-	DefaultVisualImageTextPrompt = "Find the video frame that contains this cropped region and matches this description:"
+	DefaultVisualImageTextPrompt = "Select the video frame that aligns with the given text and image:"
 )
 
 // VisualPrompts configures query-side encoding instructions per modality.
