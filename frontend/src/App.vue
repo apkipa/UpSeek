@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue"
 import { useRoute, useRouter } from "vue-router"
+import { useMediaQuery } from "@vueuse/core"
 import type { Tab } from "./routes"
 import Login from "./views/Login.vue"
 import Library from "./views/Library.vue"
@@ -44,6 +45,9 @@ function readSidebarCollapsed(): boolean {
 }
 
 const sidebarCollapsed = ref(readSidebarCollapsed())
+const isMobile = useMediaQuery("(max-width: 760px)")
+const desktopCollapsed = computed(() => sidebarCollapsed.value && !isMobile.value)
+
 function toggleSidebar() {
   sidebarCollapsed.value = !sidebarCollapsed.value
   try {
@@ -247,8 +251,7 @@ function onVideoDeleted() {
 
 function navItemClass(active: boolean): string {
   return [
-    "flex w-full min-w-0 items-center justify-start gap-2.5 rounded-[9px] border px-[11px] py-[9px] text-left text-[13px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft max-[760px]:min-h-[30px] max-[760px]:w-auto max-[760px]:gap-1.5 max-[760px]:px-2 max-[760px]:py-1.5 max-[760px]:text-xs",
-    sidebarCollapsed.value ? "min-[761px]:size-[38px] min-[761px]:justify-center min-[761px]:p-0" : "",
+    "flex h-[38px] w-full min-w-0 items-center justify-start gap-0 overflow-hidden rounded-[9px] border p-0 text-left text-[13px] font-medium transition-colors outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft max-[760px]:h-auto max-[760px]:min-h-[30px] max-[760px]:w-auto max-[760px]:gap-1.5 max-[760px]:px-2 max-[760px]:py-1.5 max-[760px]:text-xs",
     active
       ? "border-brand/20 bg-brand-soft text-foreground shadow-[inset_2px_0_0_var(--accent)] [&_svg]:text-brand"
       : "border-transparent bg-transparent text-muted-foreground hover:bg-hover hover:text-foreground",
@@ -306,49 +309,73 @@ onUnmounted(() => {
 
   <div
     v-else
-    class="grid h-full overflow-hidden transition-[grid-template-columns] duration-200 max-[760px]:grid-cols-1 max-[760px]:grid-rows-[auto_minmax(0,1fr)] min-[761px]:grid-rows-[minmax(0,1fr)]"
-    :class="sidebarCollapsed ? 'min-[761px]:grid-cols-[72px_minmax(0,1fr)]' : 'min-[761px]:grid-cols-[244px_minmax(0,1fr)]'"
+    class="grid h-full overflow-hidden transition-[grid-template-columns] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] max-[760px]:grid-cols-1 max-[760px]:grid-rows-[auto_minmax(0,1fr)] min-[761px]:grid-rows-[minmax(0,1fr)]"
+    :class="sidebarCollapsed ? 'min-[761px]:grid-cols-[73px_minmax(0,1fr)]' : 'min-[761px]:grid-cols-[244px_minmax(0,1fr)]'"
   >
     <aside
       id="app-sidebar"
-      class="flex h-full min-h-0 flex-col gap-2.5 overflow-x-clip overflow-y-auto border-r border-border bg-[image:var(--aside-bg)] px-3.5 pt-[22px] pb-[18px] whitespace-nowrap max-[760px]:z-40 max-[760px]:h-auto max-[760px]:flex-row max-[760px]:flex-wrap max-[760px]:items-center max-[760px]:gap-1.5 max-[760px]:border-r-0 max-[760px]:border-b max-[760px]:bg-[color:var(--aside-mobile-bg)] max-[760px]:bg-none max-[760px]:px-3 max-[760px]:py-2.5 max-[760px]:backdrop-blur-[18px]"
-      :class="sidebarCollapsed ? 'min-[761px]:items-center min-[761px]:px-2 min-[761px]:pt-4 min-[761px]:pb-3.5' : ''"
+      class="flex h-full min-h-0 flex-col gap-2.5 overflow-x-clip overflow-y-auto border-r border-border bg-[image:var(--aside-bg)] px-[17px] pt-[20px] pb-[18px] whitespace-nowrap max-[760px]:z-40 max-[760px]:h-auto max-[760px]:flex-row max-[760px]:flex-wrap max-[760px]:items-center max-[760px]:gap-1.5 max-[760px]:border-r-0 max-[760px]:border-b max-[760px]:bg-[color:var(--aside-mobile-bg)] max-[760px]:bg-none max-[760px]:px-3 max-[760px]:py-2.5 max-[760px]:backdrop-blur-[18px]"
     >
-      <div
-        class="flex items-center gap-2.5 pt-0.5 pb-[18px] max-[760px]:mr-0.5 max-[760px]:p-0"
-        :class="sidebarCollapsed ? 'min-[761px]:flex-col min-[761px]:gap-2 min-[761px]:pb-3' : ''"
-      >
-        <span class="grid size-[38px] flex-none place-items-center rounded-[11px] bg-[image:linear-gradient(145deg,#8aa2ff,#5b7cfa_58%,#4a63dc)] text-white shadow-[0_8px_22px_rgba(74,102,235,.3),inset_0_1px_0_rgba(255,255,255,.24)] max-[760px]:size-[30px] max-[760px]:rounded-[9px]">
-          <Archive :size="20" :stroke-width="1.8" />
-        </span>
-        <span
-          class="grid min-w-0 gap-px"
-          :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''"
+      <div class="pb-3 max-[760px]:mr-0.5 max-[760px]:p-0">
+        <div class="flex items-center max-[760px]:gap-2.5">
+          <span class="grid size-[38px] flex-none place-items-center rounded-[11px] bg-[image:linear-gradient(145deg,#8aa2ff,#5b7cfa_58%,#4a63dc)] text-white shadow-[0_8px_22px_rgba(74,102,235,.3),inset_0_1px_0_rgba(255,255,255,.24)] max-[760px]:size-[30px] max-[760px]:rounded-[9px]">
+            <Archive :size="20" :stroke-width="1.8" />
+          </span>
+          <div
+            class="flex min-w-0 flex-1 items-center overflow-hidden transition-[margin,opacity] duration-150 max-[760px]:ml-0 max-[760px]:overflow-visible"
+            :class="sidebarCollapsed ? 'min-[761px]:pointer-events-none min-[761px]:ml-0 min-[761px]:opacity-0' : 'min-[761px]:ml-2.5 opacity-100'"
+          >
+            <span class="grid min-w-0 gap-px">
+              <strong class="text-[18px] font-bold tracking-[-0.02em] max-[760px]:text-[15px]">UpSeek</strong>
+              <small class="text-[9px] tracking-[0.18em] text-muted-foreground max-[760px]:hidden">ARCHIVE STUDIO</small>
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              class="ml-auto flex-none max-[760px]:hidden"
+              :tabindex="desktopCollapsed ? -1 : 0"
+              :aria-hidden="desktopCollapsed || undefined"
+              aria-controls="app-sidebar"
+              :aria-expanded="!sidebarCollapsed"
+              aria-label="收起侧边栏"
+              title="收起侧边栏"
+              @click="toggleSidebar"
+            >
+              <PanelLeftClose :size="16" />
+            </Button>
+          </div>
+        </div>
+
+        <div
+          class="grid transition-[grid-template-rows,opacity,margin] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] max-[760px]:hidden"
+          :class="sidebarCollapsed ? 'mt-2 grid-rows-[1fr] opacity-100' : 'pointer-events-none mt-0 grid-rows-[0fr] opacity-0'"
         >
-          <strong class="text-[18px] font-bold tracking-[-0.02em] max-[760px]:text-[15px]">UpSeek</strong>
-          <small class="text-[9px] tracking-[0.18em] text-muted-foreground max-[760px]:hidden">ARCHIVE STUDIO</small>
-        </span>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          class="ml-auto flex-none max-[760px]:hidden"
-          :class="sidebarCollapsed ? 'min-[761px]:ml-0' : ''"
-          aria-controls="app-sidebar"
-          :aria-expanded="!sidebarCollapsed"
-          :aria-label="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'"
-          :title="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'"
-          @click="toggleSidebar"
-        >
-          <PanelLeftOpen v-if="sidebarCollapsed" :size="16" />
-          <PanelLeftClose v-else :size="16" />
-        </Button>
+          <div class="min-h-0 overflow-hidden">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              class="flex h-[34px] w-full items-center justify-start overflow-hidden rounded-[9px] p-0 text-muted-foreground hover:bg-hover hover:text-foreground"
+              :tabindex="desktopCollapsed ? 0 : -1"
+              :aria-hidden="!desktopCollapsed || undefined"
+              aria-controls="app-sidebar"
+              :aria-expanded="!sidebarCollapsed"
+              aria-label="展开侧边栏"
+              title="展开侧边栏"
+              @click="toggleSidebar"
+            >
+              <span class="grid w-[36px] flex-none place-items-center">
+                <PanelLeftOpen :size="16" />
+              </span>
+            </Button>
+          </div>
+        </div>
       </div>
 
       <nav
         aria-label="主导航"
         class="grid gap-[5px] max-[760px]:flex max-[760px]:flex-wrap max-[760px]:gap-0.5"
-        :class="sidebarCollapsed ? 'min-[761px]:w-full min-[761px]:max-w-[56px] min-[761px]:justify-items-center' : ''"
       >
         <button
           type="button"
@@ -358,8 +385,15 @@ onUnmounted(() => {
           :title="sidebarCollapsed ? '归档库' : undefined"
           @click="openLibrary"
         >
-          <LibraryBig :size="17" class="flex-none max-[760px]:size-[15px]" />
-          <span :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''">归档库</span>
+          <span class="grid size-[36px] flex-none place-items-center max-[760px]:size-auto">
+            <LibraryBig :size="17" class="flex-none max-[760px]:size-[15px]" />
+          </span>
+          <span
+            class="truncate pr-3 transition-opacity duration-150 max-[760px]:pr-0"
+            :class="sidebarCollapsed ? 'min-[761px]:pointer-events-none min-[761px]:opacity-0' : 'opacity-100'"
+          >
+            归档库
+          </span>
         </button>
         <button
           v-if="canWrite"
@@ -370,8 +404,15 @@ onUnmounted(() => {
           :title="sidebarCollapsed ? '任务' : undefined"
           @click="openTasks"
         >
-          <ListTodo :size="17" class="flex-none max-[760px]:size-[15px]" />
-          <span :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''">任务</span>
+          <span class="grid size-[36px] flex-none place-items-center max-[760px]:size-auto">
+            <ListTodo :size="17" class="flex-none max-[760px]:size-[15px]" />
+          </span>
+          <span
+            class="truncate pr-3 transition-opacity duration-150 max-[760px]:pr-0"
+            :class="sidebarCollapsed ? 'min-[761px]:pointer-events-none min-[761px]:opacity-0' : 'opacity-100'"
+          >
+            任务
+          </span>
         </button>
         <button
           v-if="isAdmin"
@@ -382,8 +423,15 @@ onUnmounted(() => {
           :title="sidebarCollapsed ? '管理' : undefined"
           @click="openAdmin"
         >
-          <Settings2 :size="17" class="flex-none max-[760px]:size-[15px]" />
-          <span :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''">管理</span>
+          <span class="grid size-[36px] flex-none place-items-center max-[760px]:size-auto">
+            <Settings2 :size="17" class="flex-none max-[760px]:size-[15px]" />
+          </span>
+          <span
+            class="truncate pr-3 transition-opacity duration-150 max-[760px]:pr-0"
+            :class="sidebarCollapsed ? 'min-[761px]:pointer-events-none min-[761px]:opacity-0' : 'opacity-100'"
+          >
+            管理
+          </span>
         </button>
       </nav>
 
@@ -394,38 +442,42 @@ onUnmounted(() => {
       <Button
         v-if="canWrite"
         type="button"
-        class="mt-1 w-full justify-center max-[760px]:mt-0 max-[760px]:h-8 max-[760px]:w-auto max-[760px]:px-2.5 max-[760px]:text-xs"
-        :class="sidebarCollapsed ? 'min-[761px]:size-[38px] min-[761px]:p-0' : ''"
+        class="mt-1 h-[38px] w-full justify-center gap-0 overflow-hidden px-0 max-[760px]:mt-0 max-[760px]:h-8 max-[760px]:w-auto max-[760px]:gap-1.5 max-[760px]:px-2.5 max-[760px]:text-xs"
         :aria-label="sidebarCollapsed ? '新建归档' : undefined"
         :title="sidebarCollapsed ? '新建归档' : undefined"
         :aria-current="creating ? 'page' : undefined"
         @click="openCreate"
       >
-        <Plus :size="16" />
-        <span :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''">新建归档</span>
+        <span class="grid size-4 flex-none place-items-center">
+          <Plus :size="16" />
+        </span>
+        <span
+          class="overflow-hidden transition-[max-width,opacity,margin] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] max-[760px]:ml-0 max-[760px]:max-w-none max-[760px]:opacity-100"
+          :class="sidebarCollapsed ? 'min-[761px]:ml-0 min-[761px]:max-w-0 min-[761px]:opacity-0' : 'min-[761px]:ml-1.5 min-[761px]:max-w-[80px] min-[761px]:opacity-100'"
+        >
+          新建归档
+        </span>
       </Button>
 
-      <div
-        class="mt-1.5 flex flex-wrap items-center gap-2 border-t border-border pt-3 max-[760px]:mt-0 max-[760px]:ml-auto max-[760px]:flex-nowrap max-[760px]:gap-1.5 max-[760px]:border-t-0 max-[760px]:p-0"
-        :class="sidebarCollapsed ? 'min-[761px]:w-full min-[761px]:flex-col min-[761px]:items-center min-[761px]:gap-2' : ''"
-      >
+      <div class="mt-1.5 flex w-full flex-col gap-1.5 border-t border-border pt-3 max-[760px]:mt-0 max-[760px]:ml-auto max-[760px]:w-auto max-[760px]:flex-row max-[760px]:flex-nowrap max-[760px]:items-center max-[760px]:gap-1.5 max-[760px]:border-t-0 max-[760px]:p-0">
         <button
           type="button"
-          class="group flex min-w-0 flex-[1_1_100%] items-center gap-2 rounded-[8px] text-left outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft max-[760px]:flex-none"
-          :class="sidebarCollapsed ? 'min-[761px]:w-full min-[761px]:flex-none min-[761px]:justify-center' : ''"
+          class="group flex h-[38px] w-full min-w-0 items-center justify-start gap-0 overflow-hidden rounded-[9px] p-0 text-left outline-none focus-visible:ring-[2px] focus-visible:ring-brand-soft max-[760px]:h-auto max-[760px]:w-auto max-[760px]:flex-none max-[760px]:gap-2"
           aria-label="我的账号"
           :title="sidebarCollapsed ? '我的账号' : undefined"
           @click="openAccount"
         >
-          <span
-            class="grid size-[30px] flex-none place-items-center rounded-full border bg-[image:linear-gradient(145deg,rgba(124,150,255,.28),rgba(124,150,255,.08))] text-xs font-semibold text-[color:var(--avatar-text)] transition-shadow max-[760px]:size-[27px]"
-            :class="activeTab === 'account' && !isDetail ? 'border-brand/55 ring-[3px] ring-brand-soft' : 'border-brand/25'"
-          >
-            {{ me.username.slice(0, 1).toUpperCase() }}
+          <span class="grid size-[38px] flex-none place-items-center max-[760px]:size-auto">
+            <span
+              class="grid size-[30px] flex-none place-items-center rounded-full border bg-[image:linear-gradient(145deg,rgba(124,150,255,.28),rgba(124,150,255,.08))] text-xs font-semibold text-[color:var(--avatar-text)] transition-shadow max-[760px]:size-[27px]"
+              :class="activeTab === 'account' && !isDetail ? 'border-brand/55 ring-[3px] ring-brand-soft' : 'border-brand/25'"
+            >
+              {{ me.username.slice(0, 1).toUpperCase() }}
+            </span>
           </span>
           <span
-            class="grid min-w-0 flex-1 gap-px max-[760px]:hidden"
-            :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''"
+            class="grid min-w-0 flex-1 gap-px pl-1.5 transition-opacity duration-150 max-[760px]:hidden"
+            :class="sidebarCollapsed ? 'min-[761px]:pointer-events-none min-[761px]:opacity-0' : 'opacity-100'"
           >
             <strong
               class="truncate text-xs font-semibold transition-colors group-hover:text-brand"
@@ -437,36 +489,72 @@ onUnmounted(() => {
           </span>
         </button>
 
-        <div
-          class="flex w-full items-center gap-1.5 max-[760px]:ml-auto max-[760px]:w-auto"
-          :class="sidebarCollapsed ? 'min-[761px]:flex-col min-[761px]:items-center min-[761px]:gap-1' : ''"
-        >
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            class="min-w-0 flex-1 justify-start gap-1.5 bg-card bg-none px-2.5 text-[11px] text-muted-foreground hover:bg-secondary hover:text-foreground max-[760px]:flex-none"
-            :class="sidebarCollapsed ? 'min-[761px]:size-8 min-[761px]:flex-none min-[761px]:justify-center min-[761px]:p-0' : ''"
-            :aria-label="'切换主题，当前：' + themeLabel(themeMode)"
-            :title="'切换主题，当前：' + themeLabel(themeMode)"
-            @click="cycleTheme"
+        <div class="w-full max-[760px]:ml-auto max-[760px]:w-auto">
+          <div class="flex w-full items-center max-[760px]:w-auto max-[760px]:gap-1.5">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              class="h-[34px] min-w-0 flex-1 justify-start gap-0 overflow-hidden bg-card bg-none px-0 text-[11px] text-muted-foreground hover:bg-secondary hover:text-foreground max-[760px]:h-8 max-[760px]:flex-none max-[760px]:gap-1.5 max-[760px]:px-2.5"
+              :aria-label="'切换主题，当前：' + themeLabel(themeMode)"
+              :title="'切换主题，当前：' + themeLabel(themeMode)"
+              @click="cycleTheme"
+            >
+              <span class="grid w-[36px] flex-none place-items-center max-[760px]:w-auto">
+                <Monitor v-if="themeMode === 'system'" :size="15" />
+                <Sun v-else-if="themeMode === 'light'" :size="15" />
+                <Moon v-else :size="15" />
+              </span>
+              <span
+                class="truncate pr-2.5 transition-opacity duration-150 max-[760px]:pr-0"
+                :class="sidebarCollapsed ? 'min-[761px]:pointer-events-none min-[761px]:opacity-0' : 'opacity-100'"
+              >
+                {{ themeLabel(themeMode) }}
+              </span>
+            </Button>
+
+            <div
+              class="overflow-hidden transition-[width,margin,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] max-[760px]:ml-0 max-[760px]:w-8 max-[760px]:opacity-100"
+              :class="sidebarCollapsed ? 'min-[761px]:pointer-events-none min-[761px]:ml-0 min-[761px]:w-0 min-[761px]:opacity-0' : 'min-[761px]:ml-1.5 min-[761px]:w-[34px] min-[761px]:opacity-100'"
+            >
+              <Button
+                type="button"
+                variant="outline"
+                size="icon-sm"
+                class="size-[34px] bg-card bg-none text-muted-foreground hover:bg-secondary hover:text-foreground max-[760px]:size-8"
+                :tabindex="desktopCollapsed ? -1 : 0"
+                :aria-hidden="desktopCollapsed || undefined"
+                aria-label="退出登录"
+                title="退出登录"
+                @click="logout"
+              >
+                <LogOut :size="15" />
+              </Button>
+            </div>
+          </div>
+
+          <div
+            class="grid transition-[grid-template-rows,opacity,margin] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] max-[760px]:hidden"
+            :class="sidebarCollapsed ? 'mt-1.5 grid-rows-[1fr] opacity-100' : 'pointer-events-none mt-0 grid-rows-[0fr] opacity-0'"
           >
-            <Monitor v-if="themeMode === 'system'" :size="15" />
-            <Sun v-else-if="themeMode === 'light'" :size="15" />
-            <Moon v-else :size="15" />
-            <span :class="sidebarCollapsed ? 'min-[761px]:hidden' : ''">{{ themeLabel(themeMode) }}</span>
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="icon-sm"
-            class="size-8 bg-card bg-none text-muted-foreground hover:bg-secondary hover:text-foreground"
-            aria-label="退出登录"
-            title="退出登录"
-            @click="logout"
-          >
-            <LogOut :size="15" />
-          </Button>
+            <div class="min-h-0 overflow-hidden">
+              <Button
+                type="button"
+                variant="outline"
+                size="icon-sm"
+                class="flex h-[34px] w-full items-center justify-start overflow-hidden bg-card bg-none p-0 text-muted-foreground hover:bg-secondary hover:text-foreground"
+                :tabindex="desktopCollapsed ? 0 : -1"
+                :aria-hidden="!desktopCollapsed || undefined"
+                aria-label="退出登录"
+                title="退出登录"
+                @click="logout"
+              >
+                <span class="grid w-[36px] flex-none place-items-center">
+                  <LogOut :size="15" />
+                </span>
+              </Button>
+            </div>
+          </div>
         </div>
       </div>
     </aside>
