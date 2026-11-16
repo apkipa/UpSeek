@@ -53,4 +53,59 @@ describe('Admin lazy sub-sections', () => {
 
     wrapper.unmount()
   })
+
+  it('offers per-field and draft-aware reset buttons for search.visual.prompts', async () => {
+    vi.spyOn(api, 'sysConfigs').mockResolvedValue({
+      items: [
+        {
+          key: 'search.visual.prompts',
+          value: {
+            text: 'Find the video frame that matches this description:',
+            image: 'Describe the visual content of this video frame.',
+            image_text: 'Find the video frame that contains this cropped region and matches this description:',
+          },
+          defaultValue: {
+            text: 'Find the video frame that matches this description:',
+            image: 'Describe the visual content of this video frame.',
+            image_text: 'Find the video frame that contains this cropped region and matches this description:',
+          },
+          isOverridden: false,
+          updatedAt: null,
+          fields: [
+            { name: 'text', type: 'string', step: 1 },
+            { name: 'image', type: 'string', step: 1 },
+            { name: 'image_text', type: 'string', step: 1 },
+          ],
+        },
+      ],
+    })
+
+    const router = await makeRouter('/admin/sys')
+    const wrapper = mount(Admin, {
+      props: {
+        me: { id: 1, username: 'admin', role: 'ADMIN', status: 'ACTIVE', created_at: '2026-11-10T00:00:00Z' },
+      },
+      global: { plugins: [router] },
+    })
+
+    await vi.waitFor(() => {
+      expect(wrapper.find('input[aria-label="纯图指令"]').exists()).toBe(true)
+    })
+    expect(wrapper.find('button[aria-label="恢复纯图指令默认值"]').exists()).toBe(false)
+
+    const imageInput = wrapper.find('input[aria-label="纯图指令"]')
+    await imageInput.setValue('')
+    await flushPromises()
+
+    const resetFieldBtn = wrapper.find('button[aria-label="恢复纯图指令默认值"]')
+    expect(resetFieldBtn.exists()).toBe(true)
+
+    await resetFieldBtn.trigger('click')
+    await flushPromises()
+
+    expect((imageInput.element as HTMLInputElement).value).toBe('Describe the visual content of this video frame.')
+    expect(wrapper.find('button[aria-label="恢复纯图指令默认值"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
 })

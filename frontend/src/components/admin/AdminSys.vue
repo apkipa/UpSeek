@@ -7,6 +7,7 @@ import {
   buildPatch,
   credentialConfigured,
   defaultSummaryText,
+  defaultText,
   defaultsOf,
   describePatchError,
   dirtyKeys,
@@ -14,7 +15,9 @@ import {
   fieldLabel,
   fieldUnit,
   inlineLabel,
+  isFieldDefault,
   isFieldDirty,
+  isKeyAtDefault,
   keyDirty,
   ratelimitOff,
   validateDraft,
@@ -74,6 +77,10 @@ function specOfKey(key: string): SysFieldSpec[] {
   return itemOf(key)?.fields ?? []
 }
 
+function hasStringField(key: string): boolean {
+  return specOfKey(key).some((f) => f.type === 'string')
+}
+
 function textValue(key: string, field: string): string {
   const value = sys.draft[key]?.[field]
   return typeof value === 'string' ? value : ''
@@ -128,8 +135,24 @@ function fieldDirty(key: string, field: string): boolean {
   return item ? isFieldDirty(item, sys.draft[key], field) : false
 }
 
+function fieldDefault(key: string, field: string): boolean {
+  const item = itemOf(key)
+  return item ? isFieldDefault(item, sys.draft[key], field) : true
+}
+
+function defaultFieldText(key: string, field: string): string {
+  const item = itemOf(key)
+  return item ? defaultText(item, field) : ''
+}
+
 function rowOverridden(key: string): boolean {
   return Boolean(itemOf(key)?.isOverridden) && !sys.resets.includes(key)
+}
+
+function canResetRow(key: string): boolean {
+  if (sys.resets.includes(key)) return false
+  const item = itemOf(key)
+  return item ? Boolean(item.isOverridden) || !isKeyAtDefault(item, sys.draft[key]) : false
 }
 
 function rowDirty(key: string): boolean {
@@ -219,6 +242,13 @@ function resetSysKey(key: string) {
   clearErrors(key)
   sys.resets = sys.resets.filter((name) => name !== key)
   if (item.isOverridden) sys.resets.push(key)
+}
+
+function resetSysField(key: string, field: string) {
+  const item = itemOf(key)
+  if (!item) return
+  const def = defaultsOf(item)[field]
+  if (def !== undefined) setSysValue(key, field, def)
 }
 
 function undoReset(key: string) {
@@ -391,7 +421,7 @@ onMounted(() => {
                 <span class="inline-flex items-baseline gap-1.5 text-[11.5px] opacity-90">
                   默认 {{ defaultSummary(row.key) }}
                   <Button
-                    v-if="rowOverridden(row.key)"
+                    v-if="canResetRow(row.key)"
                     type="button"
                     variant="link"
                     size="inline"
@@ -562,9 +592,11 @@ onMounted(() => {
           <div
             class="grid items-center gap-x-8 gap-y-3"
             :class="
-              specOfKey(row.key).length >= 3
-                ? 'grid-cols-[minmax(240px,1fr)_auto] max-[1080px]:grid-cols-1'
-                : 'grid-cols-[minmax(220px,1fr)_auto] max-[760px]:grid-cols-1'
+              hasStringField(row.key)
+                ? 'grid-cols-1'
+                : specOfKey(row.key).length >= 3
+                  ? 'grid-cols-[minmax(240px,1fr)_auto] max-[1080px]:grid-cols-1'
+                  : 'grid-cols-[minmax(220px,1fr)_auto] max-[760px]:grid-cols-1'
             "
           >
             <div class="grid min-w-0 gap-1">
@@ -579,7 +611,7 @@ onMounted(() => {
                 <span class="inline-flex items-baseline gap-1.5 text-[11.5px] opacity-90">
                   默认 {{ defaultSummary(row.key) }}
                   <Button
-                    v-if="rowOverridden(row.key)"
+                    v-if="canResetRow(row.key)"
                     type="button"
                     variant="link"
                     size="inline"
@@ -605,8 +637,14 @@ onMounted(() => {
             </div>
 
             <div
-              class="flex max-w-full flex-wrap items-center justify-end gap-2"
-              :class="specOfKey(row.key).length >= 3 ? 'max-[1080px]:justify-start' : 'max-[760px]:justify-start'"
+              :class="
+                hasStringField(row.key)
+                  ? 'grid w-full gap-2'
+                  : [
+                      'flex max-w-full flex-wrap items-center justify-end gap-2',
+                      specOfKey(row.key).length >= 3 ? 'max-[1080px]:justify-start' : 'max-[760px]:justify-start',
+                    ]
+              "
             >
               <template v-for="f in specOfKey(row.key)" :key="f.name">
                 <div v-if="f.type === 'bool'" class="inline-flex items-center gap-2.5">
@@ -623,6 +661,46 @@ onMounted(() => {
                     @update:model-value="setSysValue(row.key, f.name, $event)"
                   />
                 </div>
+
+                <label
+                  v-else-if="f.type === 'string'"
+                  :class="[
+                    boxClass({
+                      dirty: fieldDirty(row.key, f.name),
+                      invalid: Boolean(fieldError(row.key, f.name)),
+                      disabled: busy,
+                    }),
+                    'w-full',
+                  ]"
+                >
+                  <span class="mr-2.5 w-[76px] shrink-0 text-[11.5px] whitespace-nowrap text-muted-foreground select-none">
+                    {{ inlineLabel(row.key, f.name) }}
+                  </span>
+                  <input
+                    type="text"
+                    spellcheck="false"
+                    autocomplete="off"
+                    placeholder="留空表示不附加指令"
+                    class="w-full min-w-0 flex-1 bg-transparent text-left font-mono text-[12.5px] text-foreground outline-none placeholder:font-sans placeholder:text-muted-foreground/60"
+                    :value="textValue(row.key, f.name)"
+                    :aria-label="fieldLabel(row.key, f.name)"
+                    :aria-invalid="Boolean(fieldError(row.key, f.name))"
+                    :disabled="busy"
+                    @input="onSysInput(row.key, f.name, $event)"
+                    @keydown.enter.prevent="saveSys"
+                  >
+                  <button
+                    v-if="!fieldDefault(row.key, f.name)"
+                    type="button"
+                    class="ml-2 shrink-0 rounded px-1.5 py-0.5 text-[11.5px] text-brand transition-colors hover:bg-brand/10 disabled:pointer-events-none disabled:opacity-45"
+                    :title="'恢复默认：' + defaultFieldText(row.key, f.name)"
+                    :aria-label="'恢复' + fieldLabel(row.key, f.name) + '默认值'"
+                    :disabled="busy"
+                    @click.stop.prevent="resetSysField(row.key, f.name)"
+                  >
+                    恢复默认
+                  </button>
+                </label>
 
                 <label
                   v-else

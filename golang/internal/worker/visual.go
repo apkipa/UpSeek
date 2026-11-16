@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -180,6 +182,7 @@ func (r *Runner) runVisual(ctx context.Context, wm queue.WorkMessage) (queue.Don
 	}
 
 	frames := fRes.frames
+	r.emitLog(ctx, wm, "info", formatStage1FoldLog(fRes.info.DecodedFrames, len(frames)))
 	if len(frames) == 0 {
 		r.emitProgress(ctx, wm, 95, "没有可索引的画面")
 		r.emitLog(ctx, wm, "warn", "有效画面帧为空，按空视觉轨收尾")
@@ -194,9 +197,11 @@ func (r *Runner) runVisual(ctx context.Context, wm queue.WorkMessage) (queue.Don
 	}
 
 	r.emitProgress(ctx, wm, 85, "Medoid-Ball 聚簇代表帧")
+	r.emitLog(ctx, wm, "info", fmt.Sprintf("开始单线程 Medoid-Ball 聚簇（%d 锚点帧，τ=%.3f）", len(vecs), clusterTau))
+	clusterStart := time.Now()
 	clusters := cluster.ClusterVectors(vecs, clusterTau)
 	r.emitProgress(ctx, wm, 90, fmt.Sprintf("聚簇完成：%d 个代表帧", len(clusters)))
-	r.emitLog(ctx, wm, "info", fmt.Sprintf("聚簇完成：%d 锚点帧合并为 %d 个代表帧", len(vecs), len(clusters)))
+	r.emitLog(ctx, wm, "info", formatStage2ClusterLog(fRes.info.DecodedFrames, len(vecs), len(clusters), time.Since(clusterStart)))
 
 	points := make([]queue.VisualClusterPoint, 0, len(clusters))
 	for _, c := range clusters {
@@ -209,12 +214,12 @@ func (r *Runner) runVisual(ctx context.Context, wm queue.WorkMessage) (queue.Don
 		})
 	}
 
-	raw, err := json.Marshal(points)
-	if err != nil {
-		return queue.DoneResult{}, err
+	localVisual := filepath.Join(dir, "visual.json")
+	if err := writeVisualPointsJSON(localVisual, points); err != nil {
+		return queue.DoneResult{}, fmt.Errorf("write visual points: %w", err)
 	}
 	tmpKey := blob.TmpAttemptPrefix(wm.TaskID, wm.Attempt) + "visual.json"
-	if err := r.blob.PutBytes(ctx, tmpKey, raw, "application/json"); err != nil {
+	if _, _, err := r.blob.UploadFileMultipart(ctx, tmpKey, localVisual, 8<<20); err != nil {
 		return queue.DoneResult{}, fmt.Errorf("stage visual points: %w", err)
 	}
 
@@ -248,4 +253,61 @@ func mergeVisualIntervals(members []int, frames []media.Frame) []queue.VisualInt
 		out = append(out, s)
 	}
 	return out
+}
+
+func writeVisualPointsJSON(path string, points []queue.VisualClusterPoint) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	bw := bufio.NewWriterSize(f, 256<<10)
+	if err := bw.WriteByte('['); err != nil {
+		_ = f.Close()
+		return err
+	}
+	for i := range points {
+		if i > 0 {
+			if err := bw.WriteByte(','); err != nil {
+				_ = f.Close()
+				return err
+			}
+		}
+		item, err := json.Marshal(&points[i])
+		if err != nil {
+			_ = f.Close()
+			return err
+		}
+		if _, err := bw.Write(item); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	if err := bw.WriteByte(']'); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := bw.Flush(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func formatStage1FoldLog(decoded, anchors int) string {
+	decoded = max(decoded, anchors)
+	folded := decoded - anchors
+	var pct float64
+	if decoded > 0 {
+		pct = float64(folded) * 100 / float64(decoded)
+	}
+	return fmt.Sprintf("静帧折叠完成：解码 %d 帧，折叠 %d 静帧（%.1f%%），保留 %d 锚点帧", decoded, folded, pct, anchors)
+}
+
+func formatStage2ClusterLog(decoded, anchors, clusters int, elapsed time.Duration) string {
+	decoded = max(decoded, anchors)
+	denom := max(1, clusters)
+	stage2Ratio := float64(anchors) / float64(denom)
+	totalRatio := float64(decoded) / float64(denom)
+	return fmt.Sprintf("聚簇完成：%d 锚点帧合并为 %d 个代表帧（Stage-2 压缩 %.1f×，总压缩 %.1f×，耗时 %.2fs）",
+		anchors, clusters, stage2Ratio, totalRatio, elapsed.Seconds())
 }

@@ -10,6 +10,8 @@ import (
 	"image/png"
 	"strings"
 	"testing"
+
+	"upseek/internal/infer"
 )
 
 type recordingEmbedder struct {
@@ -37,20 +39,26 @@ func (r *recordingEmbedder) EmbedImage(_ context.Context, image, instruction str
 func TestEmbeddingInstructionPerInputShape(t *testing.T) {
 	cases := []struct {
 		name      string
+		prompts   VisualPrompts
 		image     string
 		text      string
 		wantImage bool
 		want      string
 	}{
-		{"text only", "", "一只猫", false, textInstruction + "一只猫"},
-		{"image only", "data:image/png;base64,AA==", "", true, imageInstruction},
-		{"image and text", "data:image/png;base64,AA==", "一只猫", true, imageTextInstruction + "一只猫"},
+		{"text only", DefaultVisualPrompts, "", "一只猫", false, "Find the video frame that matches this description: 一只猫"},
+		{"image only", DefaultVisualPrompts, "data:image/png;base64,AA==", "", true, infer.DocumentInstruction},
+		{"image and text", DefaultVisualPrompts, "data:image/png;base64,AA==", "一只猫", true, "Find the video frame that contains this cropped region and matches this description: 一只猫"},
+		{"empty prompts text only", VisualPrompts{}, "", "一只猫", false, "一只猫"},
+		{"empty prompts image only", VisualPrompts{}, "data:image/png;base64,AA==", "", true, ""},
+		{"empty prompts image and text", VisualPrompts{}, "data:image/png;base64,AA==", "一只猫", true, "一只猫"},
+		{"custom text prompt joins with single space", VisualPrompts{Text: "  Search:  "}, "", "一只猫", false, "Search: 一只猫"},
+		{"custom prompts join with single space", VisualPrompts{Text: "  Search:  ", ImageText: "Match crop:"}, "data:image/png;base64,AA==", "一只猫", true, "Match crop: 一只猫"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := &recordingEmbedder{dim: 2048}
 			svc := NewVisualService(nil, nil, nil, nil, nil, 10)
-			if _, err := svc.cachedEmbedding(context.Background(), "key", rec, tc.image, tc.text); err != nil {
+			if _, err := svc.cachedEmbedding(context.Background(), "key", rec, tc.prompts, tc.image, tc.text); err != nil {
 				t.Fatalf("cachedEmbedding: %v", err)
 			}
 			if rec.text != tc.want {
@@ -60,6 +68,36 @@ func TestEmbeddingInstructionPerInputShape(t *testing.T) {
 				t.Fatalf("image passthrough = %v, want %v", rec.image != "", tc.wantImage)
 			}
 		})
+	}
+}
+
+func TestVisualPromptsVersionAndWhitespaceInvariance(t *testing.T) {
+	base := DefaultVisualPrompts
+	withSpaces := VisualPrompts{
+		Text:      "  " + base.Text + " ",
+		Image:     "\t" + base.Image + "\n",
+		ImageText: " " + base.ImageText + "  ",
+	}
+	if base.version() != withSpaces.version() {
+		t.Fatalf("whitespace changed version: %s vs %s", base.version(), withSpaces.version())
+	}
+	if base.version() == (VisualPrompts{}).version() {
+		t.Fatal("empty prompts must have a distinct cache version from defaults")
+	}
+	altText := base
+	altText.Text = "Custom text prompt:"
+	if altText.version() == base.version() {
+		t.Fatal("changing text prompt must change cache version")
+	}
+	altImg := base
+	altImg.Image = ""
+	if altImg.version() == base.version() {
+		t.Fatal("clearing image prompt must change cache version")
+	}
+	altIT := base
+	altIT.ImageText = "Custom fused prompt:"
+	if altIT.version() == base.version() {
+		t.Fatal("changing image_text prompt must change cache version")
 	}
 }
 

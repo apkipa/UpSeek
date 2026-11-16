@@ -37,9 +37,10 @@ var ErrNoVideoStream = errors.New("no video stream")
 
 // Info is the subset of container metadata the pipeline needs.
 type Info struct {
-	DurationSec float64
-	Width       int
-	Height      int
+	DurationSec   float64
+	Width         int
+	Height        int
+	DecodedFrames int
 }
 
 // Probe reads container duration and video geometry.

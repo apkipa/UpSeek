@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 
 	"upseek/internal/cluster"
 	"upseek/internal/db"
@@ -101,7 +102,7 @@ func (f sysField) parse(raw json.RawMessage) (any, error) {
 		if err := json.Unmarshal(trimmed, &s); err != nil {
 			return nil, errors.New("must be a string")
 		}
-		return s, nil
+		return strings.TrimSpace(s), nil
 	default:
 		return nil, errors.New("unsupported field type")
 	}
@@ -147,6 +148,11 @@ var sysKeys = []sysKey{
 	}},
 	{Key: "search.visual.k", Fields: []sysField{
 		{Name: "k", Kind: kindInt, HasMin: true, Min: 1, Step: 1, Default: search.DefaultVisualK},
+	}},
+	{Key: search.KeyVisualPrompts, Fields: []sysField{
+		{Name: "text", Kind: kindString, Default: search.DefaultVisualTextPrompt},
+		{Name: "image", Kind: kindString, Default: search.DefaultVisualImagePrompt},
+		{Name: "image_text", Kind: kindString, Default: search.DefaultVisualImageTextPrompt},
 	}},
 	{Key: "summary.auto", Fields: []sysField{
 		{Name: "enabled", Kind: kindBool, Default: false},

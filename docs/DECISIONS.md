@@ -47,6 +47,15 @@
 - **实测依据**（详参 [`docs/plans/EXPERIMENTS_VISUAL.md`](plans/EXPERIMENTS_VISUAL.md)）：图搜帧真命中余弦集中在 `0.53 ~ 0.77`，而跨模态纯文搜帧与不同纹理复杂度场景存在显著分数基线漂移；叠加 Qdrant `turbo8` 量化近似误差及同创作者固定机位布景的平顶分布，任何固定绝对阈值或断崖截断都会把已归档内容误杀为 0 结果。
 - **结论**：移除 `search.visual.min_score`；服务端按 Top-K 原样归组片内全部命中簇，交由前端水平时间轴热力条按**相对得分**映射视觉权重（真命中峰块醒目突起，伴随帧自然退化为背景参照）。
 
+### 视觉双侧语义指令与纯图对称编码（复盘单边裁剪偏置与「全零指令」小样本假象）
+- **背景**：早年依据 [EXPERIMENTS_VISUAL.md §3.3](plans/EXPERIMENTS_VISUAL.md#L183-L205) 消融将视觉管线定为 4 条任务指令：入库帧 `"Describe the visual content of this video frame."`（`DOC_PROMPT`）、纯文本 `"Find the video frame that matches this description: "`、纯图 `"Find the video frame that contains this cropped region."`（`CROP_PROMPT`）、图文 `"Find the video frame that contains this cropped region and matches this description: "`。在一次外部放大封面搜索（`#4 VRChat` `13:13`）复现退化后，项目先后踩中并排查出前后两层 Prompt 认知陷阱（详参 [`docs/research/visual_query_prompt_and_clustering_2026.md`](research/visual_query_prompt_and_clustering_2026.md) §1~§4）：
+- **踩坑复盘（两重陷阱）**：
+  1. **坑一（早期 §3.3 单边偏置）**：`EXPERIMENTS_VISUAL.md §3.3` 在查询侧对比时漏测了与入库端同构的对称指令 `DOC_PROMPT`；而 `CROP_PROMPT` 相对 `DOC_PROMPT` 将查询向量偏转约 $41.8^\circ$（同图余弦仅 `0.7457`），把同舞台镜头得分全部压扁到 `0.68 ~ 0.73` 极窄带内——既把 `13:13` 放大封面推后到 `#26/#62`，又放大了 Qdrant `turbo8`（单对相对误差达 `~0.017`）的量化乱序。
+  2. **坑二（「全零指令 `ALL NO-PROMPT`」的小样本稀疏池假象）**：随后的局部消融在一个 **46 帧稀疏采样池**（平均每分钟仅 1 帧、缺少同色异姿舞台竞争帧）上测出 `ALL NO-PROMPT` 领先；**但实际切回全零指令重刷全库 `5,897` 个 `turbo8` 点后再跑同口径 32 样本全库盲测，`ALL NO-PROMPT` 严重退化**——`G1_zoom_cover Top-5` 从 `10/11` 跌至 `5/11`（`MeanRank` 从 `2.55` 恶化到 `6.09`），`G3_sub_crop` 中位排名从 `5.5` 退化到 `8.0`。逐帧解码 `#4` 误排前五的画面（`01:56.7` 抱胸、`00:20.1` 垂手、`00:19.2` 大字 T-pose）与像素级真值帧 `13:13.13`（`RGB_MAD = 20.04`）证实：**去掉 `DOC_PROMPT` 后模型退化为底层灯光/色彩直方图匹配**——只要舞台恰好切着同款青蓝色聚光灯，动作完全无关的帧余弦就能飙到 `0.935 ~ 0.939`，压过真正比剪刀手的帧；而加上 `DOC_PROMPT` 强迫模型做视觉语义描述后，上述青蓝灯光异姿态干扰帧被压低 `~0.020`（`0.916` vs `0.9387`），`13:13.13` / `13:13.97` 立刻回到前排。
+- **结论（定案，保持 `turbo8` 不变）**：
+  - 原版 `DOC_PROMPT` 是抑制色彩/灯光直方图退化的必要语义正则，绝不能删；入库、纯文本、图文融合保持原版指令不动，**仅将纯图查询从 `CROP_PROMPT` 改为与入库对称的 `DOC_PROMPT`（`"Describe the visual content of this video frame."`）**。
+  - 在「`DOC_PROMPT` 入库 + `turbo8`」基线上对比 `CROP_PROMPT` vs 对称 `DOC_PROMPT` 共 **6 组 62 样本实测**中，对称 `DOC_PROMPT` 全胜：`G1_zoom_cover`（`MeanRank 2.55 vs 6.36`，`13:13` 封面 `#3 vs #26`）、`G2_whole_frame`（`1.36 vs 1.82`）、`G3_sub_crop`（`7.80 vs 25.00`）、`redis` 66 帧终端 OCR（`2.20 vs 2.70`）、154 帧混合池 `9%~16%` 极小裁剪（`9.08 vs 12.00`）与 `25%~36%` 中等裁剪（`3.75 vs 5.62`）。
+
 ### 字幕倒排关闭位置向量，改用不可变 `NormSeq` 单趟线性扫描
 - **背景**：在 Bleve 字符 `g1 / g2 / g3` 上开启 `IncludeTermVectors` 会为长视频逐字稿写入海量字符级位置数组，显著放大索引体积与建索引写放大。
 - **结论**：字幕轨仅用 Bleve `BM25` 做按词分组归一化的 Top-`C` 粗召回；精排直接从 `redis-cache` `MGet` 按 `(NormVersion, sha256)` 不可变寻址的纯 UTF-8 `NormSeq`，用首双字哈希索引单趟扫描提取极大连续公共子串（与二维 LCP DP 严格等价，零矩阵分配），仅对最终 Top-`M` 命中按需反序列化 `SubtitleDoc` 还原毫秒时间戳与 Snippet。
@@ -103,3 +112,13 @@
   1. **非流式断流**：推理模型在吐出首个正文 Token 前会先生成数十秒 `delta.reasoning_content`；非流式请求在整个思考与长文本生成期间 TCP 响应体完全静默，极易触发网关、NAT 或反向代理的空闲读超时而断流，且客户端固定总超时（如 `5m`）还会误杀仍在正常输出的长视频导读。
   2. **非严格 `json_schema` + 空洞提示词导致空壳导读入库**：OpenAI `json_schema` 协议在未显式声明 `"strict": true` 与 `"additionalProperties": false` 时不保证受限语法解码（实测 `auto/deepseek-v4.1-flash` 在省略 `strict` 时退化为普通 `json_object` 自拟键名，而在传 `strict: true` 但提示词未解释字段语义时又会填出 `overall_summary: ""`、全 `0` 秒空串来满足裸 Schema），同时部分纯 `openai_compat` 端点（如官方 DeepSeek / 部分推理路由）仅支持 `json_object` 不支持 `json_schema`；旧版 `json.Unmarshal` 未做业务非空校验，导致空壳结果直接晋升入 `blobs/`。
 - **结论**：`HTTPLLM` 统一开启 `stream: true`（`Accept: text/event-stream`），取消固定整包 `Client.Timeout`，改为响应头超时 + 单次读块空闲看门狗（`90s`，任意 SSE 注释行、`reasoning_content` 或正文增量均续期）；请求侧改用跨平台通用的 `response_format: {"type": "json_object"}`（遇 `400` 拒绝 `response_format` 的端点自动无该字段重试一次），提示词显式内嵌字段契约并为每条字幕标注 `[Ns | MM:SS]` 精确秒数，落库前强制剥离可选代码块围栏并校验 `overall_summary`、章节 `title / summary` 非空及时间区间有效。
+
+### 高动态 4K 视频 `visual.json` 突破 `64 MiB` 单缓冲上限（改用流式编解码与 Multipart 上传）
+- **实测现象与根因**：`#5 False Alarm`（`346s` 4K 高动 MV）经 `MAD <= 3.0` 折叠保留 `7,805` 锚点帧，在 `2048d` + `τ = 0.960` 下聚簇出 `4,065` 个代表帧点位，序列化的 `visual.json` 达 **`105,647,063` 字节（`100.75 MiB`）**。`VISUAL` Worker 用单次 `PutFile` 上传，而 Master 结算 `Close` 调 `blob.GetBytes` 读 `tmp/{task_id}/{attempt}/visual.json` 时触发了对象读入单缓冲 `64 MiB`（`67,108,864` 字节）硬上限报错 `object exceeds 67108864 bytes` 并导致 MQ 工单反复 unacked。
+- **解决**：`worker/visual.go` 改为逐点流式落盘（`writeVisualPointsJSON` + `256 KiB` 写缓冲）后经 `UploadFileMultipart(..., 8<<20)` 分片上载；`orchestrator/close.go` 改为 `loadVisualPoints` $\to$ `blob.GetStream` + `decodeVisualPointsStream` 用 `json.Decoder` 逐元素流式解码并配 `limitedStreamReader` 施加 **`1 GiB`**（`maxVisualJSONBytes`，约 4.2 万个 `2048d` 簇点）安全上限，彻底解除长视频/高动态视频视觉结算的 `64 MiB` 天花板。
+
+### 长视频单线程 `Medoid-Ball` 聚簇 `7.5 分钟` 卡顿（单帧初始堆 `>= τ` 精确剪枝 + 基线 `SSE2` 分块）
+- **实测现象与根因**：为避免多任务并发时单 `VISUAL` Worker 抢占全部 CPU 核心，聚簇坚持**严格单线程执行**。但在 `29 分钟` 4K 演唱会（`#4`，存活 `15,799` 锚点帧、`2048d`）上单线程聚簇耗时长达 **`450.6 秒`（`7 分 30 秒`）**：
+  1. `[][]float64` 矩阵占约 `2.0 GB` 内存，上三角镜像 `sim[j][i] = s` 按 `126 KB` 跨行随机写穿 L3 Cache，叠加单核标量循环无 SIMD（约 `220s`）；
+  2. 更致命的是初始单元素簇对也按松弛下界 `minSim = 2τ² - 1 - 0.02 = 0.8232` 入堆。**数学上初始单帧簇存活期不原地扩容（合并总是新建簇 `u` 并淘汰 `a, b` 后再推 `(u, c)`），因此初始单帧对当且仅当 `sim >= τ (0.96)` 时才可能合并**——同舞台演唱会却把约 `1.25 亿` 对 `0.8232 ~ 0.9599` 的废对全塞进 `container/heap` 再逐个 `Pop` 丢弃（约 `230s`）。
+- **解决**：维持**严格单线程**不动：`amd64 && cgo` 下采用 **2003 年 `x86-64-v1` 强制基线 `SSE2`（`128-bit`、`3×3` XMM 寄存器分块 + `64×64` 缓存分块、`[]float32` 展平矩阵减半至 `1 GB`，零 ISA 版本/CPUID 兼容风险，非 `amd64` 或 `!cgo` 自动走纯 Go 分块等价实现）**；堆逻辑将初始单帧堆收紧至 `>= τ`（实测同构池入堆数减少 `842×`），新簇入堆前做 $O(|u|+|c|)$ 中心可达性剪枝，并在 `worker/visual.go` 进入聚簇前补充 `emitLog` 消除任务日志长空白。单线程总耗时从 **`450.6s` 降至 `~21s`**（`SSE2` 矩阵 `11.72s` + 合并 `~9.5s`）。

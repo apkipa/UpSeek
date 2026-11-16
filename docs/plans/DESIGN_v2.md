@@ -76,7 +76,7 @@ Go 二进制支持通过 `role: all | master | worker` 合跑或物理拆分部�
 
 `sys_config(cfg_key, cfg_value JSON)` 经 `redis-cache` 30s TTL 缓存，派发工单时将所需配置快照注入 `WorkMessage`：
 * **AI Provider**（`ai.{visual,asr,llm}.config`）：结构统一为 `{"active_model": "<key>", "models": {"<key>": {"driver": "...", ...}}}`，各阶段驱动按协议严格隔离（`visual`：`local_python | openai_compat | bailian`；`asr`：`local_python`；`llm`：`openai_compat`），写入时探活校验。`ai.llm.config` 默认 `{"active_model": "", "models": {}}`，`active_model` 为空表示未启用 AI 导读（手动触发或重做导读返回 `409 llm_not_configured`，`summary.auto` 在未启用导读模型时不挂载末位 `SUMMARY` 工单）。其中 `ai.visual.config` 的 `<key>` 即**向量空间 `modelSpaceId`**，对应独立 Qdrant 集合 `visual_frames_{modelSpaceId}`：写入按工单快照空间并落戳 `video_item.visual_model`，检索仅查当前 `active_model` 空间，不一致的已就绪条目在读时派生 `OUTDATED`。
-* **平台与系统旋钮**：`extractor.bilibili`（`sessdata`）、`summary.auto`（默认 `false`）、`visual.frames`（视觉锚点抽帧与聚簇：默认 `mad_threshold = 3.0`、`max_gap_sec = 10`、`cluster_tau = 0.96`）、`sprite.master`（母版雪碧图采样：默认 `min_interval_sec = 5`、`max_sheets = 18`，每页固定 `10×10 @ 320×180`）、`summary.sprite`（视觉导读 Contact Sheet 重采样：默认 `min_interval_sec = 5`、`cols = 4`、`rows = 4`、`max_sheets = 18`，`max_sheets = 0` 时仅附封面）、`task.retention`（默认成功 `30d` / 失败 `90d`）、`search.subtitle.candidates`（默认 `300`，范围 `50~5000`）、`search.subtitle.m`（默认 `2000`）、`search.visual.k`（默认 `1000`）、`ratelimit.{login,search,ingest,summary}`。
+* **平台与系统旋钮**：`extractor.bilibili`（`sessdata`）、`summary.auto`（默认 `false`）、`visual.frames`（视觉锚点抽帧与聚簇：默认 `mad_threshold = 3.0`、`max_gap_sec = 10`、`cluster_tau = 0.96`）、`sprite.master`（母版雪碧图采样：默认 `min_interval_sec = 5`、`max_sheets = 18`，每页固定 `10×10 @ 320×180`）、`summary.sprite`（视觉导读 Contact Sheet 重采样：默认 `min_interval_sec = 5`、`cols = 4`、`rows = 4`、`max_sheets = 18`，`max_sheets = 0` 时仅附封面）、`task.retention`（默认成功 `30d` / 失败 `90d`）、`search.subtitle.candidates`（默认 `300`，范围 `50~5000`）、`search.subtitle.m`（默认 `2000`）、`search.visual.k`（默认 `1000`）、`search.visual.prompts`（画面检索三态查询侧指令：`text / image / image_text`，支持热调与置空对比）、`ratelimit.{login,search,ingest,summary}`。
 
 ### 2.4 启动配置 `config.yaml`
 
@@ -139,7 +139,7 @@ Go 二进制支持通过 `role: all | master | worker` 合跑或物理拆分部�
 
 ### 4.1 视觉流：有界背压静帧折叠与 Medoid-Ball 聚簇
 1. **静帧折叠（Go Cgo `libavcodec`）**：逐帧解码，`unsafe.Slice` 零拷贝读取 `YUV420P` $Y$ 平面下采样至 `64×64` 灰度图；按 `visual.frames` 快照（默认 `MAD <= 3.0` 且时间差 `<= 10.0s`）原位顺延上一锚点帧 `end_sec`；否则等比缩放长边上限 `640` 编码 WebP 推入容量 `2 × batch_size` 的有界 Channel（内存峰值 ~1.6MB）。
-2. **批量编码与聚簇**：按 `batch_size`（本地默认 `32`，百炼上限 `10`）配指令 `"Describe the visual content of this video frame."` 获取 **2048 维** L2 归一化向量；全片按 `visual.frames.cluster_tau`（默认 $\tau = 0.96$）做 Medoid-Ball 贪婪聚簇，取中心帧向量与代表时刻 `rep_sec`，相邻间隔 $\le 1\text{s}$ 合并为 `intervals` 数组。
+2. **批量编码与聚簇**：按 `batch_size`（本地默认 `32`，百炼上限 `10`）配指令 `"Describe the visual content of this video frame."` 获取 **2048 维** L2 归一化向量（实测依据见 [`visual_query_prompt_and_clustering_2026.md`](../research/visual_query_prompt_and_clustering_2026.md) §4.4）；全片按 `visual.frames.cluster_tau`（默认 $\tau = 0.96$）做单线程 Medoid-Ball 贪婪聚簇（初始单帧堆按 $\ge \tau$ 精确剪枝 + 基线 `SSE2` 分块内积），取中心帧向量与代表时刻 `rep_sec`，相邻间隔 $\le 1\text{s}$ 合并为 `intervals` 数组。
 
 ### 4.2 听觉流：长音频分段缝合与内联字符倒排
 1. **双轨独立 CAS 与热词增强**：原生 CC 与自建 ASR（注入 `creator.name` 与长度 $\le 15$ 的短标签作为热词）分别按真实内容哈希存入 `blobs/xx/{cc_hash}` 与 `blobs/xx/{asr_hash}`。
@@ -168,7 +168,7 @@ Go 二进制支持通过 `role: all | master | worker` 合跑或物理拆分部�
 * 算分阶段单次 `MGet` 不可变 `NormSeq`，以查询首双字哈希索引单趟线性扫描提取极大连续公共子串；在 `gapMax = 20` 时间窗内对主锚点与次片段统一施加断裂系数 `splitAlpha = 0.8`，片段数 $\le 64$ 时枚举全部锚点配合加权区间调度算得 `hit.score` $\in (0, 1]$；截断 Top-`M`（`search.subtitle.m`，默认 `2000`）后再按需 `MGet` `SubtitleDoc` 二分还原 `[start_sec, end_sec]` 与 $\le 80$ 字高亮 `snippet`。
 
 ### 5.2 画面检索：无绝对阈值 Top-K 召回与时间轴热力归组
-* 支持纯文本、纯图/裁剪子图、图文融合输入，查询向量缓存于 `upseek:emb:q:{ver}:{space}:{digest}`（配合 `singleflight`）。
+* 支持三态查询输入并将查询向量缓存于 `upseek:emb:q:{ver}:{space}:{digest}`（配合 `singleflight`）：指令由 `sys_config` `search.visual.prompts`（`text`、`image`、`image_text`，留空表示该模态不附加指令）热读，默认值为纯文本 `"Find the video frame that matches this description:"` + 空格 + query、纯图与局部裁剪统一配与入库同构的对称指令 `"Describe the visual content of this video frame."`（消除跨子空间偏转导致的分差压扁与 `turbo8` 量化抖动，实测依据见 [`visual_query_prompt_and_clustering_2026.md`](../research/visual_query_prompt_and_clustering_2026.md) §4.4）、图文融合 `"Find the video frame that contains this cropped region and matches this description:"` + 空格 + query；`{ver}` 按当前生效三条指令动态计算哈希，热改后自动隔离查询与结果缓存。
 * **不下推 `score_threshold`、不设全局 `min_score`**（跨模态与场景纹理导致余弦分布显著漂移，实测依据见 [`EXPERIMENTS_VISUAL.md`](EXPERIMENTS_VISUAL.md)）；Qdrant `/points/query` 下推 `video_item_id / creator_id / platform / pub_ts` 过滤取 Top-`K`（`search.visual.k`，默认 `1000`），按 `video_item_id` 原样归组全部命中簇供前端热力条呈现峰谷对比，当前页 `20` 条查一次 MySQL 补齐卡片展示元数据。
 
 ### 5.3 结果归组、`{id}:meta` 召回与「综合」异构混排计分

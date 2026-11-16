@@ -25,12 +25,17 @@ export const SYS_GROUPS: SysGroupSpec[] = [
   {
     id: 'search',
     title: '检索参数',
-    desc: '检索链路上的候选规模，保存后立即生效。',
+    desc: '检索链路上的候选规模与查询编码指令，保存后立即生效。',
     variant: 'fields',
     rows: [
       { key: 'search.subtitle.candidates', title: '台词粗排候选数', desc: 'Bleve BM25 第一阶段取回的候选字幕轨上限（50 ~ 5000），越大长尾召回越全。' },
       { key: 'search.subtitle.m', title: '台词检索 Top-M', desc: '全部候选命中归组前的全局上限，不是单视频窗口。' },
       { key: 'search.visual.k', title: '画面检索候选帧', desc: 'Qdrant 单次查询取回的帧数，再按视频分组去重。' },
+      {
+        key: 'search.visual.prompts',
+        title: '画面检索查询 Prompt',
+        desc: '纯文本、纯图（含局部裁剪）与图文融合三态查询各自的编码指令；留空表示不附加指令，仅作用于查询侧，无需重建向量索引。',
+      },
     ],
   },
   {
@@ -73,6 +78,9 @@ const FIELD_LABELS: Record<string, string> = {
   'search.subtitle.candidates.c': '候选轨数',
   'search.subtitle.m.m': 'Top-M',
   'search.visual.k.k': '候选帧数',
+  'search.visual.prompts.text': '纯文本指令',
+  'search.visual.prompts.image': '纯图指令',
+  'search.visual.prompts.image_text': '图文融合指令',
   'summary.auto.enabled': '启用',
   'visual.frames.mad_threshold': '灰度差阈值',
   'visual.frames.max_gap_sec': '最长间隔',
@@ -129,6 +137,9 @@ export function fieldUnit(key: string, field: string): string {
 // Only a key with more than one number needs an inline prefix; a single field
 // repeats its own row title otherwise.
 const INLINE_LABELS: Record<string, string> = {
+  'search.visual.prompts.text': '纯文本',
+  'search.visual.prompts.image': '纯图 / 裁剪',
+  'search.visual.prompts.image_text': '图文融合',
   'visual.frames.mad_threshold': 'MAD',
   'visual.frames.max_gap_sec': '间隔',
   'visual.frames.cluster_tau': '聚簇 τ',
@@ -197,6 +208,7 @@ export function defaultSummaryText(item: SysConfigItem): string {
     if (limit <= 0) return '关闭'
     return defaultText(item, 'limit') + ' / ' + defaultText(item, 'window_sec')
   }
+  if (item.fields.some((field) => field.type === 'string')) return '内置三态指令'
   if (item.fields.length > 1) {
     return item.fields
       .map((field) => inlineLabel(item.key, field.name) + ' ' + defaultText(item, field.name))
@@ -217,6 +229,18 @@ function sameValue(field: SysFieldSpec, a: DraftValue | undefined, b: DraftValue
     }
   }
   return asText(a).trim() === asText(b).trim()
+}
+
+export function isFieldDefault(item: SysConfigItem, draft: Record<string, DraftValue> | undefined, field: string): boolean {
+  if (!draft) return true
+  const spec = item.fields.find((f) => f.name === field)
+  if (!spec) return true
+  return sameValue(spec, draft[field], defaultsOf(item)[field])
+}
+
+export function isKeyAtDefault(item: SysConfigItem, draft: Record<string, DraftValue> | undefined): boolean {
+  if (!draft) return true
+  return item.fields.every((f) => isFieldDefault(item, draft, f.name))
 }
 
 export function isFieldDirty(item: SysConfigItem, draft: Record<string, DraftValue> | undefined, field: string): boolean {
@@ -259,7 +283,7 @@ export function valueOfDraft(item: SysConfigItem, draft: Record<string, DraftVal
   for (const field of item.fields) {
     const raw = draft[field.name]
     if (field.type === 'bool') out[field.name] = Boolean(raw)
-    else if (field.type === 'string') out[field.name] = asText(raw)
+    else if (field.type === 'string') out[field.name] = asText(raw).trim()
     else out[field.name] = Number(asText(raw).trim())
   }
   return out
@@ -270,14 +294,19 @@ export function valueOfDraft(item: SysConfigItem, draft: Record<string, DraftVal
 export function buildPatch(items: SysConfigItem[], draft: SysDraft, resets: string[]): SysConfigPatch {
   const patch: SysConfigPatch = {}
   const upserts: Record<string, Record<string, unknown>> = {}
+  const resetSet = new Set(resets)
   for (const item of items) {
-    if (resets.includes(item.key)) continue
+    if (resetSet.has(item.key)) continue
     const state = draft[item.key]
     if (!state || !keyDirty(item, state)) continue
+    if (item.isOverridden && isKeyAtDefault(item, state)) {
+      resetSet.add(item.key)
+      continue
+    }
     upserts[item.key] = valueOfDraft(item, state)
   }
   if (Object.keys(upserts).length) patch.upserts = upserts
-  if (resets.length) patch.resets = [...resets]
+  if (resetSet.size) patch.resets = [...resetSet]
   return patch
 }
 

@@ -77,6 +77,7 @@ func Fold(path string, opts FoldOptions, visit func(seq int, info Info, render f
 		if !ok {
 			break
 		}
+		info.DecodedFrames++
 		if !have {
 			copy(anchor, gray)
 			if err := start(0, ts); err != nil {

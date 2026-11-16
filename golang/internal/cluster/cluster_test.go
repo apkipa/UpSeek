@@ -166,3 +166,92 @@ func TestIncrementalClusteringKeepsBall(t *testing.T) {
 		}
 	}
 }
+
+func TestComputeSimMatrixMatchesPureGo(t *testing.T) {
+	rng := rand.New(rand.NewSource(19))
+	if got := computeSimMatrix(nil); got != nil {
+		t.Fatalf("nil input returned %v, want nil", got)
+	}
+	for _, tc := range []struct{ n, d int }{
+		{1, 0},
+		{1, 7},
+		{5, 13},
+		{70, 64},
+		{70, 129},
+		{70, 2048},
+	} {
+		vecs := make([][]float32, tc.n)
+		for i := range vecs {
+			v := make([]float32, tc.d)
+			var norm float64
+			for j := range v {
+				x := rng.NormFloat64()
+				v[j] = float32(x)
+				norm += x * x
+			}
+			if norm > 0 {
+				inv := float32(1.0 / math.Sqrt(norm))
+				for j := range v {
+					v[j] *= inv
+				}
+			}
+			vecs[i] = v
+		}
+		got := computeSimMatrix(vecs)
+		want := computeSimMatrixPureGo(vecs)
+		if len(got) != tc.n*tc.n || len(want) != tc.n*tc.n {
+			t.Fatalf("n=%d d=%d len mismatch %d vs %d", tc.n, tc.d, len(got), len(want))
+		}
+		for i := 0; i < tc.n; i++ {
+			for j := 0; j < tc.n; j++ {
+				diff := math.Abs(float64(got[i*tc.n+j] - want[i*tc.n+j]))
+				if diff > 1e-4 {
+					t.Fatalf("n=%d d=%d (%d,%d): got=%v want=%v diff=%g", tc.n, tc.d, i, j, got[i*tc.n+j], want[i*tc.n+j], diff)
+				}
+				if got[i*tc.n+j] != got[j*tc.n+i] {
+					t.Fatalf("n=%d d=%d asymmetric at (%d,%d): %v vs %v", tc.n, tc.d, i, j, got[i*tc.n+j], got[j*tc.n+i])
+				}
+			}
+		}
+	}
+}
+
+func TestClusterMedoidBallConcertLikeMatchesReference(t *testing.T) {
+	rng := rand.New(rand.NewSource(99))
+	const n = 90
+	const d = 128
+	base := make([]float32, d)
+	var bNorm float64
+	for j := 0; j < d; j++ {
+		x := rng.NormFloat64()
+		base[j] = float32(x)
+		bNorm += x * x
+	}
+	invB := float32(1.0 / math.Sqrt(bNorm))
+	for j := range base {
+		base[j] *= invB
+	}
+
+	vecs := make([][]float32, n)
+	for i := 0; i < n; i++ {
+		v := make([]float32, d)
+		var norm float64
+		for j := 0; j < d; j++ {
+			// Concentrated around one stage vector so many pairs fall in [0.85, 0.99]
+			x := float64(base[j]) + 0.19*rng.NormFloat64()/math.Sqrt(d)
+			v[j] = float32(x)
+			norm += x * x
+		}
+		inv := float32(1.0 / math.Sqrt(norm))
+		for j := range v {
+			v[j] *= inv
+		}
+		vecs[i] = v
+	}
+
+	got := canonicalClusters(ClusterMedoidBall(vecs, DefaultClusterTau))
+	want := canonicalClusters(clusterReference(vecs, DefaultClusterTau))
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("concert-like partition differs from reference;\ngot =%v\nwant=%v", got, want)
+	}
+}

@@ -1,11 +1,13 @@
 package orchestrator
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"time"
@@ -401,13 +403,11 @@ func (s *Service) prepareOutputs(ctx context.Context, row *tasks.Row, res queue.
 		}
 		out.visualDim = res.VisualDim
 		if res.VisualTmpKey != "" && s.blob != nil {
-			raw, gerr := s.blob.GetBytes(ctx, res.VisualTmpKey)
+			pts, gerr := loadVisualPoints(ctx, s.blob, res.VisualTmpKey, res.VisualCount)
 			if gerr != nil {
 				return out, fmt.Errorf("read visual points %s: %w", res.VisualTmpKey, gerr)
 			}
-			if uerr := json.Unmarshal(raw, &out.visualPoints); uerr != nil {
-				return out, fmt.Errorf("decode visual points: %w", uerr)
-			}
+			out.visualPoints = pts
 		}
 		if len(out.visualPoints) > 0 && s.vectors != nil && out.visualSpace != "" {
 			dim := out.visualDim
@@ -420,6 +420,100 @@ func (s *Service) prepareOutputs(ctx context.Context, row *tasks.Row, res queue.
 		}
 	}
 	return out, nil
+}
+
+// maxVisualJSONBytes caps streamed visual.json payloads at 1 GiB (roughly 42k
+// 2048-d cluster points) to reject corrupt/runaway objects without forcing long
+// or high-motion videos into blob.GetBytes's 64 MiB single-buffer limit.
+const maxVisualJSONBytes int64 = 1 << 30
+
+func loadVisualPoints(ctx context.Context, bl *blob.Client, key string, countHint int) ([]queue.VisualClusterPoint, error) {
+	rc, contentLen, err := bl.GetStream(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rc.Close() }()
+
+	if contentLen > maxVisualJSONBytes {
+		return nil, fmt.Errorf("object size %d exceeds %d bytes", contentLen, maxVisualJSONBytes)
+	}
+	return decodeVisualPointsStream(rc, maxVisualJSONBytes, countHint)
+}
+
+type limitedStreamReader struct {
+	r        io.Reader
+	limit    int64
+	read     int64
+	exceeded bool
+}
+
+func (l *limitedStreamReader) Read(p []byte) (int, error) {
+	if l.limit > 0 {
+		rem := l.limit - l.read
+		if rem <= 0 {
+			l.exceeded = true
+			return 0, fmt.Errorf("object exceeds %d bytes", l.limit)
+		}
+		if int64(len(p)) > rem+1 {
+			p = p[:rem+1]
+		}
+	}
+	n, err := l.r.Read(p)
+	before := l.read
+	l.read += int64(n)
+	if l.limit > 0 && l.read > l.limit {
+		l.exceeded = true
+		return int(l.limit - before), fmt.Errorf("object exceeds %d bytes", l.limit)
+	}
+	return n, err
+}
+
+func decodeVisualPointsStream(r io.Reader, limitBytes int64, countHint int) ([]queue.VisualClusterPoint, error) {
+	lr := &limitedStreamReader{r: r, limit: limitBytes}
+	dec := json.NewDecoder(bufio.NewReaderSize(lr, 256<<10))
+	wrapErr := func(err error) error {
+		if lr.exceeded {
+			return fmt.Errorf("decode visual points: object exceeds %d bytes", limitBytes)
+		}
+		return fmt.Errorf("decode visual points: %w", err)
+	}
+
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, wrapErr(err)
+	}
+	if tok == nil {
+		return nil, nil
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '[' {
+		return nil, fmt.Errorf("decode visual points: expected '[', got %v", tok)
+	}
+
+	initCap := 0
+	if countHint > 0 {
+		initCap = min(countHint, 100000)
+	}
+	points := make([]queue.VisualClusterPoint, 0, initCap)
+	for dec.More() {
+		var pt queue.VisualClusterPoint
+		if err := dec.Decode(&pt); err != nil {
+			return nil, wrapErr(err)
+		}
+		points = append(points, pt)
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, wrapErr(err)
+	}
+	if lr.exceeded {
+		return nil, fmt.Errorf("decode visual points: object exceeds %d bytes", limitBytes)
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
+		return nil, fmt.Errorf("decode visual points: expected ']', got %v", endTok)
+	}
+	return points, nil
 }
 
 func (s *Service) applyFacts(ctx context.Context, tx *sql.Tx, row *tasks.Row, res queue.DoneResult, p promotedBlobs, staleVisualSpace *string) error {

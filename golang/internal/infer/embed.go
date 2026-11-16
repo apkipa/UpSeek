@@ -13,8 +13,8 @@ import (
 	"upseek/internal/throttle"
 )
 
-// DocumentInstruction is the candidate-frame prompt from §5.2; the query side
-// uses its own prompts, and both sides must be built from this one table.
+// DocumentInstruction is the candidate-frame semantic regularization prompt
+// (DESIGN_v2 §4.1); pure image queries use the same symmetric instruction.
 const DocumentInstruction = "Describe the visual content of this video frame."
 
 // embedLimiter is shared by every HTTPEmbedder instance so per-query clients do
@@ -26,8 +26,8 @@ type Embedder interface {
 	Dimension() int
 	EmbedImages(ctx context.Context, urls []string) ([][]float32, error)
 	EmbedText(ctx context.Context, text string) ([]float32, error)
-	// EmbedImage encodes one image together with the task instruction, which is
-	// how DESIGN_v2 §5.2 renders every image query.
+	// EmbedImage encodes one image query; non-empty instruction appends a relational
+	// text prompt (composed image+text queries), while empty instruction uses raw image encoding.
 	EmbedImage(ctx context.Context, image, instruction string) ([]float32, error)
 }
 
@@ -60,7 +60,11 @@ func (e *HTTPEmbedder) EmbedImages(ctx context.Context, urls []string) ([][]floa
 }
 
 func (e *HTTPEmbedder) EmbedImage(ctx context.Context, image, instruction string) ([]float32, error) {
-	vecs, err := e.call(ctx, []map[string]string{{"image": image, "text": instruction}}, 1, e.fusion(true))
+	item := map[string]string{"image": image}
+	if instruction != "" {
+		item["text"] = instruction
+	}
+	vecs, err := e.call(ctx, []map[string]string{item}, 1, e.fusion(true))
 	if err != nil {
 		return nil, err
 	}

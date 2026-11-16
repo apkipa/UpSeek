@@ -52,6 +52,21 @@ func TestEmbedImagesCarriesDocumentInstruction(t *testing.T) {
 	}
 }
 
+func TestEmbedImageOmitsEmptyInstruction(t *testing.T) {
+	var body map[string]any
+	e := captureEmbedder(t, &body)
+	if _, err := e.EmbedImage(context.Background(), "data:image/jpeg;base64,AA", ""); err != nil {
+		t.Fatalf("EmbedImage: %v", err)
+	}
+	item := firstInput(t, body)
+	if _, hasText := item["text"]; hasText {
+		t.Fatalf("unexpected text field %v, want pure image query", item["text"])
+	}
+	if item["image"] != "data:image/jpeg;base64,AA" {
+		t.Fatalf("image = %v", item["image"])
+	}
+}
+
 func TestEmbedImageCarriesFusedInstruction(t *testing.T) {
 	var body map[string]any
 	e := captureEmbedder(t, &body)

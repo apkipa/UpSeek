@@ -137,21 +137,86 @@ func (s *VisualService) limit(ctx context.Context) int {
 // management API reports it as the key's default.
 const DefaultVisualK = 1000
 
-// §5.2 query instructions. Whole images and cropped sub-images share one prompt
-// by design; the table defines no second image branch.
+// KeyVisualPrompts stores hot-editable query-side instructions for visual search.
+const KeyVisualPrompts = "search.visual.prompts"
+
+// Default visual query-side instructions (§5.2). Values are stored trimmed so
+// admin inputs never carry invisible trailing whitespace; joining with query text
+// adds a single space whenever a prompt is non-empty.
 const (
-	textInstruction      = "Find the video frame that matches this description: "
-	imageInstruction     = "Find the video frame that contains this cropped region."
-	imageTextInstruction = "Find the video frame that contains this cropped region and matches this description: "
+	DefaultVisualTextPrompt      = "Find the video frame that matches this description:"
+	DefaultVisualImagePrompt     = infer.DocumentInstruction
+	DefaultVisualImageTextPrompt = "Find the video frame that contains this cropped region and matches this description:"
 )
 
-// instructionVersion fingerprints the three prompts above and is part of every
+// VisualPrompts configures query-side encoding instructions per modality.
+// Candidate-frame DocumentInstruction is deliberately separate and not hot-edited.
+type VisualPrompts struct {
+	Text      string `json:"text"`
+	Image     string `json:"image"`
+	ImageText string `json:"image_text"`
+}
+
+// DefaultVisualPrompts is used when search.visual.prompts is absent from sys_config.
+var DefaultVisualPrompts = VisualPrompts{
+	Text:      DefaultVisualTextPrompt,
+	Image:     DefaultVisualImagePrompt,
+	ImageText: DefaultVisualImageTextPrompt,
+}
+
+func (p VisualPrompts) normalized() VisualPrompts {
+	return VisualPrompts{
+		Text:      strings.TrimSpace(p.Text),
+		Image:     strings.TrimSpace(p.Image),
+		ImageText: strings.TrimSpace(p.ImageText),
+	}
+}
+
+// version fingerprints the three normalized prompts and becomes part of every
 // query cache key: editing a prompt starts a new key space instead of serving
-// vectors encoded with the old instruction.
-var instructionVersion = func() string {
-	sum := sha256.Sum256([]byte(textInstruction + "\n" + imageInstruction + "\n" + imageTextInstruction))
+// vectors or hits encoded with the old instruction.
+func (p VisualPrompts) version() string {
+	n := p.normalized()
+	sum := sha256.Sum256([]byte(n.Text + "\n" + n.Image + "\n" + n.ImageText))
 	return hex.EncodeToString(sum[:4])
-}()
+}
+
+func formatTextPrompt(prompt, text string) string {
+	p := strings.TrimSpace(prompt)
+	if p == "" {
+		return text
+	}
+	return p + " " + text
+}
+
+func (s *VisualService) prompts(ctx context.Context) VisualPrompts {
+	out := DefaultVisualPrompts
+	if s.cfg == nil {
+		return out.normalized()
+	}
+	raw, err := s.cfg.Get(ctx, KeyVisualPrompts)
+	if err != nil {
+		return out.normalized()
+	}
+	var obj struct {
+		Text      *string `json:"text"`
+		Image     *string `json:"image"`
+		ImageText *string `json:"image_text"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return out.normalized()
+	}
+	if obj.Text != nil {
+		out.Text = *obj.Text
+	}
+	if obj.Image != nil {
+		out.Image = *obj.Image
+	}
+	if obj.ImageText != nil {
+		out.ImageText = *obj.ImageText
+	}
+	return out.normalized()
+}
 
 // Query encodes the query vector for whichever shape arrived, retrieves K
 // points, keeps only current-generation points and serves one page of videos.
@@ -185,14 +250,16 @@ func (s *VisualService) Query(ctx context.Context, req VisualRequest) (VisualRes
 		return VisualResult{}, err
 	}
 
+	prompts := s.prompts(ctx)
+	ver := prompts.version()
 	digest := queryDigest(imageBytes, text)
-	vec, err := s.cachedEmbedding(ctx, "upseek:emb:q:"+instructionVersion+":"+visual.Space+":"+digest, visual.Embedder, imageURI, text)
+	vec, err := s.cachedEmbedding(ctx, "upseek:emb:q:"+ver+":"+visual.Space+":"+digest, visual.Embedder, prompts, imageURI, text)
 	if err != nil {
 		return VisualResult{}, err
 	}
 
 	limit := s.limit(ctx)
-	key := "upseek:search:visual:" + instructionVersion + ":" + visual.Space + ":" + strconv.Itoa(limit) + ":" + digest + ":" + visualFiltersDigest(req.Filters)
+	key := "upseek:search:visual:" + ver + ":" + visual.Space + ":" + strconv.Itoa(limit) + ":" + digest + ":" + visualFiltersDigest(req.Filters)
 	groups, err := s.groups(ctx, key, visual.Space, vec, req.Filters, limit)
 	if err != nil {
 		return VisualResult{}, err
@@ -320,9 +387,9 @@ func (s *VisualService) attachMeta(ctx context.Context, groups []visualGroup) ([
 }
 
 // cachedEmbedding keeps the query vector for 24h and collapses concurrent
-// identical queries; the key carries instructionVersion, so a prompt change
-// ages the old vectors out on its own.
-func (s *VisualService) cachedEmbedding(ctx context.Context, key string, embedder infer.Embedder, image, text string) ([]float32, error) {
+// identical queries; the key carries the normalized prompts' version hash, so
+// a prompt change ages the old vectors out on its own.
+func (s *VisualService) cachedEmbedding(ctx context.Context, key string, embedder infer.Embedder, prompts VisualPrompts, image, text string) ([]float32, error) {
 	dim := embedder.Dimension()
 	if vec, ok := s.readEmbedding(ctx, key, dim); ok {
 		return vec, nil
@@ -337,11 +404,11 @@ func (s *VisualService) cachedEmbedding(ctx context.Context, key string, embedde
 		)
 		switch {
 		case image != "" && text != "":
-			vec, err = embedder.EmbedImage(ctx, image, imageTextInstruction+text)
+			vec, err = embedder.EmbedImage(ctx, image, formatTextPrompt(prompts.ImageText, text))
 		case image != "":
-			vec, err = embedder.EmbedImage(ctx, image, imageInstruction)
+			vec, err = embedder.EmbedImage(ctx, image, strings.TrimSpace(prompts.Image))
 		default:
-			vec, err = embedder.EmbedText(ctx, textInstruction+text)
+			vec, err = embedder.EmbedText(ctx, formatTextPrompt(prompts.Text, text))
 		}
 		if err != nil {
 			return nil, err

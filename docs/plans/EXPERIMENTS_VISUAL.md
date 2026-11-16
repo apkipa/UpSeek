@@ -200,6 +200,12 @@ JPEG 按 `quality=80` 实测编码字节数统计；向量按 `256 × float32 = 
 
 - 【实测】双侧简短任务陈述句一致最优（与官方 VisRAG/MSVD 候选指令同构），中英等效，词级替换鲁棒。
 
+> [!IMPORTANT]
+> **后续完整纠偏（2026-11，详见 [`visual_query_prompt_and_clustering_2026.md`](../research/visual_query_prompt_and_clustering_2026.md) §1、§4）**：
+> 1. 上述 §3.3 在**查询侧漏测了与候选侧对称的 `DOC_PROMPT`（`"Describe the visual content of this video frame."`）**：原以为 `cropped region` 最优，实则该指令将查询向量偏转 $41.8^\circ$ 并压窄分差，导致放大封面排序掉至 `#26/#62` 且放大 Qdrant `turbo8` 量化抖动。
+> 2. 随后在“46 帧稀疏池”上一度测出 `ALL NO-PROMPT`（双侧去指令）看似最好，**但在全量重建 `5,897` 点 `turbo8` 现网库验证后被推翻**：去掉 `DOC_PROMPT` 会让模型退化为底层灯光/色彩直方图匹配（同青蓝舞台灯光的不同 T-pose 帧得分 `0.935~0.939` 霸占前五），`G1_zoom_cover Top-5` 从 `10/11` 跌至 `5/11`。
+> 3. **最终定案（6 组 62 样本全胜）**：保留原版入库 `DOC_PROMPT`、纯文本及图文指令不动，**仅将纯图查询改为与入库对称的 `DOC_PROMPT`**——在全库 `G1/G2/G3`、`redis` 66 帧 OCR（`MeanRank 2.20` vs `2.70`）、154 帧混合池 `9%~16%` 极小裁剪（`MeanRank 9.08` vs `12.00`）与 `25%~36%` 中等裁剪（`3.75` vs `5.62`）上全面胜出 `CROP_PROMPT`。
+
 ### 3.4 MRL 截断维度对比（r512 + 双侧指令，crop n=12）
 
 | dim | top1 | top5 | meanRank | z | 文本归属 | 编码耗时 |
@@ -298,9 +304,9 @@ JPEG 按 `quality=80` 实测编码字节数统计；向量按 `256 × float32 = 
 - [x] 前端折叠判据选型、纠偏与 `STEP=1` 全帧基线验证（`MAD_TH=3.0 + MAX_GAP=10s`，移除矛盾的 dHash 乒乓池）
 - [x] 全视频范围向量化 Medoid-Ball 聚簇与 $\tau \in [0.88, 0.96]$ 扫描
 - [ ] **簇时间戳列表 → 连续时间区间 `[start_sec, end_sec]` 聚合输出逻辑**（含检索端同一视频内重叠/紧邻命中区间的合并展示）
-- [ ] **高冗余长视频子片段 $\tau$ 压力测试**（截取 `vrchat_live` 5–10 分钟片段，检验高雷同场景下的压缩比与误合并边界）
-- [ ] **7 视频语料跨视频检索压测**（对 >5min 视频截取子片段，测跨视频误命中率与同 UI 域干扰）
-- [ ] **整帧图搜图 / 外部截图搜帧测试**（目前仅测了内部帧裁剪查询与文本查询）
+- [x] **高冗余长视频子片段 $\tau$ 压力测试**（`vrchat_live 750s..900s` 对 $\tau \in [0.96, 1.00]$ 实测见 [`docs/research/visual_query_prompt_and_clustering_2026.md`](../research/visual_query_prompt_and_clustering_2026.md) §3）
+- [x] **归档全量语料（5 视频 5,648 点）跨场景视觉检索评测与双指令融合消融**（见 [`visual_query_prompt_and_clustering_2026.md`](../research/visual_query_prompt_and_clustering_2026.md) §2）
+- [x] **整帧图 / 放大封面截图 vs 局部裁剪图搜帧对比实测**（完整复盘了 `cropped region` 单边偏置、46 帧稀疏池 `ALL NO-PROMPT` 小样本假象与全库 `5,897` 点反转，定案纯图侧改用对称 `DOC_PROMPT` 并在 6 组 62 样本评测全胜，见 [`visual_query_prompt_and_clustering_2026.md`](../research/visual_query_prompt_and_clustering_2026.md) §2 / §4）
 - [ ] **ASR / LLM 文本侧实验（B2 / A6 组）**
 
 ---

@@ -126,6 +126,7 @@ pnpm run build     # 产物输出至 dist/
 | `search.subtitle.candidates` | `{"c":300}` | 字幕 BM25 粗召回候选轨数（范围 `50 ~ 5000`） |
 | `search.subtitle.m` | `{"m":2000}` | 字幕精排归组前截断上限 Top-M |
 | `search.visual.k` | `{"k":1000}` | 画面检索单次 Qdrant 取回候选点数 |
+| `search.visual.prompts` | `{"text":"...","image":"...","image_text":"..."}` | 画面检索三态查询侧 Prompt（置空 `""` 禁用该模态指令）；热改后即时生效并按三元组哈希自动隔离 Redis 查询缓存，仅作用于查询侧、无需重刷 Qdrant |
 | `ratelimit.login` / `ratelimit.search` / `ratelimit.ingest` / `ratelimit.summary` | `60s` 窗默认 `20 / 60 / 10 / 5` | 结构均为 `{"limit": N, "window_sec": W}` |
 
 ### 5.2 管理与自服务接口速查

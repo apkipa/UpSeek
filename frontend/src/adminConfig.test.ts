@@ -12,7 +12,9 @@ import {
   draftOf,
   fieldUnit,
   inlineLabel,
+  isFieldDefault,
   isFieldDirty,
+  isKeyAtDefault,
   ratelimitOff,
   validateDraft,
   validateField,
@@ -239,5 +241,95 @@ describe('credential state', () => {
     expect(credentialConfigured(credential)).toBe(true)
     expect(credentialConfigured({ ...credential, isOverridden: false })).toBe(false)
     expect(credentialConfigured({ ...credential, value: { sessdata: '' } })).toBe(false)
+  })
+})
+
+describe('visual query prompts', () => {
+  const prompts: SysConfigItem = {
+    key: 'search.visual.prompts',
+    value: {
+      text: 'Find the video frame that matches this description:',
+      image: 'Describe the visual content of this video frame.',
+      image_text: 'Find the video frame that contains this cropped region and matches this description:',
+    },
+    defaultValue: {
+      text: 'Find the video frame that matches this description:',
+      image: 'Describe the visual content of this video frame.',
+      image_text: 'Find the video frame that contains this cropped region and matches this description:',
+    },
+    isOverridden: false,
+    updatedAt: null,
+    fields: [
+      { name: 'text', type: 'string', step: 1 },
+      { name: 'image', type: 'string', step: 1 },
+      { name: 'image_text', type: 'string', step: 1 },
+    ],
+  }
+
+  it('uses a concise default summary and preserves empty strings in patches', () => {
+    expect(defaultSummaryText(prompts)).toBe('内置三态指令')
+    expect(inlineLabel(prompts.key, 'image')).toBe('纯图 / 裁剪')
+
+    const baseDraft = draftOf(prompts)
+    expect(isFieldDirty(prompts, { ...baseDraft, text: `  ${baseDraft.text}  ` }, 'text')).toBe(false)
+    expect(isFieldDirty(prompts, { ...baseDraft, image: '' }, 'image')).toBe(true)
+
+    const patch = buildPatch(
+      [prompts],
+      {
+        [prompts.key]: {
+          text: '  Custom query:  ',
+          image: '',
+          image_text: baseDraft.image_text,
+        },
+      },
+      [],
+    )
+    expect(patch).toEqual({
+      upserts: {
+        'search.visual.prompts': {
+          text: 'Custom query:',
+          image: '',
+          image_text: 'Find the video frame that contains this cropped region and matches this description:',
+        },
+      },
+    })
+  })
+
+  it('tracks per-field defaults and turns a full restore on an overridden key into a reset', () => {
+    const baseDraft = draftOf(prompts)
+    expect(isFieldDefault(prompts, baseDraft, 'text')).toBe(true)
+    expect(isFieldDefault(prompts, { ...baseDraft, text: `  ${baseDraft.text} ` }, 'text')).toBe(true)
+    expect(isFieldDefault(prompts, { ...baseDraft, image: '' }, 'image')).toBe(false)
+    expect(isKeyAtDefault(prompts, baseDraft)).toBe(true)
+    expect(isKeyAtDefault(prompts, { ...baseDraft, text: 'Custom:' })).toBe(false)
+
+    const overridden: SysConfigItem = {
+      ...prompts,
+      value: {
+        text: 'Custom query:',
+        image: '',
+        image_text: prompts.defaultValue.image_text,
+      },
+      isOverridden: true,
+    }
+    expect(buildPatch([overridden], { [overridden.key]: defaultsOf(overridden) }, [])).toEqual({
+      resets: ['search.visual.prompts'],
+    })
+    expect(
+      buildPatch(
+        [overridden],
+        { [overridden.key]: { ...draftOf(overridden), image: overridden.defaultValue.image as string } },
+        [],
+      ),
+    ).toEqual({
+      upserts: {
+        'search.visual.prompts': {
+          text: 'Custom query:',
+          image: 'Describe the visual content of this video frame.',
+          image_text: 'Find the video frame that contains this cropped region and matches this description:',
+        },
+      },
+    })
   })
 })

@@ -31,6 +31,11 @@ func TestValidateSysValue(t *testing.T) {
 		{"subtitle m default", "search.subtitle.m", `{"m": 2000}`, true},
 		{"visual k zero", "search.visual.k", `{"k": 0}`, false},
 		{"visual k default", "search.visual.k", `{"k": 1000}`, true},
+		{"visual prompts valid", search.KeyVisualPrompts, `{"text": "T:", "image": "I.", "image_text": "IT:"}`, true},
+		{"visual prompts empty", search.KeyVisualPrompts, `{"text": "", "image": "", "image_text": ""}`, true},
+		{"visual prompts missing field", search.KeyVisualPrompts, `{"text": "", "image": ""}`, false},
+		{"visual prompts null field", search.KeyVisualPrompts, `{"text": null, "image": "", "image_text": ""}`, false},
+		{"visual prompts number field", search.KeyVisualPrompts, `{"text": 123, "image": "", "image_text": ""}`, false},
 		{"ratelimit off", "ratelimit.login", `{"limit": 0, "window_sec": 60}`, true},
 		{"ratelimit negative", "ratelimit.login", `{"limit": -1, "window_sec": 60}`, false},
 		{"ratelimit window zero", "ratelimit.login", `{"limit": 20, "window_sec": 0}`, false},
@@ -187,5 +192,22 @@ func TestBuildSysItems(t *testing.T) {
 	login := byKey["ratelimit.login"]
 	if login.IsOverridden || login.UpdatedAt != nil || login.Value["limit"] != 20 || login.Value["window_sec"] != 60 {
 		t.Fatalf("login = %+v", login)
+	}
+
+	// search.visual.prompts reports defaults when absent and overridden when cleared.
+	promptsDefault := byKey[search.KeyVisualPrompts]
+	if promptsDefault.IsOverridden || promptsDefault.Value["text"] != search.DefaultVisualTextPrompt || promptsDefault.Value["image"] != search.DefaultVisualImagePrompt || promptsDefault.Value["image_text"] != search.DefaultVisualImageTextPrompt {
+		t.Fatalf("prompts default = %+v", promptsDefault)
+	}
+	overriddenRows := map[string]db.StoredConfig{
+		search.KeyVisualPrompts: {Value: json.RawMessage(`{"text":"","image":"","image_text":""}`), UpdatedAt: at},
+	}
+	overriddenMap := make(map[string]sysConfigItem)
+	for _, item := range buildSysItems(overriddenRows) {
+		overriddenMap[item.Key] = item
+	}
+	promptsEmpty := overriddenMap[search.KeyVisualPrompts]
+	if !promptsEmpty.IsOverridden || promptsEmpty.Value["text"] != "" || promptsEmpty.Value["image"] != "" || promptsEmpty.Value["image_text"] != "" {
+		t.Fatalf("prompts empty override = %+v", promptsEmpty)
 	}
 }
