@@ -1,6 +1,6 @@
 # 开源 ASR 候选模型调研与解码范式对比（2026）
 
-> **定位**：开源 ASR 候选模型与解码范式横向调研归档。本机已实测数据以 [`docs/plans/EXPERIMENTS_ASR.md`](../plans/EXPERIMENTS_ASR.md) §5.12（FunASR 双模型）与 §5.13（MOSS 四项护栏）为准；未来若对下列新候选做本机实测，再将实测指标迁入 `EXPERIMENTS_ASR.md`。
+> **定位**：开源 ASR 候选模型与解码范式横向调研归档。本机已实测数据以 [`docs/plans/EXPERIMENTS_ASR.md`](../plans/EXPERIMENTS_ASR.md) §5.12（FunASR 双模型）、§5.13（MOSS 四项护栏）与 **§5.14（`Qwen3-ASR-1.7B + ForcedAligner-0.6B` 同片实测）** 为准；未来若对下列其余新候选做本机实测，再将实测指标迁入 `EXPERIMENTS_ASR.md`。
 
 ## 1. UpSeek 听觉流硬约束
 
@@ -17,7 +17,7 @@
 | 模型方案 | 团队 / 协议 | 参数规模与显存量级 | 解码范式 | 语种覆盖 | 时间戳机制 | 热词能力 | BGM / 歌唱表现 | 对本项目的核心短板 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`MOSS-Transcribe-Diarize`**（**现用主力**） | OpenMOSS<br>Apache-2.0 | `0.91B`（Whisper-Med + Qwen3-0.6B）<br>权重 `1.7 GiB`，32K KV 后常驻 `~5.3 GiB` | **自回归逐 Token**（文本+时间戳+`[Sxx]` 同流生成） | **50+ 语种**（MLC-SLM 冠军，含中英日） | Token 流内生软时间戳（每 5s 注入硬锚点） | Prompt 原生支持 | 可识别，但对片尾静音敏感（已靠 `trim_trailing_silence` 等四项护栏兜底） | 单窗上限 `600s`（`>600s` Go 侧切分合并）；单流软格式需前/后置确定性护栏 |
-| **`Qwen3-ASR-1.7B / 0.6B`<br>+ `Qwen3-ForcedAligner-0.6B`** | 阿里 Qwen<br>Apache-2.0 | `1.7B+0.6B`（权重 `~4.6 GB`）或 `0.6B+0.6B`（权重 `~2.4 GB`） | **ASR 自回归逐 Token**（仅出纯文本）+ **Aligner 非自回归（NAR）单次前向** | **52 语种 + 22 中文方言**（中英日粤全覆盖） | `ForcedAligner-0.6B` 并行槽位预测（支持 11 语种、单窗 `≤5min` 字/句级对齐） | 原生支持层级上下文 / 热词注入 | **官方专项优化带 BGM 歌声与歌词识别** | ① 需串接 VAD/切分 + ASR + Aligner 双模型管线（Aligner 上限 5min）；② 无原生 `[Sxx]`；③ ASR 本体仍属自回归，强热词下偶有同音复读需护栏 |
+| **`Qwen3-ASR-1.7B / 0.6B`<br>+ `Qwen3-ForcedAligner-0.6B`** | 阿里 Qwen<br>Apache-2.0 | `1.7B+0.6B`（权重 `~4.6 GB`；**本机 BF16 实测静态 NVML `6,151 MiB`、180s 峰值 `10,227 MiB`**，叠加 32K 静态 KV 推断需 `~9.5 GiB`） | **ASR 自回归逐 Token**（仅出纯文本，`39.5~48.5 tok/s` HF 原生；比未优化 HF MOSS 快 `3.4~4.3×`，且可同源移植 `CUDAGraph`）+ **Aligner 非自回归（NAR）单次前向**（`0.06s~0.24s`） | **52 语种 + 22 中文方言**（中英日粤全覆盖） | `ForcedAligner-0.6B` 并行槽位预测（支持 11 语种、单窗 `≤5min` 字/句级对齐；需 `transformers` git-main + `nagisa`） | 原生支持层级上下文 / 热词注入 | 中文高密度口播错字少且自带标点（`vlog_doc`）；`anime_pv` 纯净日语+BGM 稳健 | ① 无原生 `[Sxx]`；② **本机实测 `vrchat_live` 日语混音切片默认 Auto-LID 误判 `English`（输出 `"Beat your base"` 英文胡译或 `4,096 tok` 循环 `96.69s`），强行传 `Japanese`+剧透热词虽能命中 `Future Base` 但报幕仍弱于 MOSS（零热词两模型均未写出英文 `Future Base`，见 [`EXPERIMENTS_ASR.md`](../plans/EXPERIMENTS_ASR.md) §5.14）**；③ 16GB 卡难与 `:8102` 同驻且要求 `transformers >= 5.13` / git-main（与视觉服务 `5.9.0` 冲突） |
 | **`FireRedASR2-AED`**（`FireRedASR2S` 套件） | 小红书<br>Apache-2.0 | `~1.1B` AED + `0.6M` VAD（另有 `8B` LLM 版）<br>权重 `~2.2 GB` | **轻量 AED 自回归 Beam Search**（非 LLM 大词表解码） | 普通话、20+ 中文方言、英语、中英混说（**不含日语**） | AED 内部注意力原生输出**字级时间戳**与置信度 | 套件支持上下文/词表偏置（LLM 版更强） | **中文短视频 / 直播 / 唱歌歌词 SOTA 级** | **不支持日语及其他多语种**，不满足二次元/日文稿件归档需求 |
 | **`VibeVoice-ASR`** | 微软<br>MIT | 主力 `8.7B`（另有 `~2.8B`）<br>主力 BF16 权重 `~17.3 GB` | **自回归逐 Token**（64K 长上下文联合生成 Who+When+What） | **50+ 语种** | 内生结构化轮次时间戳（单遍最长 **60 分钟**） | 支持上下文提示 | 侧重长对话/会议多说话人 | **显存超限**：主力 `8.7B` 需 24GB+ 卡，无法与 `WeMM-2B` 同驻 16GB RTX 5080 |
 | **`GLM-ASR-Nano-2512`** | 智谱<br>开源权重 | `~1.5B`<br>权重 `~3.0 GB` | **自回归逐 Token** | 中文（强粤语/方言）、英语等 | 原生偏纯文本，需外挂 VAD / Forced Aligner | 支持词表 / 术语注入 | 强于低音量耳语与复杂噪声口播 | 缺原生高精度句/字级时间戳管线，需自行拼装对齐器 |
@@ -108,8 +108,8 @@
 
 ## 4. 后续演进建议（何时值得启动切换实验）
 
-- **当前维持 `MOSS-Transcribe-Diarize`**：单模型 `1.7 GiB` 权重 + 320~365 `tok/s` CUDAGraph + 四项确定性护栏已闭环。
-- **触发升级评测条件**：若后续日常归档中发现 B 站翻唱/重混音视频歌词字准不足，或方言口播错字偏多，优先在 `python/testdata/` 拉取 **`Qwen/Qwen3-ASR-1.7B`（及 `0.6B`）+ `Qwen/Qwen3-ForcedAligner-0.6B`**，与 MOSS 在同一组本机私有样本（《茶汤》翻唱、`anime_pv` 日语+BGM、`talk_show` 双人对话、`vlog_doc` 快剪口播）上做字准、时间戳精度与双服务同驻显存实测，胜出后再写入 `EXPERIMENTS_ASR.md` 与 `DECISIONS.md`。
+- **当前维持 `MOSS-Transcribe-Diarize`**：单模型静态 `6,157 MiB` NVML（180s 峰值 `6,675 MiB`）+ `313~372 dec_tok/s` CUDAGraph + 四项确定性护栏已闭环。
+- **已完成本机 `Qwen3-ASR-1.7B + ForcedAligner-0.6B` 对照实测（结论不切换，脚本保留于 [`python/testdata/test_qwen3_asr.py`](../../python/testdata/test_qwen3_asr.py)）**：RTX 5080 BF16 同切片对比（`vrchat_live` 3 片 / `anime_pv` / `talk_show` / `vlog_doc`）完整数据与逐句对比已归档于 [`EXPERIMENTS_ASR.md`](../plans/EXPERIMENTS_ASR.md) §5.14——虽然在纯中文纪录片 `vlog_doc` 上 Qwen3 同音准确度与标点显著更优、且同在未优化 HF 路径下因少生成 ~70% Token 比初版 MOSS 快 `3.4~4.3×`（可同源移植 `CUDAGraph` 追平速度），但 **`180s` 峰值显存 `10,227 MiB`（`~4.6 GB` 权重 + KV 难与 `:8102` 共驻 16GB 卡）、缺失原生说话人分离、与视觉服务 `transformers==5.9.0` 冲突，以及演唱会混音切片上 Auto-LID 误判 `English` 引发跨语种英文胡译（两模型无“剧透热词”下均未写对英文 `Future Base`）及 `4,096 token` 解码循环**，综合考量维持 `MOSS` 不做更换。
 
 ---
 
