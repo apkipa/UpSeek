@@ -38,11 +38,11 @@
 | Redis core | `6380` | 会话、锁、限流、任务实时日志（`noeviction`） |
 | Redis cache | `6381` | 检索与查询向量缓存（`allkeys-lru`，无持久化） |
 | Qdrant | `6333` | REST（gRPC `6334`，Java 控制面经 gRPC 连接）；首个 `VISUAL` 任务收尾时自动建集合与 4 个 Payload Index |
-| Elasticsearch 9.5 | `9200` | Java 控制面全文倒排引擎（默认 `java` 模式自动启动；单节点关认证、`512m` 堆、内置 `ng1/ng2/ng3` 零插件） |
+| Elasticsearch 9.5 | `9200` | 全文倒排引擎（Java 与 Go 控制面共用 `upseek_video_meta_v{N}` / `upseek_subtitle_track_v{N}`；单节点关认证、`512m` 堆、内置 `ng1/ng2/ng3` 零插件） |
 | SeaweedFS S3 | `8333` | 凭据 `upseek / upseeksecret`；一次性 `s3-init` 容器自动建 `upseek` 桶并挂载 Lifecycle（`1d` 分片中止 + `3d` `tmp/` 过期）与 Bucket CORS |
 | RocketMQ gRPC | `8081` | 独立 `rmqproxy`（Cluster Mode，后端连 `rmqbroker`）；一次性 `rocketmq-init` 容器按 `deploy/rocketmq/{topics,groups}.json` 批量预建业务/延迟/死信 Topic 与订阅组 |
 
-此外，空库首次启动控制面时会自动写入初始管理员、补齐默认 `ai.{visual,asr,llm}.config`（已存在不覆盖）；默认 `java` 模式自动初始化 Elasticsearch 索引，`--backend=go` 模式创建本地 `./data/bleve` 索引目录。
+此外，空库首次启动控制面时会自动写入初始管理员、补齐默认 `ai.{visual,asr,llm}.config`（已存在不覆盖），并自动初始化共享的 Elasticsearch 9.5 索引。
 
 ## 3. 分组件手动启动
 
@@ -53,13 +53,13 @@ docker compose up -d          # 单独跑后端前先确保中间件与 *-init �
 cd golang && go build ./cmd/upseek
 
 ./upseek                      # A) 默认 role=all：单进程合跑 Master + Worker
-UPSEEK_ROLE=master ./upseek   # B) 物理分离：仅控制面 API / 编排 / Online GC（独占 bleve.root 文件锁）
-UPSEEK_ROLE=worker ./upseek   #    纯无状态算力节点（不连 MySQL/Redis/Bleve/Qdrant，可水平多开）
+UPSEEK_ROLE=master ./upseek   # B) 物理分离：仅控制面 API / 编排 / Online GC（连共享 ES 9.5）
+UPSEEK_ROLE=worker ./upseek   #    纯无状态算力节点（不连 MySQL/Redis/ES/Qdrant，可水平多开）
 UPSEEK_CONFIG=/etc/upseek/config.yaml ./upseek   # C) 指定外部部署配置
 UPSEEK_DISPATCH_IN_PROCESS=1 ./upseek            # D) 纯内存通道调度（仅限单进程调试，无延迟重试与 DLQ）
 ```
 
-健康检查：`GET http://127.0.0.1:8090/healthz`（存活）与 `GET http://127.0.0.1:8090/readyz`（MySQL / Redis 就绪）。Master 启动时会自动将超 24h 的陈旧 `RUNNING` 工单置 `FAILED(stale_running)`、后台同步旧版 `norm_version` 字幕索引，并在 MQ 模式下补投递滞留 `PENDING` 工单。
+健康检查与监控：`GET http://127.0.0.1:8090/healthz`（存活）、`GET http://127.0.0.1:8090/readyz`（MySQL / Redis / Elasticsearch 就绪）与 `GET http://127.0.0.1:8090/metrics`（Prometheus 指标：HTTP RED、Go Runtime、`sql.DB` 连接池、ES 操作、任务结算、Online GC 与 Pub/Sub 重连自愈计数）。Master 启动时会自动将超 24h 的陈旧 `RUNNING` 工单置 `FAILED(stale_running)`、后台同步旧版 `norm_version` 字幕索引，并在 MQ 模式下补投递滞留 `PENDING` 工单。
 
 ### 3.2 Java 无状态控制面（`java/`）
 
@@ -122,7 +122,7 @@ pnpm run build     # 产物输出至 dist/
 | `mysql.dsn` | `UPSEEK_MYSQL_DSN` | `root:upseek@tcp(127.0.0.1:3307)/upseek?...` | 自动补齐 `parseTime=true` 与 UTC 时区 |
 | `redis.core_addr` / `redis.cache_addr` | `UPSEEK_REDIS_CORE_ADDR` / `UPSEEK_REDIS_CACHE_ADDR` | `127.0.0.1:6380` / `127.0.0.1:6381` | 支持 `host:port` 或 `redis(s)://` |
 | `qdrant.url` / `qdrant.api_key` | `UPSEEK_QDRANT_URL` / `UPSEEK_QDRANT_API_KEY` | `http://127.0.0.1:6333` / 空 | Qdrant REST 地址与可选鉴权头 |
-| `bleve.root` | `UPSEEK_BLEVE_ROOT` | `./data/bleve` | Master 单实例独占倒排目录 |
+| `es.url` / `es.username` / `es.password` | `UPSEEK_ES_URL` / `UPSEEK_ES_USERNAME` / `UPSEEK_ES_PASSWORD` | `http://127.0.0.1:9200` / 空 / 空 | Elasticsearch 9.5 地址与可选 Basic Auth 凭据（与 Java 控制面环境变量完全一致） |
 | `s3.endpoint` / `s3.region` / `s3.bucket` | `UPSEEK_S3_ENDPOINT` / `UPSEEK_S3_REGION` / `UPSEEK_S3_BUCKET` | `http://127.0.0.1:8333` / `us-east-1` / `upseek` | 单一私有内网桶 |
 | `s3.public_endpoint` | `UPSEEK_S3_PUBLIC_ENDPOINT` | 空 | 浏览器直连预签名 URL 的外部端点；默认空表示按内网 `s3.endpoint` 签名并输出同源相对路径 `/upseek/...`（由 Vite / 生产反代透传） |
 | `s3.access_key` / `s3.secret_key` | `UPSEEK_S3_ACCESS_KEY` / `UPSEEK_S3_SECRET_KEY` | `upseek` / `upseeksecret` | S3 凭据 |
@@ -135,7 +135,7 @@ pnpm run build     # 产物输出至 dist/
 
 ## 5. 运行期配置（`sys_config`）与管理接口
 
-`sys_config` 经 `redis-cache`（`upseek:cfg:<key>`，30s TTL）读取，写库主动失效缓存，热改无需重启。
+`sys_config` 经 L1（30s）→ `redis-cache` L2（`upseek:cfg:<key>`，30s）→ MySQL 读取，写库主动删除 L2 并经 `redis-core` Pub/Sub（`upseek:cfg:invalidate`）广播全节点即时驱逐 L1（重连自动清空 L1 自愈），热改无需重启。
 
 ### 5.1 AI Provider 与系统旋钮
 
@@ -191,8 +191,7 @@ docker exec upseek-rmqbroker-1 sh -lc 'cd /home/rocketmq/rocketmq-5.5.0/bin && \
 ### 7.2 重置数据与清理缓存
 
 ```bash
-docker compose down -v              # 清空 MySQL / Redis / Qdrant / SeaweedFS / RocketMQ 卷数据
-rm -rf golang/data/bleve            # 清空本地 Bleve 倒排索引（需先停 Go 进程）
+docker compose down -v              # 清空 MySQL / Redis / Elasticsearch / Qdrant / SeaweedFS / RocketMQ 卷数据
 docker compose up -d                # 重新初始化桶与 Topic
 
 # 修改视觉查询指令或图像预处理逻辑后，清理查询向量缓存
@@ -204,5 +203,5 @@ docker exec upseek-redis-cache-1 sh -lc \
 1. `docker-compose.yml` 所有端口映射收敛为 `127.0.0.1:port:port`（当前开发态绑 `0.0.0.0`）。
 2. 移除仓库内开发默认凭据（`deploy/seaweedfs/s3.json`、`MYSQL_ROOT_PASSWORD`、`weed admin` 口令、`admin1234`），改由外部配置或环境变量注入。
 3. `s3.json` 拆分最小权限身份：应用仅授予 `upseek` 桶读写，管理权限仅保留给 `s3-init`。
-4. 按宿主机规格配置容器资源上限（`deploy.resources`），前置 TLS 反向代理统一转发 `/api` 与 `/<s3.bucket>/`（生产 Nginx / Caddy 网关模板为 **TODO**，须满足三项硬约束：`proxy_request_buffering off`、`client_max_body_size 16m` 放行 8 MiB 分片 `PUT`、以及将转发 `Host` 头与 `s3.endpoint` / `s3.public_endpoint` 签名主机名保持严格一致），并开启 `http.cookie_secure: true` 与精确的 `http.trusted_proxies`。
+4. 按宿主机规格配置容器资源上限（`deploy.resources`），前置 TLS 反向代理统一转发 `/api` 与 `/<s3.bucket>/`（**禁止将 `/metrics` 与 `/actuator/prometheus` 暴露至公网**；生产 Nginx / Caddy 网关模板为 **TODO**，须满足三项硬约束：`proxy_request_buffering off`、`client_max_body_size 16m` 放行 8 MiB 分片 `PUT`、以及将转发 `Host` 头与 `s3.endpoint` / `s3.public_endpoint` 签名主机名保持严格一致），并开启 `http.cookie_secure: true` 与精确的 `http.trusted_proxies`。
 5. 升级中间件镜像前先核对 Docker Hub 当前 release，再同步更新 `docker-compose.yml`。

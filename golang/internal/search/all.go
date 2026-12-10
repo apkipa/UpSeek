@@ -225,17 +225,7 @@ func (s *Service) SearchCreators(ctx context.Context, rawQuery, platform string,
 		return []CreatorItem{}, 0, nil
 	}
 
-	var readerCloser func()
-	idf := IDFFunc(func(string, int) float64 { return 1 })
-	if s.idx != nil {
-		if reader, err := s.newReader(); err == nil {
-			readerCloser = func() { _ = reader.Close() }
-			idf = s.idfFunc(ctx, reader)
-		}
-	}
-	if readerCloser != nil {
-		defer readerCloser()
-	}
+	idf := s.buildIDF(ctx, terms)
 
 	ranked, err := s.rankCreators(ctx, terms, platform, idf)
 	if err != nil {
@@ -491,13 +481,7 @@ func (s *Service) RankMetaCandidates(ctx context.Context, rawQuery string, candi
 	hasExtraMetaTerms := len(metaTerms) > 0 && !slices.Equal(terms, metaTerms)
 	qTokens := extractQueryIDTokens(s.extractors, rawQuery)
 
-	idf := s.idfFunc(ctx, nil)
-	if s.idx != nil {
-		if r, err := s.newReader(); err == nil {
-			defer func() { _ = r.Close() }()
-			idf = s.idfFunc(ctx, r)
-		}
-	}
+	idf := s.buildIDF(ctx, mergeTerms(terms, metaTerms))
 
 	type scored struct {
 		id    uint64
@@ -525,12 +509,7 @@ func (s *Service) RankMetaCandidates(ctx context.Context, rawQuery string, candi
 }
 
 func (s *Service) computeAll(ctx context.Context, rawQuery string, terms, metaTerms []string, f Filters) (cachedAllPayload, error) {
-	reader, err := s.newReader()
-	if err != nil {
-		return cachedAllPayload{}, err
-	}
-	defer func() { _ = reader.Close() }()
-	idf := s.idfFunc(ctx, reader)
+	idf := s.buildIDF(ctx, mergeTerms(terms, metaTerms))
 
 	var (
 		counts  AllCounts
@@ -895,4 +874,28 @@ func (s *Service) hydrateAllEntries(ctx context.Context, entries []cachedAllEntr
 		}
 	}
 	return out, nil
+}
+
+func mergeTerms(a, b []string) []string {
+	if len(b) == 0 {
+		return a
+	}
+	if len(a) == 0 {
+		return b
+	}
+	out := make([]string, 0, len(a)+len(b))
+	seen := make(map[string]struct{}, len(a)+len(b))
+	for _, list := range [][]string{a, b} {
+		for _, t := range list {
+			if t == "" {
+				continue
+			}
+			if _, ok := seen[t]; ok {
+				continue
+			}
+			seen[t] = struct{}{}
+			out = append(out, t)
+		}
+	}
+	return out
 }

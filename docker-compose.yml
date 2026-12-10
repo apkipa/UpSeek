@@ -75,7 +75,7 @@ services:
       timeout: 3s
       retries: 30
 
-  # Java 控制面全文倒排引擎（外置替代单机 Bleve，解锁多实例无状态部署）；
+  # 全文倒排引擎（Java 与 Go 控制面共享，外置替代单机 Bleve）；
   # 本地 dev 关认证并限制 512m 堆，生产需开启 TLS 与认证（见 TODO）。
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:9.5.7

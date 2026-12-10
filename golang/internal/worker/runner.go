@@ -1,5 +1,5 @@
 // Package worker implements UpSeek's stateless compute plane (FETCH, DEMUX, ASR,
-// SPRITE, VISUAL, SUMMARY). It has zero dependencies on MySQL, Redis, Bleve, or
+// SPRITE, VISUAL, SUMMARY). It has zero dependencies on MySQL, Redis, ES, or
 // Qdrant: all inputs arrive in queue.WorkMessage + immutable S3 keys, and outputs
 // write directly to pre-allocated OutKeys (plus tmp/{task_id}/ for VISUAL) before
 // reporting via queue.DoneMessage (DESIGN_v2 §2.1, §3.1, §3.4).

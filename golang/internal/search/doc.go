@@ -8,9 +8,9 @@ import (
 	"upseek/internal/subtitle"
 )
 
-// CurrentNormVersion is the subtitle normalization & Bleve layout version;
-// bumping it switches to subtitles_v{CurrentNormVersion}.bleve and namespaces
-// immutable direct-key Redis subtitle caches.
+// CurrentNormVersion is the subtitle normalization & Elasticsearch index layout
+// version; bumping it switches to upseek_{video_meta,subtitle_track}_v{N} and
+// namespaces immutable direct-key Redis subtitle caches.
 const CurrentNormVersion = 2
 
 // silenceBreakMs is the pause threshold (2.0s) above which adjacent cues are

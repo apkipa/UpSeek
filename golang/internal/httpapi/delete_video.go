@@ -13,7 +13,7 @@ import (
 	"upseek/internal/tasks"
 )
 
-// deleteVideo removes a video item from Bleve, Qdrant, and MySQL, enqueueing
+// deleteVideo removes a video item from Elasticsearch, Qdrant, and MySQL, enqueueing
 // videos/{video_id}/ (and any FILE_UPLOAD uploads/{uuid}.{ext} key) onto
 // obj_gc_queue for lock-free asynchronous S3 deletion (DESIGN_v2 §3.1).
 func (s *Server) deleteVideo(c *gin.Context) {
@@ -109,7 +109,7 @@ func (s *Server) deleteVideo(c *gin.Context) {
 	}
 	if s.search != nil {
 		if err := s.search.RemoveVideo(postCtx, videoID); err != nil {
-			slog.Warn("deleteVideo remove bleve docs", "video_id", videoID, "err", err)
+			slog.Warn("deleteVideo remove es docs", "video_id", videoID, "err", err)
 		}
 	}
 	if s.visual != nil {

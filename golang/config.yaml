@@ -38,8 +38,10 @@ qdrant:
   url: "http://127.0.0.1:6333"
   api_key: ""
 
-bleve:
-  root: "./data/bleve"
+es:
+  url: "http://127.0.0.1:9200"
+  username: ""
+  password: ""
 
 ytdlp: "yt-dlp"
 

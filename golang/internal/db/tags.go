@@ -3,7 +3,7 @@ package db
 import "strings"
 
 // NormalizeTags folds an incoming tag list into the form that is stored in
-// video_item.tags_json and indexed in the Bleve meta document: trimmed, blanks
+// video_item.tags_json and indexed in the Elasticsearch meta document: trimmed, blanks
 // dropped, and one entry per tag when two differ only by case (first spelling
 // wins). Both writers go through here, so the archive list and the search index
 // cannot disagree about what counts as the same tag.

@@ -90,4 +90,19 @@ class CoreTest {
                 .containsEntry("p", "2")
                 .containsEntry("title", "100%ZZ");
     }
+
+    @Test
+    void metricsConfigDeniesSseHttpDurationTimersOnly() {
+        var filter = new MetricsConfig().denySseHttpDurationFilter();
+        var reg = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        reg.config().meterFilter(filter);
+
+        reg.timer("http.server.requests", "uri", "/api/v1/tasks/events").record(java.time.Duration.ofMinutes(10));
+        reg.timer("http.server.requests", "uri", "/api/v1/videos/{id}/events").record(java.time.Duration.ofMinutes(5));
+        reg.timer("http.server.requests", "uri", "/api/v1/videos/{id}").record(java.time.Duration.ofMillis(12));
+
+        assertThat(reg.find("http.server.requests").tag("uri", "/api/v1/tasks/events").timer()).isNull();
+        assertThat(reg.find("http.server.requests").tag("uri", "/api/v1/videos/{id}/events").timer()).isNull();
+        assertThat(reg.find("http.server.requests").tag("uri", "/api/v1/videos/{id}").timer()).isNotNull();
+    }
 }

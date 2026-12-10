@@ -18,6 +18,7 @@ import (
 	"upseek/internal/blob"
 	"upseek/internal/db"
 	"upseek/internal/extractor"
+	"upseek/internal/metrics"
 	"upseek/internal/orchestrator"
 	"upseek/internal/progress"
 	"upseek/internal/queue"
@@ -99,8 +100,20 @@ func requestLogger() gin.HandlerFunc {
 // middlewares is the handler chain every request runs. requestLogger is the
 // outer one: a panic unwinds through Context.Next, so a logger nested inside the
 // recovery would lose the access record for the one request that crashed.
+func metricsMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.URL.Path == "/metrics" {
+			c.Next()
+			return
+		}
+		start := time.Now()
+		c.Next()
+		metrics.ObserveHTTP(c.Request.Method, c.FullPath(), c.Writer.Status(), time.Since(start))
+	}
+}
+
 func middlewares() []gin.HandlerFunc {
-	return []gin.HandlerFunc{requestLogger(), recoveryLogger()}
+	return []gin.HandlerFunc{requestLogger(), metricsMiddleware(), recoveryLogger()}
 }
 
 // recoveryLogger keeps a panic in the same log stream: gin.Recovery logs a
@@ -141,6 +154,7 @@ func (s *Server) Router() *gin.Engine {
 
 	r.GET("/healthz", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"status": "ok"}) })
 	r.GET("/readyz", s.readyz)
+	r.GET("/metrics", gin.WrapH(metrics.Handler()))
 
 	v1 := r.Group("/api/v1")
 	v1.POST("/auth/login", s.rateLimit("login"), s.login)
@@ -200,7 +214,7 @@ func (s *Server) readyz(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 	defer cancel()
 
-	out := gin.H{"mysql": "ok", "redis_core": "ok"}
+	out := gin.H{"mysql": "ok", "redis_core": "ok", "elasticsearch": "ok"}
 	status := http.StatusOK
 	if err := s.db.PingContext(ctx); err != nil {
 		out["mysql"] = err.Error()
@@ -209,6 +223,12 @@ func (s *Server) readyz(c *gin.Context) {
 	if err := s.core.Ping(ctx).Err(); err != nil {
 		out["redis_core"] = err.Error()
 		status = http.StatusServiceUnavailable
+	}
+	if s.search != nil {
+		if err := s.search.Ping(ctx); err != nil {
+			out["elasticsearch"] = err.Error()
+			status = http.StatusServiceUnavailable
+		}
 	}
 	out["ready"] = status == http.StatusOK
 	c.JSON(status, out)

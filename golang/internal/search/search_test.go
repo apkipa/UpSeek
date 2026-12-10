@@ -53,108 +53,25 @@ func TestBuildDocAnchors(t *testing.T) {
 	}
 }
 
-func TestIndexOmitsSubtitleTermVectorsAndKeepsMetaPositions(t *testing.T) {
-	idx, err := OpenIndex(t.TempDir(), 2)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	defer idx.Close()
-
-	doc := BuildDoc(1, "asr", []subtitle.Segment{
-		{StartMs: 0, EndMs: 1000, Spk: "S01", Text: "你好"},
-		{StartMs: 1000, EndMs: 2000, Spk: "S02", Text: "世界"},
-	})
-	if err := Upsert(idx, doc, Meta{CreatorID: 3, Platform: "bilibili", PubTS: 100}); err != nil {
-		t.Fatalf("upsert: %v", err)
-	}
-	if err := UpsertMeta(idx, 2, []string{"你好世界"}, Meta{CreatorID: 3, Platform: "bilibili", PubTS: 100}); err != nil {
-		t.Fatalf("upsert meta: %v", err)
-	}
-
-	adv, err := idx.Advanced()
-	if err != nil {
-		t.Fatalf("advanced: %v", err)
-	}
-	reader, err := adv.Reader()
-	if err != nil {
-		t.Fatalf("reader: %v", err)
-	}
-	defer reader.Close()
-
-	// 1. Subtitle g2 must NOT store term vectors and must NOT emit '\x00' cross-boundary grams.
-	tfrCross, err := reader.TermFieldReader(context.Background(), []byte("好\x00"), "g2", false, false, true)
-	if err != nil {
-		t.Fatalf("g2 cross reader: %v", err)
-	}
-	if tfrCross.Count() != 0 {
-		t.Fatalf("tokenizer leaked '\\x00' token into g2")
-	}
-	tfrCross.Close()
-
-	tfrSub, err := reader.TermFieldReader(context.Background(), []byte("你好"), "g2", true, false, true)
-	if err != nil {
-		t.Fatalf("g2你好 reader: %v", err)
-	}
-	preSub, err := tfrSub.Next(nil)
-	if err != nil || preSub == nil {
-		t.Fatalf("g2你好 missing: %v", err)
-	}
-	if len(preSub.Vectors) != 0 {
-		t.Fatalf("expected g2 to omit term vectors, got %+v", preSub.Vectors)
-	}
-	tfrSub.Close()
-
-	// 2. Meta mg2/mg3 MUST retain exact absolute positions for PhraseQuery.
-	for _, tc := range []struct {
-		field string
-		term  string
-		want  uint64
-	}{
-		{"mg2", "好世", 2},
-		{"mg3", "好世界", 2},
-	} {
-		tfr, err := reader.TermFieldReader(context.Background(), []byte(tc.term), tc.field, false, false, true)
-		if err != nil {
-			t.Fatalf("%s/%s reader: %v", tc.field, tc.term, err)
-		}
-		pre, err := tfr.Next(nil)
-		if err != nil {
-			t.Fatalf("%s next: %v", tc.field, err)
-		}
-		if pre == nil || len(pre.Vectors) == 0 {
-			t.Fatalf("%s term %q missing vectors", tc.field, tc.term)
-		}
-		if pre.Vectors[0].Pos != tc.want {
-			t.Fatalf("%s term %q pos = %d, want %d", tc.field, tc.term, pre.Vectors[0].Pos, tc.want)
-		}
-		tfr.Close()
-	}
-}
-
 func TestIndexMetaAndRecallByBVAVYouTubeAndTrackingURL(t *testing.T) {
-	idx, err := OpenIndex(t.TempDir(), 1)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	defer idx.Close()
-
+	idx := newMemIndex()
 	reg := extractor.NewRegistry([]extractor.Extractor{
 		extractor.NewBilibili(""),
 		extractor.NewYouTube("yt-dlp"),
 	}, nil)
 	svc := NewService(idx, nil, nil, nil, nil, reg)
+	ctx := context.Background()
 
-	if err := svc.IndexMeta(101, "第一期 访谈", "上篇", "https://www.bilibili.com/video/BV17x411w7KC", []string{"科普"}, Meta{CreatorID: 1, Platform: "bilibili"}); err != nil {
+	if err := svc.IndexMeta(ctx, 101, "第一期 访谈", "上篇", "https://www.bilibili.com/video/BV17x411w7KC", []string{"科普"}, Meta{CreatorID: 1, Platform: "bilibili"}); err != nil {
 		t.Fatalf("index bili p1: %v", err)
 	}
-	if err := svc.IndexMeta(102, "第一期 访谈", "下篇", "https://www.bilibili.com/video/BV17x411w7KC?p=2", []string{"科普"}, Meta{CreatorID: 1, Platform: "bilibili"}); err != nil {
+	if err := svc.IndexMeta(ctx, 102, "第一期 访谈", "下篇", "https://www.bilibili.com/video/BV17x411w7KC?p=2", []string{"科普"}, Meta{CreatorID: 1, Platform: "bilibili"}); err != nil {
 		t.Fatalf("index bili p2: %v", err)
 	}
-	if err := svc.IndexMeta(201, "Me at the zoo", "", "https://www.youtube.com/watch?v=jNQXAC9IVRw", nil, Meta{CreatorID: 2, Platform: "youtube"}); err != nil {
+	if err := svc.IndexMeta(ctx, 201, "Me at the zoo", "", "https://www.youtube.com/watch?v=jNQXAC9IVRw", nil, Meta{CreatorID: 2, Platform: "youtube"}); err != nil {
 		t.Fatalf("index yt: %v", err)
 	}
 
-	ctx := context.Background()
 	cases := []struct {
 		query   string
 		wantIDs []uint64
@@ -192,39 +109,31 @@ func TestIndexMetaAndRecallByBVAVYouTubeAndTrackingURL(t *testing.T) {
 	}
 }
 
-func TestBM25GroupedRecallSurvivesLongModifierSpam(t *testing.T) {
-	idx, err := OpenIndex(t.TempDir(), 2)
-	if err != nil {
-		t.Fatalf("open: %v", err)
+func TestGroupedSubtitleTermQueryNormalizesBoostAcrossTermLengths(t *testing.T) {
+	q1 := buildESSubtitleTermQuery("a")
+	if q1 == nil || q1["term"].(map[string]any)["norm_seq.g1"] == nil {
+		t.Fatalf("1-rune query unexpected: %+v", q1)
 	}
-	defer idx.Close()
-
-	svc := NewService(idx, nil, nil, nil, nil, nil)
-
-	// Index 60 decoy videos repeating the 8-rune modifier 25 times without "rust".
-	spam := ""
-	for range 25 {
-		spam += "异步编程入门教程讲解"
+	q2 := buildESSubtitleTermQuery("测试")
+	if q2 == nil || q2["term"].(map[string]any)["norm_seq.g2"] == nil {
+		t.Fatalf("2-rune query unexpected: %+v", q2)
 	}
-	for id := uint64(1); id <= 60; id++ {
-		d := BuildDoc(id, "asr", []subtitle.Segment{{StartMs: 0, EndMs: 10000, Text: spam}})
-		if err := Upsert(idx, d, Meta{CreatorID: 1, Platform: "bilibili", PubTS: 100}); err != nil {
-			t.Fatalf("upsert decoy %d: %v", id, err)
-		}
+	qLong := buildESSubtitleTermQuery("异步编程入门教程")
+	should := qLong["bool"].(map[string]any)["should"].([]any)
+	if len(should) != 2 {
+		t.Fatalf("expected fullQ + fallbackQ for >=3-rune term, got %d clauses", len(should))
 	}
-	// Target video mentions both "rust" and the modifier only once.
-	target := BuildDoc(999, "asr", []subtitle.Segment{{StartMs: 0, EndMs: 3000, Text: "今天用 Rust 写异步编程入门教程"}})
-	if err := Upsert(idx, target, Meta{CreatorID: 1, Platform: "bilibili", PubTS: 100}); err != nil {
-		t.Fatalf("upsert target: %v", err)
+	g3Must := should[0].(map[string]any)["bool"].(map[string]any)["must"].([]any)
+	if len(g3Must) != 6 {
+		t.Fatalf("expected 6 unique g3 grams for 8-rune term, got %d", len(g3Must))
 	}
-
-	// Even with a tight limit=10 (< 60 decoys), target 999:asr MUST rank #1 in coarse recall.
-	ids, err := svc.recall(context.Background(), SplitTerms("Rust 异步编程入门教程"), 10, Filters{})
-	if err != nil {
-		t.Fatalf("recall: %v", err)
+	// Total boost of fullQ must sum to 2.5 regardless of term length.
+	sum := 0.0
+	for _, c := range g3Must {
+		sum += c.(map[string]any)["term"].(map[string]any)["norm_seq.g3"].(map[string]any)["boost"].(float64)
 	}
-	if len(ids) == 0 || ids[0] != "999:asr" {
-		t.Fatalf("expected 999:asr at rank 0 ahead of modifier-spam decoys, got %v", ids)
+	if sum < 2.499 || sum > 2.501 {
+		t.Fatalf("total g3 boost = %v, want 2.5", sum)
 	}
 }
 

@@ -101,6 +101,8 @@ func (s *Server) videoEvents(c *gin.Context) {
 		select {
 		case <-c.Request.Context().Done():
 			return
+		case <-s.hub.Done():
+			return
 		case <-ch:
 			next, err := s.readSnapshot(c, videoID)
 			if err != nil {
@@ -171,6 +173,8 @@ func (s *Server) taskEvents(c *gin.Context) {
 	for {
 		select {
 		case <-c.Request.Context().Done():
+			return
+		case <-s.hub.Done():
 			return
 		case <-ch:
 			if cooldown == nil {

@@ -49,20 +49,10 @@ func TestScoreFieldMultiValueTagsBoundary(t *testing.T) {
 }
 
 func TestEmptyIndexIDFFloorRemainsPositive(t *testing.T) {
-	idx, err := OpenIndex(t.TempDir(), 1)
-	if err != nil {
-		t.Fatalf("open empty index: %v", err)
-	}
-	defer idx.Close()
-
+	idx := newMemIndex()
 	svc := NewService(idx, nil, nil, nil, nil, nil)
-	reader, err := svc.newReader()
-	if err != nil {
-		t.Fatalf("reader: %v", err)
-	}
-	defer reader.Close()
 
-	idf := svc.idfFunc(context.Background(), reader)
+	idf := svc.buildIDF(context.Background(), SplitTerms("影视飓风"))
 	if v := idf("任意", 2); v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
 		t.Fatalf("empty index idf = %v, want > 0", v)
 	}
@@ -140,26 +130,21 @@ func TestHeterogeneousRankingOrderAndCreatorSpecificityGuard(t *testing.T) {
 }
 
 func TestRecallMetaFilteredPushesDownCreatorAndPlatform(t *testing.T) {
-	idx, err := OpenIndex(t.TempDir(), 1)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
-	defer idx.Close()
-
+	idx := newMemIndex()
 	reg := extractor.NewRegistry([]extractor.Extractor{
 		extractor.NewBilibili(""),
 		extractor.NewYouTube("yt-dlp"),
 	}, nil)
 	svc := NewService(idx, nil, nil, nil, nil, reg)
+	ctx := context.Background()
 
-	if err := svc.IndexMeta(11, "深度学习导论", "", "https://www.bilibili.com/video/BV17x411w7KC", nil, Meta{CreatorID: 1, Platform: "bilibili"}); err != nil {
+	if err := svc.IndexMeta(ctx, 11, "深度学习导论", "", "https://www.bilibili.com/video/BV17x411w7KC", nil, Meta{CreatorID: 1, Platform: "bilibili"}); err != nil {
 		t.Fatalf("index 11: %v", err)
 	}
-	if err := svc.IndexMeta(22, "深度学习实战", "", "https://www.youtube.com/watch?v=jNQXAC9IVRw", nil, Meta{CreatorID: 2, Platform: "youtube"}); err != nil {
+	if err := svc.IndexMeta(ctx, 22, "深度学习实战", "", "https://www.youtube.com/watch?v=jNQXAC9IVRw", nil, Meta{CreatorID: 2, Platform: "youtube"}); err != nil {
 		t.Fatalf("index 22: %v", err)
 	}
 
-	ctx := context.Background()
 	creatorOne := uint64(1)
 	ids, err := svc.RecallMetaFiltered(ctx, svc.SplitMetaTerms("深度学习"), Filters{CreatorID: &creatorOne})
 	if err != nil {

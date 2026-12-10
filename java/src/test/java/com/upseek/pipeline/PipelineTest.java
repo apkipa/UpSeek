@@ -193,7 +193,7 @@ class PipelineTest {
         @SuppressWarnings("unchecked")
         ObjectProvider<org.springframework.data.redis.listener.RedisMessageListenerContainer> provider =
                 mock(ObjectProvider.class);
-        SseEventBus bus = new SseEventBus(null, provider);
+        SseEventBus bus = new SseEventBus(null, provider, null);
 
         TaskDag dag = new TaskDag(taskMapper, videoRepo, taskRepo, cfg, ai, mapper);
         RetryPayload rp = dag.prepareRetryPayload(
@@ -228,13 +228,52 @@ class PipelineTest {
         verify(storage).deleteTmpPrefix("tmp/55/2/");
         verify(tx, never()).execute(any());
 
-        // Verify SSE local fan-out reaches both video-specific and global subscribers
-        try (Subscription sVideo = bus.subscribe(9L);
-                Subscription sGlobal = bus.subscribe(0L)) {
-            bus.publish(9L);
+        // Verify SSE local fan-out, active connection tracking (idempotent close),
+        // SubscriptionListener reconnect self-heal, and ContextClosedEvent graceful wake-up
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry meterReg =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        @SuppressWarnings("unchecked")
+        ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterProvider = mock(ObjectProvider.class);
+        when(meterProvider.getIfAvailable()).thenReturn(meterReg);
+        SseEventBus instrumentedBus = new SseEventBus(null, provider, meterProvider);
+
+        try (Subscription sVideo = instrumentedBus.subscribe(9L);
+                Subscription sOther = instrumentedBus.subscribe(10L);
+                Subscription sGlobal = instrumentedBus.subscribe(0L)) {
+            assertThat(instrumentedBus.activeConnectionCount()).isEqualTo(3);
+            instrumentedBus.publish(9L);
             assertThat(sVideo.signals().poll()).isEqualTo(Boolean.TRUE);
             assertThat(sGlobal.signals().poll()).isEqualTo(Boolean.TRUE);
+            assertThat(sOther.signals().poll()).isNull();
+
+            // Initial SUBSCRIBE confirmation must NOT trigger reconnect self-heal or counter
+            instrumentedBus.onChannelSubscribed();
+            assertThat(sVideo.signals().poll()).isNull();
+            assertThat(sOther.signals().poll()).isNull();
+            assertThat(meterReg.find("upseek.pubsub.reconnects").counter()).isNull();
+
+            // Subsequent SUBSCRIBE confirmation (after reconnect) wakes all subscribers + increments counter
+            instrumentedBus.onChannelSubscribed();
+            assertThat(sVideo.signals().poll()).isEqualTo(Boolean.TRUE);
+            assertThat(sOther.signals().poll()).isEqualTo(Boolean.TRUE);
+            assertThat(sGlobal.signals().poll()).isEqualTo(Boolean.TRUE);
+            assertThat(meterReg.get("upseek.pubsub.reconnects").tag("channel", SseEventBus.CHANNEL).counter().count())
+                    .isEqualTo(1.0);
+
+            // ContextClosedEvent immediately marks shutdown and signals FALSE so SSE exits before Tomcat drains
+            assertThat(instrumentedBus.isShuttingDown()).isFalse();
+            instrumentedBus.onContextClosed();
+            assertThat(instrumentedBus.isShuttingDown()).isTrue();
+            assertThat(sVideo.signals().poll()).isEqualTo(Boolean.FALSE);
+            assertThat(sOther.signals().poll()).isEqualTo(Boolean.FALSE);
+            assertThat(sGlobal.signals().poll()).isEqualTo(Boolean.FALSE);
+
+            // Double-closing a subscription must not double-decrement activeConnections
+            sOther.close();
+            sOther.close();
+            assertThat(instrumentedBus.activeConnectionCount()).isEqualTo(2);
         }
+        assertThat(instrumentedBus.activeConnectionCount()).isEqualTo(0);
     }
 
     @Test
@@ -255,7 +294,7 @@ class PipelineTest {
         @SuppressWarnings("unchecked")
         ObjectProvider<org.springframework.data.redis.listener.RedisMessageListenerContainer> provider =
                 mock(ObjectProvider.class);
-        SseEventBus bus = new SseEventBus(null, provider);
+        SseEventBus bus = new SseEventBus(null, provider, null);
         TaskDag dag = new TaskDag(taskMapper, videoRepo, taskRepo, cfg, ai, mapper);
 
         // Pre-tx row has no pinned out_keys yet, but locked row inside tx has pinned out_keys

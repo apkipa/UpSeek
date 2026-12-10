@@ -126,7 +126,7 @@ java/
 
 ### 5.1 HTTP API 与前端零改动契约
 - 严格保持 [`server.go`](../../golang/internal/httpapi/server.go) 中全部 `/api/v1/**` 路由路径、请求/响应 JSON 字段（`snake_case`）、HTTP 状态码（含 `201` / `409` / `429`）与错误码枚举不变；Cookie 名固定 `upseek_session`（`HttpOnly`、`SameSite=Lax`、`Path=/api`）。
-- 验收标尺：现有 [`frontend/`](../../frontend/) 无需改一行业务代码即可通过全部页面交互与 103 个 Vitest 单测。
+- 验收标尺：现有 [`frontend/`](../../frontend/) 无需改一行业务代码即可通过全部页面交互与前端单测。
 
 ### 5.2 RocketMQ 5.x + `UVIS` 跨语言二进制契约
 - 复用现有 [`deploy/rocketmq/topics.json`](../../deploy/rocketmq/topics.json) 与 [`groups.json`](../../deploy/rocketmq/groups.json)：Java 生产者向 `UPSEEK_INGEST_TASK` / `UPSEEK_RETRY_TASK` 发消息，Java 消费者继续使用 `CG_GO_ORCH` 订阅 `UPSEEK_TASK_DONE` / `UPSEEK_TASK_EVENT`（Tag 过滤 `TASK_DONE||TASK_EVENT`）及全部 7 个 `%DLQ%` Topic。
@@ -164,33 +164,29 @@ java/
 ### Phase 0：基础设施与工程骨架
 - [x] [`docker-compose.yml`](../../docker-compose.yml) 新增单节点 `docker.elastic.co/elasticsearch/elasticsearch:9.5.7` 服务（`9200:9200`，`512MB` 堆、健康检查）。
 - [x] 初始化 `java/` 单模块 Maven 骨架（7 包无环分层 + ArchUnit 架构单测），配置 JDK 21 虚拟线程、双 Redis Bean（`@Qualifier("coreRedisTemplate")` / `@Qualifier("cacheRedisTemplate")`）、Redisson、Flyway 基线 `V1__init.sql`、Logback MDC、Actuator `/healthz` + `/readyz` + `/actuator/prometheus`。
-- **验收**：`mvn test` 通过；连接现有 MySQL/Redis/ES/SeaweedFS/Qdrant 启动成功，`GET /readyz` 返回 `200`，存量 5 条视频毫发无损。
+- **验收标准**：`mvn test` 与 ArchUnit 规则通过；连接现有 MySQL/Redis/ES/SeaweedFS/Qdrant 启动成功，`GET /readyz` 返回 `200`，既有库数据零损。
 
 ### Phase 1：控制面基础 API、鉴权、配置与 S3 预签名分片上传
 - [x] Spring Security 6 + `upseek_session` Cookie/Bearer Redis 会话 + 登录/改密/登出/撤销会话 + 用户管理 RBAC + `ratelimit` Redis 原子 Lua 固定窗限流。
 - [x] `SysConfig`（Caffeine L1 + `redis-cache` L2 + Pub/Sub 失效）+ `/api/v1/config/sys` & `/api/v1/config/ai/**`（含脱敏回传、草稿探活、`/models` 探测）。
 - [x] 创作者 CRUD（含 256px WebP 头像缩略图与 `objgc.DisarmStaged`）+ 视频列表/详情/删除（含 `objgc.Retire` 退场 + 删 Qdrant/ES）。
 - [x] `AwsV4HttpSigner` 预签名（UTC 零点 48h 读签名 + `Content-Length` 分片签名）+ 分片上传全接口（`init` / `parts` / `complete` / `abort`，Redisson Watchdog 续期锁、20h 硬顶、0 字节判重、`1062` 三分支）。
-- **验收**：对 SeaweedFS 4.48 实测通过 UTC 零点预签名（20,198B 封面直读）、`403` 错误 `Content-Length` 拒签、分片 `PUT` 直传、`/parts` 续签、`0` 字节 `409 already_exists` 判重与 `abort`。
+- **验收标准**：SeaweedFS 预签名直读、错误 `Content-Length` 拒签、`PUT` 分片直传、`/parts` 续签、`0` 字节判重与 `abort` 全链路验证通过。
 
 ### Phase 2：RocketMQ 编排状态机、Online GC、SSE 与外链预览 RPC
 - [x] `obj_gc_queue` 在线清扫（`FOR UPDATE SKIP LOCKED` + 单条延迟重试 `+5m`）+ ShedLock 保护 `retention` / `RecoverStale` / `esStartupSync`。
 - [x] RocketMQ 5.2.2 生产者与消费者（`CG_GO_ORCH` 消费 `TASK_DONE` / `TASK_EVENT` + 7 个 `%DLQ%`）+ `Orchestrator` 全状态机（`BuildWorkMessage`、`HandleEvent` 原子 `dispatch_gen` 栅栏、`Close`、`applyFacts`、`promoteChildren`、`reclaimRejectedDone`、`UVIS` 读取写 Qdrant）。
 - [x] 任务中心全接口（列表/日志/重试/取消/删除/批量清理/重做 `redo` / 触发与查询导读，脱敏 `summaryView`）+ 基于 `redis-core` Pub/Sub 的跨节点 SSE（`/videos/{id}/events`、`/tasks/events`）。
 - [x] Go Worker 增加极薄内网只读端口 `127.0.0.1:8103`（`POST /internal/extract/{preview,meta,resolve-creator}`，复用现有 `golang/internal/extractor/`），Java 侧对接该内网 RPC 实现 `POST /api/v1/extract/preview`、`POST /api/v1/videos` 与外链创作者解析（`core/UrlRules` 仅保纯字符串 URL 工具）。
-- **验收**：启动 Java Master（`:8090` + `:8091`）+ Go Worker（`UPSEEK_ROLE=worker`, 内网 `:8103`），实测本地 MP4 上传经 RocketMQ 触发 Go Worker `DEMUX`（170B WebP 封面）+ `SPRITE`（345B `USPR` 包）并由 Java `CG_GO_ORCH` 验牌结算，`obj_gc_queue` 在线清扫正常。
+- **验收标准**：Java Master 与 Go Worker（`UPSEEK_ROLE=worker`, 内网 `:8103`）联调，本地上传经 RocketMQ 触发 `DEMUX`/`SPRITE` 等任务并由 Java `CG_GO_ORCH` 验牌结算，`obj_gc_queue` 在线清扫正常。
 
 ### Phase 3：Elasticsearch 检索与 Qdrant 视觉多模态检索
 - [x] ES `9.5.7` 索引管理（`upseek_video_meta_v{N}`、`upseek_subtitle_track_v{N}`，`norm_seq.{g1,g2,g3}` `index_options: freqs`）、增量写/单次 `_bulk` 删（带双写防复活复查）及启动全量校准 `SyncMeta` / `SyncSubtitles`。
 - [x] 移植 `NormSeq` 规范化、首双字哈希最长公共子串精排、`POST /api/v1/search/subtitle` 与 `POST /api/v1/search/all`（四维异构融合与细分计数）。
 - [x] 移植 `POST /api/v1/search/visual`（三态查询 Prompt、Redis 查询向量缓存、`local_python`/`openai_compat` 含 base64→float 降级/`bailian` 客户端、Qdrant 1.20 gRPC 过滤检索与片段归并）。
-- **验收**：ES 9.5.7 启动自动同步存量 5 条视频与 5 条字幕轨；实测 `POST /search/all`、`POST /search/subtitle`、`GET /videos?q=` 与新上传条目即时召回均正常。
+- **验收标准**：ES 启动自动对齐存量视频与字幕轨；`POST /search/all`、`POST /search/subtitle`、`GET /videos?q=` 与新上传条目即时召回均符合契约。
 
-### Phase 4：开发脚本集成、双实例无状态实测与文档收口
+### Phase 4：开发脚本集成、双实例无状态验证与文档收口
 - [x] [`dev.sh`](../../dev.sh) 增加 `--backend=java|go`（默认 `java` 模式起 ES + Go `UPSEEK_ROLE=worker` `:8103` + Java Master `:8090` + Python + Vite，传 `--backend=go` 可切回 Go 基线）。
-- [x] 双节点实测：本机同时启动两台 Java Master（`:8090` / `:8091`，分别 5.8s / 5.3s 就绪），实测 `:8090` 登录会话在 `:8091` 共享、`sys_config` 在 `:8090` 修改后 `<250ms` 经 Pub/Sub 失效 `:8091` L1 缓存、SSE 连 `:8090` 实时收到 `:8091` 上传与 MQ 结算触发的 `event: change`（含 150ms 节流合并）、跨节点共享 Redis Lua 限流以及 ShedLock 跳过重复启动同步。
+- [x] 双实例验证：同机启动双 Java Master（`:8090` / `:8091`），验证会话共享、`sys_config` Pub/Sub 实时失效、跨节点 SSE 推送（含 150ms 节流合并）、共享 Redis Lua 限流以及 ShedLock 跳过重复启动同步。
 - [x] 同步更新 [`DESIGN_v2.md`](DESIGN_v2.md)、[`../DEVELOPMENT.md`](../DEVELOPMENT.md) 与 [`../DECISIONS.md`](../DECISIONS.md)。
-
-### 最终实测记录（2026-12-10）
-- **自动化测试**：Java `mvn clean package` **38/38 通过**（含 ArchUnit 4/4：7 包无环 DAG、仅 `storage` 删 S3、仅 `dal` 访问 `JdbcTemplate` 校验，产出 Fat JAR `145 MB`）；Go `go test ./...` 全量通过；前端 `pnpm run test` **26 文件 / 103 用例全部通过**（前端零改动）。
-- **全栈双节点联调**：MySQL 8.4.13 + Redis 8.8（core/cache）+ Elasticsearch 9.5.7 + SeaweedFS 4.48 + Qdrant 1.20.0 + RocketMQ 5.5.0 + Go Worker `:8103` + 双实例 Java 控制面 `:8090` / `:8091`，端到端回归全部通过，存量 5 条视频与 5 位创作者完好无损。

@@ -127,7 +127,7 @@ type Analyzer interface {
 	Analyze(rawURL string) (IDs, error)
 	// SearchTokens extracts normalized offline video ID tokens (e.g. both BV and
 	// av forms on Bilibili, 11-char video_id on YouTube) from a source URL so
-	// Bleve {id}:meta supports searching by external ID or pasted URL.
+	// Elasticsearch upseek_video_meta_v{N} supports searching by external ID or pasted URL.
 	SearchTokens(rawURL string) []string
 }
 

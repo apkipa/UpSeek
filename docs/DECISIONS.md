@@ -99,6 +99,7 @@
   1. **保留双索引并按 `CURRENT_NORM_VERSION` 版本化命名**：使用 `upseek_video_meta_v{N}` 与 `upseek_subtitle_track_v{N}`，确保 `SubtitleNorm` 规范化规则升级时标题/标签与字幕索引同步重建（启动时不激进自动删除旧版索引，保障多副本滚动升级平滑）。
   2. **字幕轨关闭冗余位置索引**：`norm_seq.{g1,g2,g3}` 仅走 `term` 召回，显式设为 `index_options: freqs`（与 Bleve `IncludeTermVectors=false` 对齐）；元信息 `parts.{g1,mg2,mg3}` 保留默认 `positions` 与 `position_increment_gap=100` 以支持 `match_phrase` 精确子串匹配。
   3. **严守 ES 静态元信息边界（禁止无 CDC 的应用层状态双写下推）**：ES 仅缓存创建后基本不变的检索字段（`video_item_id`、`creator_id`、`platform`、`pub_ts`、`parts` / `norm_seq`），绝不将高频可变的 `list_status`（由五轨实时推导）或 `updated_at`（受 `norm_version` 等内部更新触发 `ON UPDATE CURRENT_TIMESTAMP` 漂移）以应用层双写同步进 ES；列表分页与状态过滤继续以 MySQL 为单一事实源（`WHERE id IN (...)`），杜绝无 Binlog CDC 时的静默状态漂移与并发乱序覆盖。
+  4. **Go 控制面同步迁至同一 ES 双索引**：Go 侧已彻底移除 Bleve 依赖及 `cmd/index-probe`，改用零外部依赖标准库 `net/http` 客户端直连同一套 `upseek_video_meta_v{N}` / `upseek_subtitle_track_v{N}` 并补齐写后 MySQL 存在性防复活复查，消除 `--backend=java|go` 切换时的双索引分裂与行为漂移。
 
 ---
 

@@ -261,13 +261,23 @@ class SystemTest {
     void sysConfigNegativeCachesAbsentKeysAndUserUpdateGuardsLastAdmin() {
         SysConfigMapper cfgMapper = mock(SysConfigMapper.class);
         ObjectProvider<RedisMessageListenerContainer> pubSub = mock(ObjectProvider.class);
-        SysConfigService cfgSvc = new SysConfigService(cfgMapper, null, null, pubSub, mapper, mock(TransactionTemplate.class));
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry meterReg =
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        ObjectProvider<io.micrometer.core.instrument.MeterRegistry> meterProvider = mock(ObjectProvider.class);
+        when(meterProvider.getIfAvailable()).thenReturn(meterReg);
+        SysConfigService cfgSvc =
+                new SysConfigService(cfgMapper, null, null, pubSub, meterProvider, mapper, mock(TransactionTemplate.class));
         when(cfgMapper.selectById("ratelimit.search")).thenReturn(null);
 
         assertThat(cfgSvc.getRaw("ratelimit.search")).isEmpty();
         assertThat(cfgSvc.getRaw("ratelimit.search")).isEmpty();
         verify(cfgMapper, org.mockito.Mockito.times(1)).selectById("ratelimit.search");
 
+        // Cache-Aside Delete: set() upserts DB and drops L1 so next read fetches authoritative DB value
+        SysConfigEntity rateRow = new SysConfigEntity();
+        rateRow.setCfgKey("ratelimit.search");
+        rateRow.setCfgValue("{\"limit\":80,\"window_sec\":60}");
+        when(cfgMapper.selectById("ratelimit.search")).thenReturn(rateRow);
         cfgSvc.set("ratelimit.search", "{\"limit\":80,\"window_sec\":60}");
         assertThat(cfgSvc.getInt("ratelimit.search", "limit", 60)).isEqualTo(80);
 
@@ -281,6 +291,43 @@ class SystemTest {
         concurrentRow.setCfgValue("{\"active_model\":\"gpt-4o\",\"models\":{}}");
         when(cfgMapper.selectById("ai.llm.config")).thenReturn(concurrentRow);
         assertThat(cfgSvc.getRaw("ai.llm.config")).contains("{\"active_model\":\"gpt-4o\",\"models\":{}}");
+
+        // Initial SUBSCRIBE confirmation must NOT evict L1 or increment reconnect counter
+        SysConfigEntity updatedRow = new SysConfigEntity();
+        updatedRow.setCfgKey("ai.llm.config");
+        updatedRow.setCfgValue("{\"active_model\":\"claude\",\"models\":{}}");
+        when(cfgMapper.selectById("ai.llm.config")).thenReturn(updatedRow);
+        cfgSvc.onChannelSubscribed();
+        assertThat(cfgSvc.getRaw("ai.llm.config")).contains("{\"active_model\":\"gpt-4o\",\"models\":{}}");
+        assertThat(meterReg.find("upseek.pubsub.reconnects").counter()).isNull();
+
+        // Subsequent SUBSCRIBE confirmation (after reconnect) evicts local L1 + increments counter
+        cfgSvc.onChannelSubscribed();
+        assertThat(cfgSvc.getRaw("ai.llm.config")).contains("{\"active_model\":\"claude\",\"models\":{}}");
+        assertThat(meterReg.get("upseek.pubsub.reconnects")
+                        .tag("channel", SysConfigService.INVALIDATE_CHANNEL)
+                        .counter()
+                        .count())
+                .isEqualTo(1.0);
+
+        // Shared redis-cache L2 JSON "null" negative caching + Cache-Aside Delete on set()
+        StringRedisTemplate l2Redis = mock(StringRedisTemplate.class);
+        org.springframework.data.redis.core.ValueOperations<String, String> l2Ops = mock(
+                org.springframework.data.redis.core.ValueOperations.class);
+        when(l2Redis.opsForValue()).thenReturn(l2Ops);
+        SysConfigService cfgWithL2 =
+                new SysConfigService(cfgMapper, l2Redis, null, pubSub, null, mapper, mock(TransactionTemplate.class));
+        when(l2Ops.get("upseek:cfg:summary.auto")).thenReturn("null");
+        assertThat(cfgWithL2.getRaw("summary.auto")).isEmpty();
+        verify(cfgMapper, org.mockito.Mockito.never()).selectById("summary.auto");
+
+        when(l2Ops.get("upseek:cfg:task.retention")).thenReturn(null);
+        when(cfgMapper.selectById("task.retention")).thenReturn(null);
+        assertThat(cfgWithL2.getRaw("task.retention")).isEmpty();
+        verify(l2Ops).set(eq("upseek:cfg:task.retention"), eq("null"), any(Duration.class));
+
+        cfgWithL2.set("task.retention", "{\"days\":14}");
+        verify(l2Redis).delete("upseek:cfg:task.retention");
 
         SysUserMapper userMapper = mock(SysUserMapper.class);
         TransactionTemplate tx = mock(TransactionTemplate.class);

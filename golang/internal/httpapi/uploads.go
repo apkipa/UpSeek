@@ -801,14 +801,14 @@ func (s *Server) uploadComplete(c *gin.Context) {
 	us.CompletedTasks = taskIDs
 	_ = s.saveUploadSession(context.WithoutCancel(ctx), us, uploadCompletedTTL)
 
+	postCtx := context.WithoutCancel(ctx)
 	if s.search != nil {
-		if err := s.search.IndexMeta(uint64(videoID), title, req.PartTitle, sourceURL, normalized,
+		if err := s.search.IndexMeta(postCtx, uint64(videoID), title, req.PartTitle, sourceURL, normalized,
 			search.Meta{CreatorID: creatorID, Platform: creatorPlatform}); err != nil {
 			slog.Error("index meta after upload complete", "video_id", videoID, "err", err)
 		}
 	}
 
-	postCtx := context.WithoutCancel(ctx)
 	s.dispatchGroup(postCtx, groupID)
 	if s.hub != nil {
 		s.hub.Publish(uint64(videoID))

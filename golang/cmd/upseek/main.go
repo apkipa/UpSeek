@@ -21,6 +21,7 @@ import (
 	"upseek/internal/extractor"
 	"upseek/internal/httpapi"
 	"upseek/internal/logging"
+	"upseek/internal/metrics"
 	"upseek/internal/objgc"
 	"upseek/internal/orchestrator"
 	"upseek/internal/progress"
@@ -142,6 +143,7 @@ func main() {
 		fail("mysql", "err", err)
 	}
 	defer func() { _ = database.Close() }()
+	metrics.RegisterDB(database.DB)
 
 	storage, err := blob.New(cfg.S3Endpoint, cfg.S3Region, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Bucket)
 	if err != nil {
@@ -180,18 +182,17 @@ func main() {
 	}
 	cancelCache()
 
-	idx, err := search.OpenIndex(cfg.BleveRoot, orchestrator.CurrentNormVersion)
-	if err != nil {
-		fail("bleve", "err", err)
-	}
+	idx := search.NewESIndex(cfg.ESURL, cfg.ESUsername, cfg.ESPassword, orchestrator.CurrentNormVersion)
 	defer func() { _ = idx.Close() }()
+	if err := idx.EnsureIndices(ctx); err != nil {
+		slog.Warn("es ensure indices failed (will retry lazily)", "err", err)
+	}
 
 	vectors := vector.New(cfg.QdrantURL, cfg.QdrantAPIKey)
-	hub := progress.NewHub()
+	hub := progress.NewHub().WithRedis(ctx, core)
 	live := tasklive.New(core)
 
-	cfgStore := db.NewSysConfig(database, 30*time.Second)
-	cfgStore.WithRedis(cache)
+	cfgStore := db.NewSysConfig(database, 30*time.Second).WithRedis(cache).WithPubSub(ctx, core)
 
 	if seeded, err := providers.SeedDefaults(ctx, cfgStore); err != nil {
 		fail("sys_config seed", "err", err)
@@ -302,6 +303,7 @@ func main() {
 	slog.Info("api listening", "addr", cfg.HTTPAddr)
 
 	<-ctx.Done()
+	hub.Close()
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {

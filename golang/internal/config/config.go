@@ -25,7 +25,7 @@ import (
 type Config struct {
 	// Role selects process responsibilities: "all" (default, Master + stateless
 	// Worker in one binary), "master" (HTTP + orchestrator + GC), or "worker"
-	// (stateless MQ/S3 compute only, zero DB/Redis/Bleve/Qdrant connections).
+	// (stateless MQ/S3 compute only, zero DB/Redis/ES/Qdrant connections).
 	Role string `koanf:"role"`
 
 	HTTPAddr           string   `koanf:"http.addr"`
@@ -49,7 +49,9 @@ type Config struct {
 
 	QdrantURL    string `koanf:"qdrant.url"`
 	QdrantAPIKey string `koanf:"qdrant.api_key"`
-	BleveRoot    string `koanf:"bleve.root"`
+	ESURL        string `koanf:"es.url"`
+	ESUsername   string `koanf:"es.username"`
+	ESPassword   string `koanf:"es.password"`
 
 	// YtDLP is the yt-dlp binary used by the YouTube extractor.
 	YtDLP string `koanf:"ytdlp"`
@@ -85,7 +87,7 @@ var knownSections = map[string]bool{
 	"redis":    true,
 	"s3":       true,
 	"qdrant":   true,
-	"bleve":    true,
+	"es":       true,
 	"ytdlp":    true,
 	"mq":       true,
 	"dispatch": true,
@@ -198,7 +200,9 @@ func defaultMap() map[string]any {
 
 		"qdrant.url":     "http://127.0.0.1:6333",
 		"qdrant.api_key": "",
-		"bleve.root":     "./data/bleve",
+		"es.url":         "http://127.0.0.1:9200",
+		"es.username":    "",
+		"es.password":    "",
 
 		"ytdlp": "yt-dlp",
 
@@ -304,6 +308,15 @@ func validate(cfg *Config) error {
 		}
 		if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
 			return fmt.Errorf("s3.public_endpoint: must be a bare scheme://host[:port] origin without path, query, fragment, or userinfo (%q)", cfg.S3PublicEndpoint)
+		}
+	}
+	cfg.ESURL = strings.TrimRight(strings.TrimSpace(cfg.ESURL), "/")
+	if cfg.Role != "worker" {
+		if cfg.ESURL == "" {
+			return fmt.Errorf("es.url must not be empty")
+		}
+		if u, err := url.Parse(cfg.ESURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("es.url: invalid http(s) URL %q", cfg.ESURL)
 		}
 	}
 	if cfg.SessionTTL <= 0 {

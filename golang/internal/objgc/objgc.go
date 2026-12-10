@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"upseek/internal/blob"
+	"upseek/internal/metrics"
 )
 
 const (
@@ -314,6 +315,7 @@ func SweepOnce(ctx context.Context, db *sql.DB, blobs *blob.Client, batchSize in
 		}
 		ok, rerr := reapOne(ctx, db, blobs, target)
 		if rerr != nil {
+			metrics.AddObjGcSwept("error", 1)
 			slog.Warn("object gc reap target failed, deferring", "target", target, "err", rerr)
 			if firstErr == nil {
 				firstErr = rerr
@@ -323,6 +325,7 @@ func SweepOnce(ctx context.Context, db *sql.DB, blobs *blob.Client, batchSize in
 		}
 		if ok {
 			deleted++
+			metrics.AddObjGcSwept("deleted", 1)
 		}
 	}
 	return deleted, firstErr
@@ -351,7 +354,7 @@ func reapOne(ctx context.Context, db *sql.DB, blobs *blob.Client, target string)
 		due      bool
 	)
 	err = tx.QueryRowContext(ctx,
-		"SELECT is_prefix <> 0, review_after <= NOW(3) FROM obj_gc_queue WHERE target = ? FOR UPDATE",
+		"SELECT is_prefix <> 0, review_after <= NOW(3) FROM obj_gc_queue WHERE target = ? FOR UPDATE SKIP LOCKED",
 		target,
 	).Scan(&isPrefix, &due)
 	if errors.Is(err, sql.ErrNoRows) || !due {

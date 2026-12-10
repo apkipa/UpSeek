@@ -383,13 +383,10 @@ if ((INFRA)); then
   printf '==> starting middleware\n'
   COMPOSE_STARTED=1
   UP_SVCS=(
-    mysql redis-core redis-cache qdrant
+    mysql redis-core redis-cache qdrant elasticsearch
     seaweedfs seaweedfs-admin seaweedfs-worker
     rmqnamesrv rmqbroker rmqproxy
   )
-  if [[ "$BACKEND" == "java" ]]; then
-    UP_SVCS+=(elasticsearch)
-  fi
   if ! init_up_to_date s3-init seaweedfs "$ROOT/deploy/seaweedfs/lifecycle.json" "$ROOT/deploy/seaweedfs/cors.json"; then
     UP_SVCS+=(s3-init)
   fi
@@ -404,10 +401,8 @@ if ((INFRA)); then
   wait_port 6380 redis-core || die "redis-core 未就绪"
   wait_port 6381 redis-cache || die "redis-cache 未就绪"
   wait_port 6333 qdrant || die "qdrant 未就绪"
-  if [[ "$BACKEND" == "java" ]]; then
-    wait_healthy elasticsearch || die "elasticsearch 未就绪"
-    wait_port 9200 elasticsearch || die "elasticsearch 端口未就绪"
-  fi
+  wait_healthy elasticsearch || die "elasticsearch 未就绪"
+  wait_port 9200 elasticsearch || die "elasticsearch 端口未就绪"
   wait_healthy seaweedfs || die "seaweedfs 未就绪"
   wait_port 8333 seaweedfs || die "seaweedfs 端口未就绪"
   ensure_init s3-init seaweedfs 180 "$ROOT/deploy/seaweedfs/lifecycle.json" "$ROOT/deploy/seaweedfs/cors.json" || die "s3-init 失败"

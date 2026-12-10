@@ -7,19 +7,19 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/blevesearch/bleve/v2"
 	"github.com/redis/go-redis/v9"
 
 	"upseek/internal/blob"
 	"upseek/internal/subtitle"
 )
 
-// IndexSubtitles synchronizes one video's CC and ASR n-gram documents in Bleve
-// from its immutable S3 subtitle keys and stamps norm_version when at least one
-// track has a settled verdict (DESIGN_v2 §3.2, §4.2.3).
+// IndexSubtitles synchronizes one video's CC and ASR n-gram documents in
+// Elasticsearch from its immutable S3 subtitle keys, stamps norm_version when
+// at least one track has a settled verdict, and runs a post-write MySQL
+// existence check to prevent concurrent delete resurrection (DESIGN_v2 §3.2, §6.2).
 func IndexSubtitles(
 	ctx context.Context,
-	idx bleve.Index,
+	idx IndexStore,
 	database *sql.DB,
 	bl *blob.Client,
 	_ *redis.Client,
@@ -46,6 +46,7 @@ func IndexSubtitles(
 		videoID,
 	).Scan(&creatorID, &platform, &pubTS, &ccStatus, &ccKey, &asrStatus, &asrKey)
 	if errors.Is(err, sql.ErrNoRows) {
+		_ = idx.DeleteSubtitleDocs(ctx, videoID)
 		return nil
 	}
 	if err != nil {
@@ -89,8 +90,8 @@ func IndexSubtitles(
 	}
 
 	meta := Meta{CreatorID: creatorID, Platform: platform, PubTS: pubTS}
-	if err := BatchUpdate(idx, videoID, docs, removeTracks, meta); err != nil {
-		return fmt.Errorf("IndexSubtitles bleve %d: %w", videoID, err)
+	if err := idx.BatchUpdateSubtitles(ctx, videoID, docs, removeTracks, meta); err != nil {
+		return fmt.Errorf("IndexSubtitles es %d: %w", videoID, err)
 	}
 
 	if ccStatus == "READY" || asrStatus == "READY" || (ccStatus != "PENDING" && asrStatus != "PENDING") {
@@ -101,6 +102,11 @@ func IndexSubtitles(
 			return fmt.Errorf("IndexSubtitles stamp %d: %w", videoID, err)
 		}
 	}
+
+	// Guard against concurrent delete resurrection (DESIGN_v2 §6.2).
+	if !videoExists(ctx, database, videoID) {
+		_ = idx.DeleteVideo(ctx, videoID)
+	}
 	return nil
 }
 
@@ -109,16 +115,18 @@ func (s *Service) IndexVideoSubtitles(ctx context.Context, videoID uint64, normV
 	return IndexSubtitles(ctx, s.idx, s.db.DB, s.blob, s.cache, videoID, normVersion)
 }
 
-// SyncSubtitles quietly repairs subtitle Bleve documents at Master startup when
-// CurrentNormVersion advances or the local Bleve directory was wiped, without
+// SyncSubtitles quietly repairs subtitle Elasticsearch documents at Master
+// startup when CurrentNormVersion advances or the ES index is empty, without
 // creating synthetic video_task rows (DESIGN_v2 §4.2.3).
 func (s *Service) SyncSubtitles(ctx context.Context, normVersion int) (int, error) {
-	tracksQuery := bleve.NewDisjunctionQuery(termQuery("track", "asr"), termQuery("track", "cc"))
-	res, err := s.idx.SearchInContext(ctx, bleve.NewSearchRequestOptions(tracksQuery, 0, 0, false))
+	if s.idx == nil {
+		return 0, nil
+	}
+	count, err := s.idx.SubtitleCount(ctx)
 	if err != nil {
 		return 0, err
 	}
-	forceAll := res.Total == 0
+	forceAll := count == 0
 
 	sqlText := "SELECT id FROM video_item WHERE (cc_status != 'PENDING' OR asr_status != 'PENDING')"
 	var args []any

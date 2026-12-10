@@ -3,18 +3,17 @@ package search
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"github.com/blevesearch/bleve/v2"
-	"github.com/blevesearch/bleve/v2/search/query"
-	index "github.com/blevesearch/bleve_index_api"
 	"github.com/redis/go-redis/v9"
 
 	"upseek/internal/blob"
@@ -83,7 +82,7 @@ type Result struct {
 }
 
 type Service struct {
-	idx        bleve.Index
+	idx        IndexStore
 	db         *db.DB
 	blob       *blob.Client
 	cache      *redis.Client
@@ -91,7 +90,7 @@ type Service struct {
 	extractors *extractor.Registry
 }
 
-func NewService(idx bleve.Index, database *db.DB, bl *blob.Client, cache *redis.Client, cfg *db.SysConfig, extractors *extractor.Registry) *Service {
+func NewService(idx IndexStore, database *db.DB, bl *blob.Client, cache *redis.Client, cfg *db.SysConfig, extractors *extractor.Registry) *Service {
 	return &Service{
 		idx:        idx,
 		db:         database,
@@ -100,6 +99,14 @@ func NewService(idx bleve.Index, database *db.DB, bl *blob.Client, cache *redis.
 		cfg:        cfg,
 		extractors: extractors,
 	}
+}
+
+// Ping verifies underlying Elasticsearch cluster health for /readyz.
+func (s *Service) Ping(ctx context.Context) error {
+	if s.idx == nil {
+		return nil
+	}
+	return s.idx.Ping(ctx)
 }
 
 // candidateDocs reads search.subtitle.candidates on each query so the BM25
@@ -250,67 +257,8 @@ func (s *Service) cacheKey(ctx context.Context, terms []string, f Filters) strin
 	)
 }
 
-// filterQuery turns the API filters into Bleve conjuncts so recall is not
-// limited by post-filtering (§6.2 fields).
-func filterQuery(f Filters) query.Query {
-	var parts []query.Query
-	if f.Track != "" {
-		q := bleve.NewTermQuery(f.Track)
-		q.SetField("track")
-		parts = append(parts, q)
-	}
-	if f.Platform != "" {
-		q := bleve.NewTermQuery(f.Platform)
-		q.SetField("platform")
-		parts = append(parts, q)
-	}
-	if f.CreatorID != nil {
-		parts = append(parts, numericRangeQuery("creator_id", float64(*f.CreatorID), float64(*f.CreatorID)))
-	}
-	if f.FromUnix != nil || f.ToUnix != nil {
-		min, max := math.Inf(-1), math.Inf(1)
-		if f.FromUnix != nil {
-			min = float64(*f.FromUnix)
-		}
-		if f.ToUnix != nil {
-			max = float64(*f.ToUnix)
-		}
-		parts = append(parts, numericRangeQuery("pub_ts", min, max))
-	}
-	if len(parts) == 0 {
-		return nil
-	}
-	if len(parts) == 1 {
-		return parts[0]
-	}
-	return bleve.NewConjunctionQuery(parts...)
-}
-
-func numericRangeQuery(field string, min, max float64) query.Query {
-	inc := true
-	q := bleve.NewNumericRangeInclusiveQuery(&min, &max, &inc, &inc)
-	q.SetField(field)
-	return q
-}
-
 // compute runs the subtitle pipeline: recall, per-document scoring, anchor
 // restoration and video-level grouping.
-// recallVideo resolves the two track documents by id instead of running the
-// disjunction (§5.1 step 3.1).
-func (s *Service) recallVideo(_ context.Context, videoID uint64, track string) []string {
-	var ids []string
-	for _, t := range []string{"cc", "asr"} {
-		if track != "" && track != t {
-			continue
-		}
-		id := fmt.Sprintf("%d:%s", videoID, t)
-		if doc, err := s.idx.Document(id); err == nil && doc != nil {
-			ids = append(ids, id)
-		}
-	}
-	return ids
-}
-
 func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]subtitleGroup, error) {
 	ids, err := s.recall(ctx, terms, s.candidateDocs(ctx), f)
 	if err != nil {
@@ -357,12 +305,7 @@ func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]sub
 		return nil, err
 	}
 
-	reader, err := s.newReader()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = reader.Close() }()
-	idf := s.idfFunc(ctx, reader)
+	idf := s.buildIDF(ctx, terms)
 
 	// §5.1 scores lightweight NormSeq strings first via a single Redis MGet on
 	// immutable S3 subtitle keys, keeps only Top-M hits, and lazily loads
@@ -451,39 +394,35 @@ func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]sub
 	return groups, nil
 }
 
-// RemoveVideo drops both subtitle track documents and the metadata document
-// from Bleve. Redis subtitle caches are content-addressed by (NormVersion, SHA-256)
-// and therefore never go stale.
-func (s *Service) RemoveVideo(_ context.Context, videoID uint64) error {
-	for _, track := range []string{"cc", "asr", MetaTrack} {
-		if err := Remove(s.idx, videoID, track); err != nil {
-			return fmt.Errorf("RemoveVideo: %w", err)
-		}
+// RemoveVideo drops the metadata document and both subtitle track documents
+// across both Elasticsearch indices in one _bulk round-trip. Redis subtitle
+// caches are keyed by immutable (NormVersion, sub_key) and never go stale.
+func (s *Service) RemoveVideo(ctx context.Context, videoID uint64) error {
+	if s.idx == nil {
+		return nil
+	}
+	if err := s.idx.DeleteVideo(ctx, videoID); err != nil {
+		return fmt.Errorf("RemoveVideo: %w", err)
 	}
 	return nil
 }
 
-// termQuery builds an exact term lookup on one keyword field.
-func termQuery(field, value string) query.Query {
-	q := bleve.NewTermQuery(value)
-	q.SetField(field)
-	return q
-}
+// maxMetaIDs bounds one meta recall (matching Java EsIndexService.MAX_META_IDS
+// and the Elasticsearch max_result_window setting).
+const maxMetaIDs = 10000
 
-// maxMetaIDs bounds one meta recall. A broader query returns a truncated set
-// rather than failing; the alternative is scanning video_item, which is what
-// the index exists to avoid.
-const (
-	maxMetaIDs      = 20000
-	metaSchemaDocID = "_schema:meta_v4"
-)
-
-// IndexMeta writes the recall-only document for one video, covering title,
-// partTitle, tags, and offline platform ID tokens (e.g. BV?p=N, BV/av on
-// Bilibili, 11-char video_id on YouTube; falling back to sourceURL only when
-// no extractor tokens exist so domain boilerplate never causes false matches).
-func (s *Service) IndexMeta(videoID uint64, title, partTitle, sourceURL string, tags []string, m Meta) error {
-	tokens := s.extractors.SearchTokens(sourceURL)
+// IndexMeta writes the static recall document for one video, covering title,
+// partTitle, tags, and offline platform ID tokens (falling back to sourceURL
+// only when no extractor tokens exist), followed by a post-write MySQL
+// existence check to prevent concurrent delete resurrection (DESIGN_v2 §6.2).
+func (s *Service) IndexMeta(ctx context.Context, videoID uint64, title, partTitle, sourceURL string, tags []string, m Meta) error {
+	if s.idx == nil {
+		return nil
+	}
+	var tokens []string
+	if s.extractors != nil {
+		tokens = s.extractors.SearchTokens(sourceURL)
+	}
 	parts := make([]string, 0, 3+len(tags)+len(tokens))
 	seen := make(map[string]struct{}, 3+len(tags)+len(tokens))
 	add := func(raw string) {
@@ -509,7 +448,13 @@ func (s *Service) IndexMeta(videoID uint64, title, partTitle, sourceURL string, 
 	} else {
 		add(sourceURL)
 	}
-	return UpsertMeta(s.idx, videoID, parts, m)
+	if err := s.idx.UpsertMeta(ctx, videoID, parts, m); err != nil {
+		return err
+	}
+	if s.db != nil && !videoExists(ctx, s.db.DB, videoID) {
+		_ = s.idx.DeleteVideo(ctx, videoID)
+	}
+	return nil
 }
 
 // SplitMetaTerms splits a catalog search query into normalized terms for
@@ -552,73 +497,35 @@ func (s *Service) RecallMeta(ctx context.Context, terms []string) ([]uint64, err
 	return s.RecallMetaFiltered(ctx, terms, Filters{})
 }
 
-// RecallMetaFiltered pushes creator/platform/date filters directly into Bleve
-// alongside the phrase n-gram conjunction on {id}:meta documents.
+// RecallMetaFiltered pushes creator/platform/date filters directly into
+// Elasticsearch alongside match_phrase n-gram conjunction on upseek_video_meta_v{N}.
 func (s *Service) RecallMetaFiltered(ctx context.Context, terms []string, f Filters) ([]uint64, error) {
-	clause := make([]query.Query, 0, len(terms)+2)
-	for _, t := range terms {
-		r := []rune(t)
-		switch {
-		case len(r) == 0:
-			continue
-		case len(r) == 1:
-			q := bleve.NewTermQuery(string(r))
-			q.SetField("g1")
-			clause = append(clause, q)
-		case len(r) == 2:
-			clause = append(clause, bleve.NewPhraseQuery([]string{string(r)}, "mg2"))
-		default:
-			grams := make([]string, 0, len(r)-2)
-			for i := 0; i+3 <= len(r); i++ {
-				grams = append(grams, string(r[i:i+3]))
-			}
-			clause = append(clause, bleve.NewPhraseQuery(grams, "mg3"))
-		}
-	}
-	if len(clause) == 0 {
+	if s.idx == nil || len(terms) == 0 {
 		return nil, nil
 	}
-	clause = append(clause, termQuery("track", MetaTrack))
-	var fNoTrack = f
+	fNoTrack := f
 	fNoTrack.Track = ""
-	if m := filterQuery(fNoTrack); m != nil {
-		clause = append(clause, m)
-	}
-	req := bleve.NewSearchRequestOptions(bleve.NewConjunctionQuery(clause...), maxMetaIDs, 0, false)
-	req.Score = "none"
-	res, err := s.idx.SearchInContext(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]uint64, 0, len(res.Hits))
-	for _, h := range res.Hits {
-		parts := strings.SplitN(h.ID, ":", 2)
-		if len(parts) != 2 || parts[1] != MetaTrack {
-			continue
-		}
-		var id uint64
-		if _, err := fmt.Sscanf(parts[0], "%d", &id); err == nil {
-			out = append(out, id)
-		}
-	}
-	return out, nil
+	return s.idx.RecallMeta(ctx, terms, maxMetaIDs, fNoTrack)
 }
 
-// SyncMeta repairs the meta documents when their count drifts from video_item:
-// fresh index, restored backup, or an ingest whose index write failed. The
-// subtitle rebuild only covers rows that have transcript tracks, so items
-// without subtitles would otherwise stay unsearchable.
+// SyncMeta repairs upseek_video_meta_v{N} when its count drifts from video_item
+// and purges any ghost ES meta documents deleted while ES was unreachable.
 func (s *Service) SyncMeta(ctx context.Context) (int, error) {
-	var rows int
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM video_item").Scan(&rows); err != nil {
+	if s.idx == nil {
+		return 0, nil
+	}
+	if err := s.idx.EnsureIndices(ctx); err != nil {
 		return 0, err
 	}
-	res, err := s.idx.SearchInContext(ctx, bleve.NewSearchRequestOptions(termQuery("track", MetaTrack), 0, 0, false))
+	var dbCount int64
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM video_item").Scan(&dbCount); err != nil {
+		return 0, err
+	}
+	esCount, err := s.idx.MetaCount(ctx)
 	if err != nil {
 		return 0, err
 	}
-	marker, merr := s.idx.Document(metaSchemaDocID)
-	if merr == nil && marker != nil && int(res.Total) == rows {
+	if dbCount == esCount {
 		return 0, nil
 	}
 	rs, err := s.db.QueryContext(ctx,
@@ -629,6 +536,7 @@ func (s *Service) SyncMeta(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	defer func() { _ = rs.Close() }()
+	dbIDs := make(map[uint64]struct{})
 	n := 0
 	for rs.Next() {
 		var (
@@ -644,11 +552,12 @@ func (s *Service) SyncMeta(ctx context.Context) (int, error) {
 		if err := rs.Scan(&id, &title, &partTitle, &sourceURL, &tagsJSON, &creatorID, &platform, &pubTS); err != nil {
 			return n, err
 		}
+		dbIDs[id] = struct{}{}
 		var tags []string
 		if len(tagsJSON) > 0 {
 			_ = json.Unmarshal(tagsJSON, &tags)
 		}
-		if err := s.IndexMeta(id, title, partTitle, sourceURL, tags, Meta{CreatorID: creatorID, Platform: platform, PubTS: pubTS}); err != nil {
+		if err := s.IndexMeta(ctx, id, title, partTitle, sourceURL, tags, Meta{CreatorID: creatorID, Platform: platform, PubTS: pubTS}); err != nil {
 			return n, err
 		}
 		n++
@@ -656,119 +565,26 @@ func (s *Service) SyncMeta(ctx context.Context) (int, error) {
 	if err := rs.Err(); err != nil {
 		return n, err
 	}
-	if err := s.idx.Index(metaSchemaDocID, map[string]any{"track": "_schema"}); err != nil {
-		return n, err
+	if existingIDs, lerr := s.idx.ListMetaIDs(ctx, maxMetaIDs); lerr == nil {
+		for _, rawID := range existingIDs {
+			esID, perr := strconv.ParseUint(rawID, 10, 64)
+			if perr != nil {
+				_ = s.idx.DeleteMetaID(ctx, rawID)
+				continue
+			}
+			if _, ok := dbIDs[esID]; !ok {
+				_ = s.idx.DeleteVideo(ctx, esID)
+			}
+		}
 	}
 	return n, nil
 }
 
-func buildSubtitleTermQuery(t string) query.Query {
-	r := []rune(t)
-	switch len(r) {
-	case 0:
-		return nil
-	case 1:
-		q := bleve.NewTermQuery(string(r))
-		q.SetField("g1")
-		q.SetBoost(1.0)
-		return q
-	case 2:
-		q := bleve.NewTermQuery(string(r))
-		q.SetField("g2")
-		q.SetBoost(2.0)
-		return q
-	default:
-		// Per-term normalized clauses: high-boost g3 conjunction + low-boost g2
-		// disjunction fallback, keeping total boost O(1) across short and long terms.
-		g3Seen := make(map[string]struct{}, len(r)-2)
-		g3List := make([]string, 0, len(r)-2)
-		for i := 0; i+3 <= len(r); i++ {
-			g := string(r[i : i+3])
-			if _, dup := g3Seen[g]; !dup {
-				g3Seen[g] = struct{}{}
-				g3List = append(g3List, g)
-			}
-		}
-		g3Boost := 2.5 / float64(len(g3List))
-		g3Qs := make([]query.Query, 0, len(g3List))
-		for _, g := range g3List {
-			q := bleve.NewTermQuery(g)
-			q.SetField("g3")
-			q.SetBoost(g3Boost)
-			g3Qs = append(g3Qs, q)
-		}
-		var fullQ query.Query
-		if len(g3Qs) == 1 {
-			fullQ = g3Qs[0]
-		} else {
-			fullQ = bleve.NewConjunctionQuery(g3Qs...)
-		}
-
-		g2Seen := make(map[string]struct{}, len(r)-1)
-		g2List := make([]string, 0, len(r)-1)
-		for i := 0; i+2 <= len(r); i++ {
-			g := string(r[i : i+2])
-			if _, dup := g2Seen[g]; !dup {
-				g2Seen[g] = struct{}{}
-				g2List = append(g2List, g)
-			}
-		}
-		g2Boost := 1.0 / float64(len(g2List))
-		g2Qs := make([]query.Query, 0, len(g2List))
-		for _, g := range g2List {
-			q := bleve.NewTermQuery(g)
-			q.SetField("g2")
-			q.SetBoost(g2Boost)
-			g2Qs = append(g2Qs, q)
-		}
-		return bleve.NewDisjunctionQuery(fullQ, bleve.NewDisjunctionQuery(g2Qs...))
-	}
-}
-
 func (s *Service) recall(ctx context.Context, terms []string, limit int, f Filters) ([]string, error) {
-	if f.VideoItemID != nil {
-		return s.recallVideo(ctx, *f.VideoItemID, f.Track), nil
-	}
-	seenTerms := make(map[string]struct{}, len(terms))
-	termClauses := make([]query.Query, 0, len(terms))
-	for _, t := range terms {
-		if _, dup := seenTerms[t]; dup {
-			continue
-		}
-		seenTerms[t] = struct{}{}
-		if q := buildSubtitleTermQuery(t); q != nil {
-			termClauses = append(termClauses, q)
-		}
-	}
-	if len(termClauses) == 0 {
+	if s.idx == nil {
 		return nil, nil
 	}
-
-	var textQ query.Query
-	if len(termClauses) == 1 {
-		textQ = termClauses[0]
-	} else {
-		textQ = bleve.NewDisjunctionQuery(termClauses...)
-	}
-
-	// The track restriction is part of the query, not a post-filter: meta
-	// documents carry title text under the same n-gram fields, and a hit there
-	// would be scored against a transcript it does not belong to.
-	tracks := bleve.NewDisjunctionQuery(termQuery("track", "asr"), termQuery("track", "cc"))
-	final := query.Query(bleve.NewConjunctionQuery(textQ, tracks))
-	if m := filterQuery(f); m != nil {
-		final = bleve.NewConjunctionQuery(final, m)
-	}
-	req := bleve.NewSearchRequestOptions(final, limit, 0, false)
-	res, err := s.idx.SearchInContext(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]string, 0, len(res.Hits))
-	for _, h := range res.Hits {
-		out = append(out, h.ID)
-	}
-	return out, nil
+	return s.idx.RecallSubtitles(ctx, terms, limit, f)
 }
 
 // loadVideos applies the request filters in SQL, then hands the ids to the
@@ -777,44 +593,20 @@ func (s *Service) loadVideos(ctx context.Context, ids []uint64, f Filters) (map[
 	return loadVideoRows(ctx, s.db, ids, &f)
 }
 
-func (s *Service) newReader() (index.IndexReader, error) {
-	adv, err := s.idx.Advanced()
-	if err != nil {
-		return nil, err
-	}
-	return adv.Reader()
-}
-
-func (s *Service) idfFunc(ctx context.Context, reader index.IndexReader) IDFFunc {
-	if reader == nil {
+func (s *Service) buildIDF(ctx context.Context, terms []string) IDFFunc {
+	if s.idx == nil {
 		return func(string, int) float64 { return 1 }
 	}
-	total, _ := reader.DocCount()
-	fields := [...]string{"", "g1", "g2", "g3"}
-	type key struct {
-		term string
-		n    int
+	return s.idx.BuildIDF(ctx, terms)
+}
+
+func videoExists(ctx context.Context, database *sql.DB, videoID uint64) bool {
+	if database == nil {
+		return true
 	}
-	memo := make(map[key]float64, 64)
-	return func(term string, n int) float64 {
-		if n < 1 || n > 3 {
-			return 0
-		}
-		k := key{term: term, n: n}
-		if v, ok := memo[k]; ok {
-			return v
-		}
-		var df uint64
-		if tfr, err := reader.TermFieldReader(ctx, []byte(term), fields[n], false, false, false); err == nil {
-			df = tfr.Count()
-			_ = tfr.Close()
-		}
-		// Add +1 to total so an empty Bleve index (total=0, e.g. creators exist
-		// before any video finishes indexing) still yields a positive ln(2) weight.
-		v := math.Log(1 + float64(total+1)/(float64(df)+1))
-		memo[k] = v
-		return v
-	}
+	var one int
+	err := database.QueryRowContext(ctx, "SELECT 1 FROM video_item WHERE id = ?", videoID).Scan(&one)
+	return !errors.Is(err, sql.ErrNoRows)
 }
 
 type readyTrack struct {

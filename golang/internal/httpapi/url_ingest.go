@@ -243,18 +243,18 @@ func (s *Server) ingestSingleURL(ctx context.Context, userID uint64, rawURL, raw
 		return nil, http.StatusInternalServerError, "db_error", "", 0
 	}
 
+	postCtx := context.WithoutCancel(ctx)
 	var pubTS int64
 	if meta.PubTime != nil {
 		pubTS = meta.PubTime.Unix()
 	}
 	if s.search != nil {
-		if err := s.search.IndexMeta(uint64(videoID), title, meta.PartTitle, canonicalURL, normalized,
+		if err := s.search.IndexMeta(postCtx, uint64(videoID), title, meta.PartTitle, canonicalURL, normalized,
 			search.Meta{CreatorID: creatorID, Platform: ids.Platform, PubTS: pubTS}); err != nil {
 			slog.Error("index meta after url ingest", "video_id", videoID, "err", err)
 		}
 	}
 
-	postCtx := context.WithoutCancel(ctx)
 	s.dispatchGroup(postCtx, groupID)
 	if s.hub != nil {
 		s.hub.Publish(uint64(videoID))

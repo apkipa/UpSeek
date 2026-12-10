@@ -12,7 +12,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/blevesearch/bleve/v2"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
@@ -21,6 +20,7 @@ import (
 	"upseek/internal/db"
 	"upseek/internal/extractor"
 	"upseek/internal/media"
+	"upseek/internal/metrics"
 	"upseek/internal/objgc"
 	"upseek/internal/progress"
 	"upseek/internal/providers"
@@ -33,11 +33,11 @@ import (
 )
 
 // CurrentNormVersion is the subtitle normalization rule version; bumping it
-// triggers an inline/startup Bleve subtitle re-sync.
+// triggers an inline/startup Elasticsearch subtitle re-sync.
 const CurrentNormVersion = search.CurrentNormVersion
 
 // Service is the Master orchestrator: it owns MySQL state transitions, direct
-// S3 asset key allocation + obj_gc_queue lifecycle, inline Bleve subtitle
+// S3 asset key allocation + obj_gc_queue lifecycle, inline Elasticsearch subtitle
 // indexing, Qdrant point commits, and downstream DAG dispatch (DESIGN_v2 §2.1,
 // §3.1, §3.4).
 type Service struct {
@@ -45,7 +45,7 @@ type Service struct {
 	blob    *blob.Client
 	pub     queue.Publisher
 	cache   *redis.Client
-	idx     bleve.Index
+	idx     search.IndexStore
 	vectors *vector.Client
 	cfg     *db.SysConfig
 	hub     *progress.Hub
@@ -68,7 +68,7 @@ func (s *Service) WithDocCache(c *redis.Client) *Service {
 	return s
 }
 
-func (s *Service) WithSearchIndex(idx bleve.Index) *Service {
+func (s *Service) WithSearchIndex(idx search.IndexStore) *Service {
 	s.idx = idx
 	return s
 }
@@ -350,6 +350,7 @@ func (s *Service) Close(ctx context.Context, dm queue.DoneMessage) error {
 			_ = objgc.Expedite(ctx, s.db, dm.Result.WrittenKeys()...)
 			s.cleanupTaskTmp(ctx, dm.TaskID, dm.DispatchGen)
 			s.writeStopTombstone(ctx, dm.TaskID, dm.DispatchGen)
+			metrics.IncTaskClosed(taskTypeOrUnknown(row, dm.TaskType), "rejected")
 			return nil
 		}
 		if row == nil || row.Status != tasks.StatusDone {
@@ -360,9 +361,12 @@ func (s *Service) Close(ctx context.Context, dm queue.DoneMessage) error {
 			s.writeStopTombstone(ctx, dm.TaskID, dm.DispatchGen)
 		}
 		if settled && row != nil {
+			metrics.IncTaskClosed(row.Type, "failed")
 			s.live.Set(ctx, row.ID, 0, "失败："+trimLive(dm.Error))
 			s.live.Log(ctx, row.GroupID, row.ID, row.Type, "error", "任务失败："+trimLive(dm.Error))
 			s.notify(row.VideoItemID)
+		} else {
+			metrics.IncTaskClosed(taskTypeOrUnknown(row, dm.TaskType), "rejected")
 		}
 		return nil
 	}
@@ -384,6 +388,7 @@ func (s *Service) Close(ctx context.Context, dm queue.DoneMessage) error {
 		if preRow != nil && preRow.Status == tasks.StatusCancelled && !isStaleGen(preRow, dm.DispatchGen) {
 			s.live.Set(ctx, preRow.ID, 0, "已取消")
 		}
+		metrics.IncTaskClosed(taskTypeOrUnknown(preRow, dm.TaskType), "rejected")
 		return nil
 	}
 
@@ -393,6 +398,7 @@ func (s *Service) Close(ctx context.Context, dm queue.DoneMessage) error {
 			_ = objgc.Expedite(ctx, s.db, stale...)
 			s.cleanupTaskTmp(ctx, dm.TaskID, dm.DispatchGen)
 			s.writeStopTombstone(ctx, dm.TaskID, dm.DispatchGen)
+			metrics.IncTaskClosed(preRow.Type, "rejected")
 			return nil
 		}
 	}
@@ -426,6 +432,7 @@ func (s *Service) Close(ctx context.Context, dm queue.DoneMessage) error {
 		if row == nil || tasks.IsTerminal(row.Status) || isStaleGen(row, dm.DispatchGen) {
 			s.writeStopTombstone(ctx, dm.TaskID, dm.DispatchGen)
 		}
+		metrics.IncTaskClosed(taskTypeOrUnknown(row, dm.TaskType), "rejected")
 		return nil
 	}
 
@@ -436,6 +443,7 @@ func (s *Service) Close(ctx context.Context, dm queue.DoneMessage) error {
 			_ = objgc.Expedite(ctx, s.db, stale...)
 			s.cleanupTaskTmp(ctx, dm.TaskID, dm.DispatchGen)
 			s.writeStopTombstone(ctx, dm.TaskID, dm.DispatchGen)
+			metrics.IncTaskClosed(taskTypeOrUnknown(row, dm.TaskType), "rejected")
 			return nil
 		}
 	}
@@ -464,6 +472,7 @@ func (s *Service) Close(ctx context.Context, dm queue.DoneMessage) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("Close: %w", err)
 	}
+	metrics.IncTaskClosed(row.Type, "done")
 
 	if staleVisualSpace != "" && s.vectors != nil {
 		if derr := s.vectors.DeleteByFilter(ctx, "visual_frames_"+staleVisualSpace, vector.Filter{
@@ -489,6 +498,16 @@ func (s *Service) Close(ctx context.Context, dm queue.DoneMessage) error {
 		s.DispatchTask(ctx, id)
 	}
 	return nil
+}
+
+func taskTypeOrUnknown(row *tasks.Row, fallback string) string {
+	if row != nil && row.Type != "" {
+		return row.Type
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return "UNKNOWN"
 }
 
 func checkAssetPrefix(key, prefix, field string) (string, error) {

@@ -55,6 +55,9 @@ func TestLoadDefaultsWithoutConfigFile(t *testing.T) {
 	if cfg.MQEndpoint != "" || cfg.InProcessDispatch {
 		t.Fatalf("queue defaults changed: endpoint=%q inprocess=%v", cfg.MQEndpoint, cfg.InProcessDispatch)
 	}
+	if cfg.ESURL != "http://127.0.0.1:9200" || cfg.ESUsername != "" || cfg.ESPassword != "" {
+		t.Fatalf("es defaults = (%q, %q, %q)", cfg.ESURL, cfg.ESUsername, cfg.ESPassword)
+	}
 }
 
 func TestLoadDefaultConfigPathAndEnvPrecedence(t *testing.T) {

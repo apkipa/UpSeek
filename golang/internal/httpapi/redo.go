@@ -17,7 +17,7 @@ import (
 
 // redoScopes are the static async compute closures of DESIGN_v2 §3.4.
 // "media" branches by ingest_mode via redoMediaScope; "index" runs synchronously
-// via Bleve IndexVideoSubtitles without creating an async video_task row.
+// via Elasticsearch IndexVideoSubtitles without creating an async video_task row.
 var redoScopes = map[string][]string{
 	"visual":  {tasks.TypeVisual},
 	"asr":     {tasks.TypeASR},
