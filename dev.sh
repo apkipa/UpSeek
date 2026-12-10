@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# UpSeek 本地一键启动：compose 中间件 -> ASR/视觉推理 + Vite -> Go 后端。
+# UpSeek 本地一键启动：compose 中间件 -> ASR/视觉推理 + Vite -> 后端（默认 Java 控制面 + Go Worker，--backend=go 切回 Go 单体）。
 # Ctrl+C 按启动的逆序停止；默认连 compose 中间件一起 stop（--keep-infra 可保留）。
 set -Eeuo pipefail
 
@@ -15,22 +15,24 @@ INFRA=1
 INFERENCE=1
 FRONTEND=1
 RELOAD=1
+BACKEND="${UPSEEK_BACKEND:-java}"
 AIR_BIN=""
 
 usage() {
   cat <<'EOF'
 Usage: ./dev.sh [options]
 
-启动顺序：compose 中间件 -> ASR/视觉推理 + Vite -> Go 后端。
+启动顺序：compose 中间件 -> ASR/视觉推理 + Vite -> 后端（默认 Java 控制面 + Go Worker，可选 Go 单体）。
 Ctrl+C 停止所有应用进程；默认随后执行 docker compose stop。
 
 Options:
-  --no-infra       中间件已在运行：跳过 compose 的启动与停止
-  --no-inference   跳过 ASR/视觉推理（只调 UI 或无 GPU 时）
-  --no-frontend    不启动 Vite
-  --no-reload      Go 后端改回「构建一次再运行」（默认用 air 热重载）
-  --keep-infra     Ctrl+C 时保留 compose 中间件
-  -h, --help       显示本帮助
+  --backend=java|go 选择控制面实现（默认 java；也可设 UPSEEK_BACKEND=go）
+  --no-infra        中间件已在运行：跳过 compose 的启动与停止
+  --no-inference    跳过 ASR/视觉推理（只调 UI 或无 GPU 时）
+  --no-frontend     不启动 Vite
+  --no-reload       Go 后端改回「构建一次再运行」（默认用 air 热重载；仅 --backend=go）
+  --keep-infra      Ctrl+C 时保留 compose 中间件
+  -h, --help        显示本帮助
 EOF
 }
 
@@ -315,6 +317,12 @@ wait_http() {
 
 while (($#)); do
   case "$1" in
+    --backend=*) BACKEND="${1#--backend=}" ;;
+    --backend)
+      shift
+      (($#)) || die "--backend 需要参数：go 或 java"
+      BACKEND="$1"
+      ;;
     --no-infra) INFRA=0 ;;
     --no-inference) INFERENCE=0 ;;
     --no-frontend) FRONTEND=0 ;;
@@ -327,6 +335,11 @@ while (($#)); do
   shift
 done
 
+case "$BACKEND" in
+  go|java) ;;
+  *) die "未知 --backend=$BACKEND（仅支持 go 或 java）" ;;
+esac
+
 if ((!INFRA && KEEP_INFRA)); then
   die "--keep-infra 只在启动 compose 时有意义"
 fi
@@ -334,7 +347,9 @@ fi
 command -v curl >/dev/null || die "缺少 curl"
 command -v pgrep >/dev/null || die "缺少 pgrep（procps）"
 command -v go >/dev/null || die "缺少 go"
-if ((RELOAD)); then
+if [[ "$BACKEND" == "java" ]]; then
+  command -v java >/dev/null || die "缺少 java（需 JDK 21+）"
+elif ((RELOAD)); then
   if command -v air >/dev/null; then
     AIR_BIN="$(command -v air)"
   elif [[ -x "$HOME/go/bin/air" ]]; then
@@ -357,6 +372,7 @@ if ((FRONTEND)); then
 fi
 
 check_port_free 8090 backend
+[[ "$BACKEND" == "java" ]] && check_port_free 8103 worker-rpc
 ((INFERENCE)) && check_port_free 8101 ASR
 ((INFERENCE)) && check_port_free 8102 visual
 ((FRONTEND)) && check_port_free 5173 frontend
@@ -371,6 +387,9 @@ if ((INFRA)); then
     seaweedfs seaweedfs-admin seaweedfs-worker
     rmqnamesrv rmqbroker rmqproxy
   )
+  if [[ "$BACKEND" == "java" ]]; then
+    UP_SVCS+=(elasticsearch)
+  fi
   if ! init_up_to_date s3-init seaweedfs "$ROOT/deploy/seaweedfs/lifecycle.json" "$ROOT/deploy/seaweedfs/cors.json"; then
     UP_SVCS+=(s3-init)
   fi
@@ -385,6 +404,10 @@ if ((INFRA)); then
   wait_port 6380 redis-core || die "redis-core 未就绪"
   wait_port 6381 redis-cache || die "redis-cache 未就绪"
   wait_port 6333 qdrant || die "qdrant 未就绪"
+  if [[ "$BACKEND" == "java" ]]; then
+    wait_healthy elasticsearch || die "elasticsearch 未就绪"
+    wait_port 9200 elasticsearch || die "elasticsearch 端口未就绪"
+  fi
   wait_healthy seaweedfs || die "seaweedfs 未就绪"
   wait_port 8333 seaweedfs || die "seaweedfs 端口未就绪"
   ensure_init s3-init seaweedfs 180 "$ROOT/deploy/seaweedfs/lifecycle.json" "$ROOT/deploy/seaweedfs/cors.json" || die "s3-init 失败"
@@ -433,24 +456,50 @@ if ((FRONTEND)); then
   wait_http frontend http://127.0.0.1:5173/ "$frontend_pid" 120 || die "前端未就绪"
 fi
 
-# 第三阶段：启动 Go 后端。
+# 第三阶段：启动后端。
 rm -f "$ROOT/golang/build-errors.log"
-if ((RELOAD)); then
-  printf '==> starting backend (air, live reload)\n'
-  start_service backend "$ROOT/golang" "$AIR_BIN" -c .air.toml
-else
-  printf '==> building backend\n'
+if [[ "$BACKEND" == "java" ]]; then
+  printf '==> building go worker\n'
   ( cd "$ROOT/golang" && go build -o upseek ./cmd/upseek )
-  start_service backend "$ROOT/golang" ./upseek
+  printf '==> starting go worker (UPSEEK_ROLE=worker, extractor rpc :8103)\n'
+  start_service worker "$ROOT/golang" env UPSEEK_ROLE=worker UPSEEK_EXTRACTOR_ADDR=127.0.0.1:8103 ./upseek
+  worker_pid=$LAST_PID
+  wait_http worker http://127.0.0.1:8103/healthz "$worker_pid" 60 || die "Go Worker 未就绪"
+
+  java_jar="$ROOT/java/target/upseek-control-plane-0.1.0-SNAPSHOT.jar"
+  java_stamp="$ROOT/java/target/.dev-built"
+  if [[ ! -f "$java_jar" || ! -f "$java_stamp" ]] || [[ -n "$(find "$ROOT/java/src" "$ROOT/java/pom.xml" -newer "$java_stamp" -print -quit 2>/dev/null)" ]]; then
+    command -v mvn >/dev/null || die "缺少 mvn（无法构建 Java 控制面 Fat JAR）"
+    printf '==> building java control plane\n'
+    # shellcheck disable=SC2086
+    ( cd "$ROOT/java" && mvn -B -DskipTests ${UPSEEK_MVN_ARGS:-} package )
+    touch "$java_stamp"
+  fi
+  printf '==> starting java control plane\n'
+  start_service backend "$ROOT/java" java -jar "$java_jar"
+  backend_pid=$LAST_PID
+  wait_http backend http://127.0.0.1:8090/readyz "$backend_pid" 120 || die "Java 控制面未就绪"
+else
+  if ((RELOAD)); then
+    printf '==> starting backend (air, live reload)\n'
+    start_service backend "$ROOT/golang" "$AIR_BIN" -c .air.toml
+  else
+    printf '==> building backend\n'
+    ( cd "$ROOT/golang" && go build -o upseek ./cmd/upseek )
+    start_service backend "$ROOT/golang" ./upseek
+  fi
+  backend_pid=$LAST_PID
+  wait_http backend http://127.0.0.1:8090/readyz "$backend_pid" 120 || die "后端未就绪"
 fi
-backend_pid=$LAST_PID
-wait_http backend http://127.0.0.1:8090/readyz "$backend_pid" 120 || die "后端未就绪"
 
 printf '\n==> all services ready\n'
 if ((FRONTEND)); then
   printf '    frontend  http://127.0.0.1:5173\n'
 fi
-printf '    backend   http://127.0.0.1:8090\n'
+printf '    backend   http://127.0.0.1:8090 (%s)\n' "$BACKEND"
+if [[ "$BACKEND" == "java" ]]; then
+  printf '    worker    http://127.0.0.1:8103\n'
+fi
 if ((INFERENCE)); then
   printf '    asr       http://127.0.0.1:8101\n'
   printf '    visual    http://127.0.0.1:8102\n'

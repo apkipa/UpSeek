@@ -75,6 +75,26 @@ services:
       timeout: 3s
       retries: 30
 
+  # Java 控制面全文倒排引擎（外置替代单机 Bleve，解锁多实例无状态部署）；
+  # 本地 dev 关认证并限制 512m 堆，生产需开启 TLS 与认证（见 TODO）。
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.5.7
+    restart: "no"
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      xpack.security.http.ssl.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports: ["9200:9200"]  # TODO(1): 0.0.0.0 暴露，改 127.0.0.1 绑定
+    volumes: [es_data:/usr/share/elasticsearch/data]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9200/_cluster/health >/dev/null || exit 1"]
+      interval: 15s
+      start_period: 30s
+      start_interval: 1s
+      timeout: 5s
+      retries: 40
+
   seaweedfs:
     image: chrislusf/seaweedfs:4.48
     # -master.peers=none 声明单 master。不写则 isSingleMaster=false，raft 走正常选举，
@@ -265,6 +285,7 @@ volumes:
   mysql_data:
   redis_data:
   qdrant_data:
+  es_data:
   seaweed_data:
   seaweed_admin:
   rmq_namesrv_logs:

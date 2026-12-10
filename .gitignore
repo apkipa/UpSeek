@@ -22,6 +22,12 @@ python/testdata/*.webp
 /golang/tmp/
 /golang/build-errors.log
 
+# Java / Maven build artifacts
+/java/**/target/
+/java/target/
+.idea/
+*.iml
+
 # Frontend dependencies/build output
 /frontend/node_modules/
 /frontend/dist/

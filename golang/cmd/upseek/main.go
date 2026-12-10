@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -68,9 +69,43 @@ func runWorkerOnly(ctx context.Context, cfg config.Config) {
 		extractor.NewYouTube(cfg.YtDLP),
 	}, nil)
 
+	rpcAddr := strings.TrimSpace(os.Getenv("UPSEEK_EXTRACTOR_ADDR"))
+	if rpcAddr == "" {
+		rpcAddr = "127.0.0.1:8103"
+	}
+	var rpcServer *http.Server
+	var rpcLn net.Listener
+	if rpcAddr != "off" && rpcAddr != "disabled" {
+		ln, lerr := net.Listen("tcp", rpcAddr)
+		if lerr != nil {
+			fail("extractor rpc listen", "addr", rpcAddr, "err", lerr)
+		}
+		rpcLn = ln
+		rpcServer = &http.Server{
+			Addr:              rpcAddr,
+			Handler:           extractor.NewRPCServer(cfg.YtDLP).Handler(),
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+	}
+
 	worker.New(storage, rp, extractors).RunMQ(ctx, cfg.MQEndpoint, cfg.MQAccessKey, cfg.MQSecretKey)
+
+	if rpcServer != nil && rpcLn != nil {
+		go func() {
+			if err := rpcServer.Serve(rpcLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("extractor rpc server failed", "addr", rpcAddr, "err", err)
+			}
+		}()
+		slog.Info("extractor rpc listening", "addr", rpcAddr)
+	}
+
 	slog.Info("stateless worker running", "mq", cfg.MQEndpoint, "bucket", cfg.S3Bucket)
 	<-ctx.Done()
+	if rpcServer != nil {
+		sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer scancel()
+		_ = rpcServer.Shutdown(sctx)
+	}
 }
 
 func main() {

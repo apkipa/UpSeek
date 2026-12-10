@@ -1,7 +1,7 @@
 # UpSeek 系统设计文档（v2）
 
 > **项目定位**：视频内容结构化归档、双路索引（台词字符倒排 + 关键帧视觉向量）、多模态检索与按需 AI 导读系统。
-> **工程架构**：控制面与状态编排由 **Go Master** 独占（`golang/`）；重 CPU/GPU/网络 I/O 由**纯无状态 Go Worker** 执行（仅连 `RocketMQ + S3 单桶`，零数据库/索引句柄依赖）；模型推理由 **Python** 无状态算子承载（`python/upseek_inference/`）；归档工作台采用 **Vue 3** 实现（`frontend/`）。
+> **工程架构**：控制面与状态编排支持两套完全协议兼容的实现——**Java 无状态控制面**（`java/`，Spring Boot 3.5 + JDK 21 + Elasticsearch 9.5 + Redis Pub/Sub SSE，可水平多开）或 **Go Master**（`golang/`，内嵌单写者 Bleve）；重 CPU/GPU/网络 I/O 统一由**纯无状态 Go Worker** 执行（`UPSEEK_ROLE=worker`，仅连 `RocketMQ + S3 单桶`，零数据库/索引句柄依赖，并向 Java 控制面暴露内网只读外链解析 RPC `:8103`）；模型推理由 **Python** 无状态算子承载（`python/upseek_inference/`）；归档工作台采用 **Vue 3** 实现（`frontend/`）。
 > **配套文档**：部署与运行手册见 [`docs/DEVELOPMENT.md`](../DEVELOPMENT.md)；架构决策与工程经验见 [`docs/DECISIONS.md`](../DECISIONS.md)。
 
 ---
@@ -11,7 +11,7 @@
 ### 1.1 核心能力与合规边界
 
 1. **双路归档索引（入库管线自动构建）**：
-   * **台词路**：拉取平台原生 CC 字幕（若有）并运行热词增强 ASR（`MOSS-Transcribe-Diarize 0.9B`，附片内说话人标签 `[S01]`），双轨独立以带随机版本串的不可变路径直写内网 S3 `videos/{id}/`（`cc_{tok}.json` / `asr_{tok}.json`），由 Master 内联构建 **Bleve 字符 1/2/3-gram 倒排索引**。
+   * **台词路**：拉取平台原生 CC 字幕（若有）并运行热词增强 ASR（`MOSS-Transcribe-Diarize 0.9B`，附片内说话人标签 `[S01]`），双轨独立以带随机版本串的不可变路径直写内网 S3 `videos/{id}/`（`cc_{tok}.json` / `asr_{tok}.json`），由控制面内联构建字符 1/2/3-gram 倒排索引（Java 控制面写入 **Elasticsearch 9.5** `upseek_video_meta_v{N}` / `upseek_subtitle_track_v{N}`，Go Master 写入本地 **Bleve v2**）。
    * **画面路**：无状态 `VISUAL` Worker 全量解码视频流、CPU 灰度差折叠静帧，经有界 Channel 背压批量调用 `WeMM-Embedding-2B`（`encoding_format = "base64"` 小端 `float32`）编码 2048 维向量，单视频内做 Medoid-Ball 代表帧聚簇与多时间区间合并，经紧凑二进制流 `visual.bin` 交由 Master 覆盖写入 **Qdrant**。
 2. **统一归档浏览、综合混排与三级多模态检索**：
    * 单一工作台（`/library`）采用**「浏览态 ↔ 搜索结果态」同页原位切换**：无查询词且未附图时展示 **`[视频]` · `[创作者]`**；提交查询后切换为 **`[综合]` · `[视频]` · `[台词]` · `[画面帧]` · `[创作者]`**，文本回车默认落入纯 CPU 字面混排的 **`[综合]`**（零视觉推理开销），`[画面帧]` 严格在附图或显式切入时按需触发向量推理；形成**「全库 → 创作者主页 → 单视频详情」**一致的三级空间检索并一键跳转源站秒数。
@@ -55,12 +55,14 @@
 
 ## 2. 系统架构、提取器与配置模型
 
-### 2.1 Go Master、Go 无状态 Worker 与 Python 无状态推理拓扑
+### 2.1 控制面（Java / Go Master）、Go 无状态 Worker 与 Python 无状态推理拓扑
 
-Go 二进制支持通过 `role: all | master | worker` 合跑或物理拆分部署，代码包级强制隔离依赖：
+集群内任意时刻仅运行一套控制面（Java 控制面集群或 Go Master）与一套 Go 算力 Worker（零职责重叠），代码包级强制隔离依赖：
 
-1. **Go Master（零字节控制面 + `CG_GO_ORCH` + 对象异步回收）**：独占 **MySQL 8.4**、**Redis**（`redis-core` / `redis-cache`）、**内嵌 Bleve v2**（单写者文件锁）、**Qdrant**、**SeaweedFS S3 `upseek` 桶**与 **RocketMQ**；承载全部 HTTP 信令 API、S3 预签名 URL 离线签发（分片直传 `UploadPart` 含 `Content-Length` 签名，封面/头像/雪碧图 `GetObject` 配合 `Cache-Control: private, max-age=86400, immutable` 命中浏览器强缓存，业务进程 `0` 媒体字节转发）、DAG 状态迁移、`(task_id, dispatch_gen, out_keys)` Fencing 校验、对象路径指针（`*_key`）原子切换、内联索引写入与业务表零耦合的异步对象回收（`obj_gc_queue`）。
-2. **Go Worker（`internal/worker` 零 DB / Redis / Bleve / Qdrant 依赖）**：仅持 **RocketMQ + S3 `upseek` + 出站 HTTP**；消费自包含 `WorkMessage`（含单调递增的派发代次 `dispatch_gen`、输入路径 `*_key`、Master 预分配的目标输出路径及模型配置快照），按路径只读拉取输入，持久化产物一步直写预分配的不可变路径 `videos/{id}/*_{tok}.*`（创作者头像写 `avatars/{creator_id}/avatar_{tok}.webp`；视觉聚簇临时点集写 `tmp/{task_id}/{dispatch_gen}/{attempt}/visual.bin`）后发 `TASK_DONE`（全程 `0` 次 `CopyObject`、`0` 内部文件哈希计算；运行期经 `TASK_EVENT` 报启动与进度，启动前与运行中轮询 `tmp/cancel/{task_id}/{dispatch_gen}` 代次隔离墓碑；超时、重试或取消后的旧 Worker 纵使迟到写出孤儿文件或报错，也会被 Master 按代次验牌拒收并由预埋回收自动清除）。
+1. **控制面（零字节 API + `CG_GO_ORCH` + 对象异步回收）**：独占 **MySQL 8.4**、**Redis**（`redis-core` / `redis-cache`）、全文倒排引擎、**Qdrant**、**SeaweedFS S3 `upseek` 桶**与 **RocketMQ**；承载全部 HTTP 信令 API、S3 预签名 URL 离线签发（分片直传 `UploadPart` 含 `Content-Length` 签名，封面/头像/雪碧图 `GetObject` 配合 `Cache-Control: private, max-age=86400, immutable` 命中浏览器强缓存，业务进程 `0` 媒体字节转发）、DAG 状态迁移、`(task_id, dispatch_gen, out_keys)` Fencing 校验、对象路径指针（`*_key`）原子切换、内联索引写入与业务表零耦合的异步对象回收（`obj_gc_queue`）。
+   * **Java 无状态控制面（`java/`，推荐多实例形态）**：Spring Boot 3.5 + JDK 21 虚拟线程单模块工程，7 包严格单向 DAG 由 ArchUnit 门禁守护（`core ← dal ← {storage, system} ← search ← pipeline ← catalog`，且仅 `storage` 允许删 S3 对象）；倒排外置为 **Elasticsearch 9.5**（内置 `ng1/ng2/ng3` 零插件）、SSE 与 `sys_config` Caffeine L1 失效经 `redis-core` Pub/Sub 跨节点广播、分片上传互斥改用 Redisson Watchdog、周期巡检/启动校准由 ShedLock 防重，外链预览/元数据爬取通过内网只读 RPC（`127.0.0.1:8103`）委托给 Go Worker；详见 [`JAVA_CONTROL_PLANE_PLAN.md`](JAVA_CONTROL_PLANE_PLAN.md)。
+   * **Go Master（`golang/`，`role: all | master`）**：单写者内嵌 **Bleve v2**，支持单进程合跑（`role=all`）作为本地轻量模式与契约基线。
+2. **Go Worker（`UPSEEK_ROLE=worker`，`internal/worker` 零 DB / Redis / ES / Bleve / Qdrant 依赖）**：仅持 **RocketMQ + S3 `upseek` + 出站 HTTP**；消费自包含 `WorkMessage`（含单调递增的派发代次 `dispatch_gen`、输入路径 `*_key`、Master 预分配的目标输出路径及模型配置快照），按路径只读拉取输入，持久化产物一步直写预分配的不可变路径 `videos/{id}/*_{tok}.*`（创作者头像写 `avatars/{creator_id}/avatar_{tok}.webp`；视觉聚簇临时点集写 `tmp/{task_id}/{dispatch_gen}/{attempt}/visual.bin`）后发 `TASK_DONE`（全程 `0` 次 `CopyObject`、`0` 内部文件哈希计算；运行期经 `TASK_EVENT` 报启动与进度，启动前与运行中轮询 `tmp/cancel/{task_id}/{dispatch_gen}` 代次隔离墓碑；超时、重试或取消后的旧 Worker 纵使迟到写出孤儿文件或报错，也会被 Master 按代次验牌拒收并由预埋回收自动清除）。在 `role=worker` 下同时监听 `UPSEEK_EXTRACTOR_ADDR`（默认 `127.0.0.1:8103`）暴露无状态只读 `/internal/extract/{preview,meta,resolve-creator}`，避免外链爬取逻辑在 Java 侧重复实现。
 3. **Python 无状态推理服务（`python/upseek_inference/`，FastAPI）**：零中间件连接、零 S3 凭据，输入一律由 Go Worker **主动 Push**（图像 `data:image/webp;base64,...`，音频 `multipart/form-data` 二进制流），与公网 OpenAI 兼容 API / 阿里云百炼完全同构：
    * `POST /v1/embeddings`：`tencent/WeMM-Embedding-2B`（固定 commit SHA 离线加载；支持 OpenAI 标准 `encoding_format: "float" | "base64"`，非百炼驱动默认走小端 `float32` Base64 消除十进制文本转换）；
    * `POST /v1/asr/transcriptions`：`OpenMOSS-Team/MOSS-Transcribe-Diarize`（固定 commit SHA 离线加载）。

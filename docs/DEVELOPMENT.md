@@ -7,7 +7,8 @@
 | 组件 | 要求 | 用途 |
 |---|---|---|
 | Docker + Compose v2 | 近期版本 | 中间件容器栈 |
-| Go | 1.27+（见 `golang/go.mod`） | 后端与算力 Worker |
+| Go | 1.27+（见 `golang/go.mod`） | 后端与算力 Worker（含 `:8103` 外链解析 RPC） |
+| JDK + Maven | JDK 21 LTS + Maven 3.9+（默认 `--backend=java` 需要） | Java 无状态控制面（`java/`） |
 | cgo 开发库 | `libavformat-dev`、`libavcodec-dev`、`libavutil-dev`、`libswscale-dev`、`libwebp-dev`（`pkg-config` 可见） | 抽帧、缩放、WebP 编码 |
 | Node.js + pnpm | 22.x | 前端工作台 |
 | `yt-dlp` | 任意近期版本（可用 `ytdlp` 或 `UPSEEK_YTDLP` 指定路径） | YouTube 抓取 |
@@ -17,28 +18,31 @@
 ## 2. 一键启动与中间件拓扑
 
 ```bash
-./dev.sh
+./dev.sh                  # 默认 Java 控制面 (:8090) + Go Worker (:8103) + Elasticsearch (:9200)
+./dev.sh --backend=go     # 切回 Go 单体控制面 + Worker 基线
 ```
 
-按 **Compose 中间件 → Python 模型预检与 ASR/视觉推理 → Go 后端 → Vite 前端** 顺序启动并等待 `/readyz` 就绪；`Ctrl+C` 逆序停止应用进程及派生子进程，默认随后执行 `docker compose stop`。`8090 / 8101 / 8102 / 5173` 任一端口已被占用时直接报错退出。
+按 **Compose 中间件 → Python 模型预检与 ASR/视觉推理 + Vite 前端 → 后端** 顺序启动并等待 `/readyz` 就绪；`Ctrl+C` 逆序停止应用进程及派生子进程，默认随后执行 `docker compose stop`。`8090 / 8101 / 8102 / 5173`（默认 `java` 模式额外含 `8103`）任一端口已被占用时直接报错退出。
 
+- `--backend=java|go`（或环境变量 `UPSEEK_BACKEND=go`）：选择控制面实现。默认 `java` 模式自动拉起 `elasticsearch` 容器、以 `UPSEEK_ROLE=worker` 启动 Go 算力节点（暴露内网 `:8103` 外链解析 RPC），并按需打包运行 `java/` Fat JAR（监听 `:8090`，额外构建参数可通过 `UPSEEK_MVN_ARGS` 传入）；`--backend=go` 切回 Go 单体控制面。
 - `--keep-infra`：`Ctrl+C` 时保留中间件运行。
 - `--no-infra` / `--no-inference` / `--no-frontend`：跳过对应段（无 GPU 机器可直接 `./dev.sh --no-inference`；未起本地推理时 `ASR / VISUAL` 工单会报错，但链接抓取拉到的原生 CC 台词与标题/标签检索仍立即可用，也可在管理面改配云端视觉/LLM 端点）。
-- 热重载：后端默认优先走 `air`（`go install github.com/air-verse/air@latest`，未安装时自动回退为单次 `go build`）；`--no-reload` 显式关闭——**保存 `.go` 触发重启会打断在途入库任务，跑管线时建议加 `--no-reload`**。
+- 热重载（仅 `--backend=go`）：Go 后端默认优先走 `air`（`go install github.com/air-verse/air@latest`，未安装时自动回退为单次 `go build`）；`--no-reload` 显式关闭——**保存 `.go` 触发重启会打断在途入库任务，跑管线时建议加 `--no-reload`**。
 - 首次拉齐依赖：脚本在缺 `.venv` 时自动跑 `uv sync`、缺模型缓存时自动跑 `upseek_inference.models` 按固定 commit SHA 下载权重、缺 `node_modules` 时自动跑 `pnpm install --frozen-lockfile`。
 
 ### 中间件端口与自动初始化资源
 
 | 服务 | 宿主端口 | 说明 |
 |---|---|---|
-| MySQL 8.4 | `3307` | 库 `upseek`（`root / upseek`）；Master 启动时由内嵌 goose 自动执行 `golang/internal/db/migrations` |
+| MySQL 8.4 | `3307` | 库 `upseek`（`root / upseek`）；Java 控制面由 Flyway（`V1__init.sql`，`baseline-on-migrate=true`）管理迁移，Go Master 由内嵌 goose 自动执行 `golang/internal/db/migrations` |
 | Redis core | `6380` | 会话、锁、限流、任务实时日志（`noeviction`） |
 | Redis cache | `6381` | 检索与查询向量缓存（`allkeys-lru`，无持久化） |
-| Qdrant | `6333` | REST（gRPC `6334`）；首个 `VISUAL` 任务收尾时自动建集合与 4 个 Payload Index |
+| Qdrant | `6333` | REST（gRPC `6334`，Java 控制面经 gRPC 连接）；首个 `VISUAL` 任务收尾时自动建集合与 4 个 Payload Index |
+| Elasticsearch 9.5 | `9200` | Java 控制面全文倒排引擎（默认 `java` 模式自动启动；单节点关认证、`512m` 堆、内置 `ng1/ng2/ng3` 零插件） |
 | SeaweedFS S3 | `8333` | 凭据 `upseek / upseeksecret`；一次性 `s3-init` 容器自动建 `upseek` 桶并挂载 Lifecycle（`1d` 分片中止 + `3d` `tmp/` 过期）与 Bucket CORS |
 | RocketMQ gRPC | `8081` | 独立 `rmqproxy`（Cluster Mode，后端连 `rmqbroker`）；一次性 `rocketmq-init` 容器按 `deploy/rocketmq/{topics,groups}.json` 批量预建业务/延迟/死信 Topic 与订阅组 |
 
-此外，空库首次启动 Master 时会自动写入初始管理员（`db.BootstrapAdmin`）、补齐默认 `ai.{visual,asr,llm}.config`（`providers.SeedDefaults`，已存在不覆盖）并创建本地 `./data/bleve` 索引目录。
+此外，空库首次启动控制面时会自动写入初始管理员、补齐默认 `ai.{visual,asr,llm}.config`（已存在不覆盖）；默认 `java` 模式自动初始化 Elasticsearch 索引，`--backend=go` 模式创建本地 `./data/bleve` 索引目录。
 
 ## 3. 分组件手动启动
 
@@ -57,7 +61,29 @@ UPSEEK_DISPATCH_IN_PROCESS=1 ./upseek            # D) 纯内存通道调度（�
 
 健康检查：`GET http://127.0.0.1:8090/healthz`（存活）与 `GET http://127.0.0.1:8090/readyz`（MySQL / Redis 就绪）。Master 启动时会自动将超 24h 的陈旧 `RUNNING` 工单置 `FAILED(stale_running)`、后台同步旧版 `norm_version` 字幕索引，并在 MQ 模式下补投递滞留 `PENDING` 工单。
 
-### 3.2 Python 推理服务（`python/`）
+### 3.2 Java 无状态控制面（`java/`）
+
+与 Go Worker（`UPSEEK_ROLE=worker`）配合运行，可任意多开（如 `--server.port=8091`）：
+
+```bash
+# 1) 启动中间件（含 elasticsearch）与 Go 算力 Worker（暴露内网 :8103 外链解析 RPC）
+docker compose up -d
+cd golang && go build -o upseek ./cmd/upseek && UPSEEK_ROLE=worker UPSEEK_EXTRACTOR_ADDR=127.0.0.1:8103 ./upseek
+
+# 2) 构建、运行单测（含 ArchUnit 门禁）并启动 Java 控制面
+cd java
+mvn test
+mvn -DskipTests package
+java -jar target/upseek-control-plane-0.1.0-SNAPSHOT.jar
+# 多实例水平扩展验证：
+# java -jar target/upseek-control-plane-0.1.0-SNAPSHOT.jar --server.port=8091
+```
+
+- 健康与监控：`GET :8090/healthz`、`GET :8090/readyz`（校验 MySQL + `redis-core` + Elasticsearch）、`GET :8090/actuator/prometheus`。
+- 数据库迁移：使用 Flyway（`java/src/main/resources/db/migration/V1__init.sql`）并默认开启 `baseline-on-migrate=true`，直接复用现有 Go `goose` 库无损接管。
+- 默认配置见 `java/src/main/resources/application.yml`，支持标准 Spring Boot 环境变量/命令行覆写（如 `UPSEEK_EXTRACTOR_URL`、`UPSEEK_ES_URL`）。
+
+### 3.3 Python 推理服务（`python/`）
 
 ```bash
 cd python
@@ -71,7 +97,7 @@ uv run python -m upseek_inference.serve visual --port 8102
 - 支持 `--host / --port / --log-level` 或 `UPSEEK_INFER_{HOST,PORT,LOG_LEVEL}`；探活 `GET /healthz` 与 `/readyz`（加载完前返 `503`）。
 - `serve` 运行时强制 `HF_HUB_OFFLINE=1` + `local_files_only=True` 并绑定 `upseek_inference/models.py` 中的精确 commit SHA，运行期绝不联网；预下载支持 `HF_HOME` 与 `HF_ENDPOINT` 镜像。
 
-### 3.3 前端工作台（`frontend/`）
+### 3.4 前端工作台（`frontend/`）
 
 ```bash
 cd frontend

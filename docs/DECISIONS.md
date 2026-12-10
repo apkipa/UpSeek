@@ -81,6 +81,25 @@
   1. **中游对称分支 `FETCH|DEMUX → {ASR, SPRITE, VISUAL}` + `{ASR, SPRITE} → SUMMARY`**：`SPRITE` 仅读本地 `video_key` 做 Cgo 关键帧跳解，可独立 `redo("sprite")` 零外网补刷，同时解除自动导读对慢速 GPU `VISUAL` 的无谓等待。
   2. **单包容器 `USPR` + 两级解耦采样**：多张 `320×180 @ 10×10` WebP 分页与时间戳清单封装进单一 `USPR` 二进制对象（`videos/{id}/sprite_{tok}.pack`，将单视频至多 `19` 次小对象 `PUT/DELETE` 合并为 `1` 次，浏览器凭离线预签名 `sprite_url` 直接向 S3 发 `HTTP Range` 零解包按页拉取 WebP）；`SUMMARY` 阶段按 `sys_config`（`summary.sprite`，默认 `4×4` 最多 `18` 张）从母版等距挑格零缩放拼成 `1286×798` Contact Sheet 推送给多模态 LLM。
 
+### Java 无状态控制面与三语言垂直分层（单模块 7 包 ArchUnit DAG、Go `:8103` 外链 RPC、Elasticsearch 9.5 外置倒排）
+- **背景**：Go Master 原采用单写者内嵌 Bleve 磁盘索引与进程内 SSE Hub，无法在负载均衡后水平多开；同时团队希望引入标准大厂 Java 控制面技术栈（Spring Boot 3.5 + JDK 21 虚拟线程 + MyBatis-Plus + Redisson + ShedLock + Elasticsearch + Qdrant gRPC），但又不愿引入 FFmpeg/JNI 绑定或在 Java/Go 两端重复维护 B 站 WBI 签名、`buvid` 与 `yt-dlp` 外链爬取代码。
+- **架构取舍**：
+  1. **严格一刀切、零 Worker 重叠**：Java（`java/`）仅承担无状态控制面（API / 鉴权 / 限流 / 上传状态机 / MQ 编排结算 / Online GC / 检索聚合 / SSE），绝不消费 6 个算力队列、不引入 FFmpeg/JNI；Go（`UPSEEK_ROLE=worker`）继续独占 6 类算力任务，并顺手监听内网只读端点 `127.0.0.1:8103`（`/internal/extract/{preview,meta,resolve-creator}`，请求体透传 `bili_sessdata`，维持 Worker 零 DB/Redis 依赖），Java 侧仅留 `~150` 行纯离线字符串 URL 规则（`core/UrlRules`），彻底消除双份爬虫维护。
+  2. **单 Maven 模块 + 7 包 ArchUnit 强门禁（废除拆 7 个子模块 POM）**：同仓控制面无需多工程独立发版，强拆多模块 Maven 会徒增跨模块 DTO 拷贝与 POM 样板；改为单模块 + 统一 `dal/` 数据访问层 + 上层 5 域纵切（`core ← dal ← {storage, system} ← search ← pipeline ← catalog`，最深 2 层），由测试期 **ArchUnit 1.5.1** 焊死无环 DAG 依赖与「仅 `com.upseek.storage..` 允许调用 S3 `deleteObject*`」P0 红线。
+  3. **四项无状态水平多开改造**：① 倒排从内嵌 Bleve 迁至 **Elasticsearch 9.5.7**（内置 `ng1/ng2/ng3` 零外置插件，单次 `filters` 聚合取平滑 IDF，沿用 `NormSeq` 单趟 LCS 精排，带并发删除防复活复查）；② SSE 通过 `redis-core` Pub/Sub 频道 `upseek:events:video` 跨节点广播 + 150ms 节流合并；③ `sys_config` 采用 Caffeine L1 + `redis-cache` L2 + `redis-core` Pub/Sub `upseek:cfg:invalidate` 跨节点即时失效；④ 分片上传 `/complete` 改用 **Redisson 3.52 Watchdog** 自动续期锁，`retention / RecoverStale / esStartupSync` 由 **ShedLock** 防重，`obj_gc_queue` 沿用 `FOR UPDATE SKIP LOCKED`。
+- **实测结论**：双节点实测（`:8090` + `:8091` + Go Worker `:8103` + ES 9.5.7 + SeaweedFS 4.48 + RocketMQ 5.5）下，`sys_config` 跨节点失效 `<250ms`、跨节点 SSE 实时触达、SeaweedFS SigV4 读预签名与 `Content-Length` `403` 拒签、`0` 字节指纹判重及 Java→MQ→Go `DEMUX/SPRITE`→Java 结算全链路一次跑通，且前端零改动通过全部 103 项 Vitest 单测。
+
+### Elasticsearch 9.5 双索引隔离、版本化命名与静态元数据边界
+- **背景**：Go 侧 Bleve 将 `{id}:meta` 与 `{id}:{cc|asr}` 共存于单本地索引（规避多目录/文件锁/段合并运维负担）；迁至 ES 9.5.7 后拆分为独立元信息索引与字幕轨索引，需通过对照实测确认单/双索引在存储、延迟、IDF 区分度与 BM25 长度归一化上的真实差异，并界定 MySQL ↔ ES 之间的状态边界。
+- **ES 9.5.7 对照实测（500 视频、短 `_meta` + 633~12,476 字混合长字幕，中位数 3,730 字）**：
+  1. **存储与延迟近乎持平**：同等 Multi-field 映射下，单索引 `5.24 MiB`（写入 `412ms`）vs 双索引 `5.26 MiB`（`meta 199 KiB + sub 5.07 MiB`，写入 `377ms`）；预热后 Top-300 字幕召回单索引 `12.2–13.8ms` vs 双索引 `12.5–14.3ms`，单次 `filters` 聚合取 IDF `3.48ms` vs `3.39ms`。
+  2. **双索引避免 IDF 稀释与 BM25 短文本偏置**：热库（500 meta + 500 sub）下，双索引高频词与稀有词区分度 `IDF(红黑树)/IDF(视频) = 4.62 / 0.69 = 6.66×`，单索引因短 `_meta` 拉高全库文档数而使高频词 `视频` 的 IDF 虚高 `+51%`（`1.05`），区分度下降 `-29%` 至 `4.73×`；虽然 10k+ 长视频埋点稀有词排名无差异（平均第 `3.50` 名），但常见多词查询在单索引下因 `avgdl` 被短 `_meta` 稀释，Top-20 明显偏向较短字幕（平均 `5,483` vs `7,838` 字，`Jaccard@20 = 0.538`；中英混合 `5,858` vs `7,522` 字，`Jaccard@20 = 0.379`）。仅在全库 `0` 条字幕的冷启动窗口，单索引能借标题 DF 提供非恒定 IDF。
+  3. **跨索引单次 `_bulk` 删除抹平删单开销**：`deleteVideo` 由 3 次串行 `DELETE`（`42.14ms`）合并为 1 次跨索引 `_bulk`（`refresh=true`），实测降至 `18.70ms`（与单索引 `_bulk` `17.89ms` 基本一致）。
+- **结论**：
+  1. **保留双索引并按 `CURRENT_NORM_VERSION` 版本化命名**：使用 `upseek_video_meta_v{N}` 与 `upseek_subtitle_track_v{N}`，确保 `SubtitleNorm` 规范化规则升级时标题/标签与字幕索引同步重建（启动时不激进自动删除旧版索引，保障多副本滚动升级平滑）。
+  2. **字幕轨关闭冗余位置索引**：`norm_seq.{g1,g2,g3}` 仅走 `term` 召回，显式设为 `index_options: freqs`（与 Bleve `IncludeTermVectors=false` 对齐）；元信息 `parts.{g1,mg2,mg3}` 保留默认 `positions` 与 `position_increment_gap=100` 以支持 `match_phrase` 精确子串匹配。
+  3. **严守 ES 静态元信息边界（禁止无 CDC 的应用层状态双写下推）**：ES 仅缓存创建后基本不变的检索字段（`video_item_id`、`creator_id`、`platform`、`pub_ts`、`parts` / `norm_seq`），绝不将高频可变的 `list_status`（由五轨实时推导）或 `updated_at`（受 `norm_version` 等内部更新触发 `ON UPDATE CURRENT_TIMESTAMP` 漂移）以应用层双写同步进 ES；列表分页与状态过滤继续以 MySQL 为单一事实源（`WHERE id IN (...)`），杜绝无 Binlog CDC 时的静默状态漂移与并发乱序覆盖。
+
 ---
 
 ## 工程经验
@@ -130,3 +149,9 @@
   1. `[][]float64` 矩阵占约 `2.0 GB` 内存，上三角镜像 `sim[j][i] = s` 按 `126 KB` 跨行随机写穿 L3 Cache，叠加单核标量循环无 SIMD（约 `220s`）；
   2. 更致命的是初始单元素簇对也按松弛下界 `minSim = 2τ² - 1 - 0.02 = 0.8232` 入堆。**数学上初始单帧簇存活期不原地扩容（合并总是新建簇 `u` 并淘汰 `a, b` 后再推 `(u, c)`），因此初始单帧对当且仅当 `sim >= τ (0.96)` 时才可能合并**——同舞台演唱会却把约 `1.25 亿` 对 `0.8232 ~ 0.9599` 的废对全塞进 `container/heap` 再逐个 `Pop` 丢弃（约 `230s`）。
 - **解决**：维持**严格单线程**不动：`amd64 && cgo` 下采用 **2003 年 `x86-64-v1` 强制基线 `SSE2`（`128-bit`、`3×3` XMM 寄存器分块 + `64×64` 缓存分块、`[]float32` 展平矩阵减半至 `1 GB`，零 ISA 版本/CPUID 兼容风险，非 `amd64` 或 `!cgo` 自动走纯 Go 分块等价实现）**；堆逻辑将初始单帧堆收紧至 `>= τ`（实测同构池入堆数减少 `842×`），新簇入堆前做 $O(|u|+|c|)$ 中心可达性剪枝，并在 `worker/visual.go` 进入聚簇前补充 `emitLog` 消除任务日志长空白。单线程总耗时从 **`450.6s` 降至 `~21s`**（`SSE2` 矩阵 `11.72s` + 合并 `~9.5s`）。
+
+### Java 控制面依赖对齐与构建部署踩坑（Spring Boot 3.5 + ES 9.5 + Reproducible JAR）
+- **Spring Boot 3.5.16 BOM 与 `elasticsearch-rest5-client:9.5.7` 的 `httpclient5` 冲突**：SB 3.5 BOM 默认锁定旧版 `httpclient5 / httpcore5`，会在运行期触发 `NoSuchMethodError`；在 `java/pom.xml` 中显式覆写 `<httpclient5.version>5.6.3</httpclient5.version>`、`<httpcore5.version>5.4.3</httpcore5.version>` 并排除传递的 `commons-logging` 后彻底消除。
+- **Elasticsearch 官方镜像拉取源**：国内网络直连 Docker Hub 拉取 `elasticsearch:9.5.7` 易遇 TLS `EOF`，`docker-compose.yml` 改用 Elastic 官方主镜像源 `docker.elastic.co/elasticsearch/elasticsearch:9.5.7` 可稳定直连拉取。
+- **`@WebMvcTest` 切片隔离**：`@MapperScan` 不得直接挂在 `UpseekApplication` 主类（否则所有 `@WebMvcTest` 会尝试实例化 MyBatis Mapper 报错），须独立收口至 `dal/DalConfig`；同理 `SessionAuthFilter` 不标 `@Component` 而由 `SecurityConfig` 内 `new` 注册进 Security FilterChain，既避免 Servlet 容器重复注册过滤链两次执行，也避免污染 `@WebMvcTest`。
+- **Spring Boot Reproducible Build 固定 JAR 时间戳陷阱**：`spring-boot-maven-plugin` 默认将 Fat JAR 的文件 `mtime` 置为 `1980-02-01`（`project.build.outputTimestamp`），若脚本直接用 `find src -newer app.jar` 判定增量构建会每次必重打；`dev.sh` 改用 `java/target/.dev-built` 独立时间戳文件判定源码是否更新。
