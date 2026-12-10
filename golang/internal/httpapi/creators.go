@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"io"
 	"log/slog"
@@ -16,9 +15,10 @@ import (
 	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 
-	"upseek/internal/cas"
+	"upseek/internal/blob"
 	"upseek/internal/extractor"
 	"upseek/internal/imageio"
+	"upseek/internal/objgc"
 )
 
 var biliSpaceUIDRe = regexp.MustCompile(`space\.bilibili\.com/(\d+)`)
@@ -134,11 +134,11 @@ func (s *Server) createCreator(c *gin.Context) {
 		}
 	}
 
-	avatarDigest := s.stageCreatorAvatar(ctx, avatarURL)
+	avatarWebP := s.fetchCreatorAvatarWebP(ctx, avatarURL)
 
 	res, err := s.db.ExecContext(ctx,
-		"INSERT INTO creator (platform, platform_uid, name, avatar_hash, space_url) VALUES (?, ?, ?, ?, ?)",
-		platform, uid, name, nullableCreatorBytes(avatarDigest), spaceURL)
+		"INSERT INTO creator (platform, platform_uid, name, avatar_key, space_url) VALUES (?, ?, ?, '', ?)",
+		platform, uid, name, spaceURL)
 	if err != nil {
 		var me *mysql.MySQLError
 		if errors.As(err, &me) && me.Number == 1062 {
@@ -147,15 +147,15 @@ func (s *Server) createCreator(c *gin.Context) {
 					"UPDATE creator SET space_url = ? WHERE platform = ? AND platform_uid = ? AND space_url = ''",
 					spaceURL, platform, uid)
 			}
-			if len(avatarDigest) == 32 {
-				_, _ = s.db.ExecContext(ctx,
-					"UPDATE creator SET avatar_hash = ? WHERE platform = ? AND platform_uid = ? AND avatar_hash IS NULL",
-					avatarDigest, platform, uid)
-			}
-			existing, qerr := s.loadCreatorViewByUID(ctx, platform, uid)
+			existing, existingKey, qerr := s.loadCreatorViewByUID(ctx, platform, uid)
 			if qerr != nil {
 				fail(c, http.StatusInternalServerError, "db_error")
 				return
+			}
+			if existingKey == "" && len(avatarWebP) > 0 {
+				if storedKey := s.storeCreatorAvatar(ctx, existing.ID, avatarWebP); storedKey != "" {
+					existing.AvatarURL = s.presignGet(storedKey, time.Now())
+				}
 			}
 			c.JSON(http.StatusOK, createCreatorResponse{creatorView: existing, Existing: true})
 			return
@@ -169,13 +169,17 @@ func (s *Server) createCreator(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
+	var storedAvatarKey string
+	if len(avatarWebP) > 0 {
+		storedAvatarKey = s.storeCreatorAvatar(ctx, uint64(id), avatarWebP)
+	}
 	c.JSON(http.StatusCreated, createCreatorResponse{
 		creatorView: creatorView{
 			ID:          uint64(id),
 			Platform:    platform,
 			PlatformUID: uid,
 			Name:        name,
-			AvatarHash:  cas.EncodeHex(avatarDigest),
+			AvatarURL:   s.presignGet(storedAvatarKey, time.Now()),
 			SpaceURL:    spaceURL,
 			VideoCount:  0,
 		},
@@ -217,25 +221,25 @@ func (s *Server) resolveCreatorFromURL(ctx context.Context, ext extractor.Extrac
 	return "", "", "", "", errors.New("unable to resolve creator from url")
 }
 
-func (s *Server) loadCreatorViewByUID(ctx context.Context, platform, uid string) (creatorView, error) {
+func (s *Server) loadCreatorViewByUID(ctx context.Context, platform, uid string) (creatorView, string, error) {
 	var (
-		v          creatorView
-		avatarHash []byte
+		v         creatorView
+		avatarKey string
 	)
 	err := s.db.QueryRowContext(ctx,
-		"SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_hash, c.space_url, COUNT(v.id) "+
+		"SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_key, c.space_url, COUNT(v.id) "+
 			"FROM creator c LEFT JOIN video_item v ON v.creator_id = c.id "+
 			"WHERE c.platform = ? AND c.platform_uid = ? GROUP BY c.id",
 		platform, uid,
-	).Scan(&v.ID, &v.Platform, &v.PlatformUID, &v.Name, &avatarHash, &v.SpaceURL, &v.VideoCount)
+	).Scan(&v.ID, &v.Platform, &v.PlatformUID, &v.Name, &avatarKey, &v.SpaceURL, &v.VideoCount)
 	if err != nil {
-		return creatorView{}, err
+		return creatorView{}, "", err
 	}
-	v.AvatarHash = cas.EncodeHex(avatarHash)
-	return v, nil
+	v.AvatarURL = s.presignGet(avatarKey, time.Now())
+	return v, avatarKey, nil
 }
 
-func (s *Server) stageCreatorAvatar(ctx context.Context, avatarURL string) []byte {
+func (s *Server) fetchCreatorAvatarWebP(ctx context.Context, avatarURL string) []byte {
 	if !extractor.IsHTTPURL(avatarURL) || s.blob == nil || s.db == nil {
 		return nil
 	}
@@ -264,17 +268,53 @@ func (s *Server) stageCreatorAvatar(ctx context.Context, avatarURL string) []byt
 	if err != nil {
 		return nil
 	}
-	tmpKey := "tmp/creators/" + uuid.NewString() + "/avatar.webp"
-	aHash, aSize, err := s.blob.PutBytesHashed(dctx, tmpKey, webp, "image/webp")
-	if err != nil {
-		return nil
+	return webp
+}
+
+func (s *Server) storeCreatorAvatar(ctx context.Context, creatorID uint64, webp []byte) string {
+	if creatorID == 0 || len(webp) == 0 || s.blob == nil || s.db == nil {
+		return ""
 	}
-	digest, _, err := cas.Promote(dctx, s.db.DB, s.blob, tmpKey, aHash, aSize, false)
-	if err != nil {
-		_ = s.blob.Delete(dctx, tmpKey)
-		return nil
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	key := blob.AvatarKey(creatorID, blob.NewToken())
+	if err := objgc.Stage(sctx, s.db.DB, objgc.StageGrace, key); err != nil {
+		return ""
 	}
-	return digest
+	if err := s.blob.PutBytesWithCache(sctx, key, webp, "image/webp", blob.CacheControlImmutable); err != nil {
+		_ = objgc.Expedite(sctx, s.db.DB, key)
+		return ""
+	}
+	tx, err := s.db.BeginTx(sctx, nil)
+	if err != nil {
+		_ = objgc.Expedite(sctx, s.db.DB, key)
+		return ""
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(sctx,
+		"UPDATE creator SET avatar_key = ? WHERE id = ? AND avatar_key = ''",
+		key, creatorID)
+	if err != nil {
+		_ = objgc.Expedite(sctx, s.db.DB, key)
+		return ""
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		_ = objgc.Expedite(sctx, tx, key)
+		_ = tx.Commit()
+		var curKey string
+		_ = s.db.QueryRowContext(sctx, "SELECT avatar_key FROM creator WHERE id = ?", creatorID).Scan(&curKey)
+		return curKey
+	}
+	if err := objgc.DisarmStaged(sctx, tx, key); err != nil {
+		return ""
+	}
+	if err := tx.Commit(); err != nil {
+		return ""
+	}
+	return key
 }
 
 func newPublicAvatarHTTPClient(timeout time.Duration) *http.Client {
@@ -330,13 +370,6 @@ func friendlyExtractorDetail(err error) string {
 	default:
 		return s
 	}
-}
-
-func nullableCreatorBytes(b []byte) any {
-	if len(b) == 0 {
-		return sql.NullString{}
-	}
-	return b
 }
 
 func isDigitsOnly(s string) bool {

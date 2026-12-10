@@ -1,7 +1,6 @@
 package worker
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,19 +10,20 @@ import (
 	"upseek/internal/queue"
 )
 
-func TestWriteVisualPointsJSON(t *testing.T) {
+func TestWriteVisualPointsBinaryFile(t *testing.T) {
 	dir := t.TempDir()
 
 	cases := []struct {
 		name   string
+		dim    int
 		points []queue.VisualClusterPoint
 	}{
-		{name: "empty", points: []queue.VisualClusterPoint{}},
+		{name: "empty", dim: 3, points: []queue.VisualClusterPoint{}},
 		{
 			name: "single",
+			dim:  3,
 			points: []queue.VisualClusterPoint{
 				{
-					ID:         "pt-1",
 					Vector:     []float32{0.25, -0.5, 0.75},
 					FrameCount: 4,
 					RepSec:     1.25,
@@ -33,16 +33,15 @@ func TestWriteVisualPointsJSON(t *testing.T) {
 		},
 		{
 			name: "multiple",
+			dim:  2,
 			points: []queue.VisualClusterPoint{
 				{
-					ID:         "pt-1",
 					Vector:     []float32{0.1, 0.2},
 					FrameCount: 2,
 					RepSec:     0.5,
 					Intervals:  []queue.VisualInterval{{StartSec: 0.0, EndSec: 1.0}},
 				},
 				{
-					ID:         "pt-2",
 					Vector:     []float32{-0.3, 0.9},
 					FrameCount: 5,
 					RepSec:     10.2,
@@ -54,17 +53,21 @@ func TestWriteVisualPointsJSON(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(dir, tc.name+".json")
-			if err := writeVisualPointsJSON(path, tc.points); err != nil {
-				t.Fatalf("writeVisualPointsJSON: %v", err)
+			path := filepath.Join(dir, tc.name+".bin")
+			if err := queue.WriteVisualPointsFile(path, tc.points, tc.dim); err != nil {
+				t.Fatalf("WriteVisualPointsFile: %v", err)
 			}
-			raw, err := os.ReadFile(path)
+			f, err := os.Open(path)
 			if err != nil {
-				t.Fatalf("ReadFile: %v", err)
+				t.Fatalf("Open: %v", err)
 			}
-			var got []queue.VisualClusterPoint
-			if err := json.Unmarshal(raw, &got); err != nil {
-				t.Fatalf("Unmarshal(%s): %v", string(raw), err)
+			defer f.Close()
+			got, gotDim, err := queue.ReadVisualPoints(f, 1<<20)
+			if err != nil {
+				t.Fatalf("ReadVisualPoints: %v", err)
+			}
+			if gotDim != tc.dim {
+				t.Fatalf("dim = %d, want %d", gotDim, tc.dim)
 			}
 			if !reflect.DeepEqual(got, tc.points) {
 				t.Fatalf("round-trip mismatch:\ngot:  %#v\nwant: %#v", got, tc.points)

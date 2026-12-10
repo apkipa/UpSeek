@@ -19,7 +19,7 @@ function makeVideo(overrides: Partial<Video> = {}): Video {
     part_title: '',
     ingest_mode: 'URL_FETCH',
     duration_sec: 120,
-    cover_hash: '',
+    cover_url: '',
     has_video: true,
     source_url: 'https://www.bilibili.com/video/BV1xx411c7mD',
     description: null,
@@ -43,7 +43,7 @@ function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   return {
     video_item_id: 42,
     duration_sec: 120,
-    cover_hash: '',
+    cover_url: '',
     media_status: 'READY',
     cc_status: 'EMPTY',
     asr_status: 'READY',

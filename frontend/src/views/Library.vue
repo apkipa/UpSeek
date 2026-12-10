@@ -1553,7 +1553,8 @@ onMounted(() => {
     <VisualHitsDrawer
       :open="hitsDrawerOpen"
       :video-id="activeDrawerVideo?.video_item_id ?? 0"
-      :cover-hash="activeDrawerVideo?.cover_hash ?? ''"
+      :cover-url="activeDrawerVideo?.cover_url ?? ''"
+      :sprite-url="activeDrawerVideo?.sprite_url ?? ''"
       :title="activeDrawerVideo?.title ?? ''"
       :creator-name="activeDrawerVideo?.creator_name ?? ''"
       :duration-sec="activeDrawerVideo?.duration_sec ?? 0"

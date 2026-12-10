@@ -10,8 +10,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
-	"upseek/internal/cas"
 	"upseek/internal/db"
 	"upseek/internal/extractor"
 	"upseek/internal/providers"
@@ -49,7 +49,7 @@ type CreatorItem struct {
 	Platform    string `json:"platform"`
 	PlatformUID string `json:"platform_uid"`
 	Name        string `json:"name"`
-	AvatarHash  string `json:"avatar_hash"`
+	AvatarURL   string `json:"avatar_url"`
 	SpaceURL    string `json:"space_url"`
 	VideoCount  int    `json:"video_count"`
 }
@@ -62,7 +62,7 @@ type AllVideoItem struct {
 	IngestMode    string    `json:"ingest_mode"`
 	Title         string    `json:"title"`
 	PartTitle     string    `json:"part_title"`
-	CoverHash     string    `json:"cover_hash"`
+	CoverURL      string    `json:"cover_url"`
 	DurationSec   uint32    `json:"duration_sec"`
 	PubTime       *string   `json:"pub_time,omitempty"`
 	SourceURL     string    `json:"source_url"`
@@ -278,7 +278,7 @@ func (s *Service) rankCreators(ctx context.Context, terms []string, platform str
 		args = append(args, p)
 	}
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_hash, c.space_url "+
+		"SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_key, c.space_url "+
 			"FROM creator c"+where,
 		args...)
 	if err != nil {
@@ -286,16 +286,17 @@ func (s *Service) rankCreators(ctx context.Context, terms []string, platform str
 	}
 	defer func() { _ = rows.Close() }()
 
+	now := time.Now()
 	var matched []rankedCreator
 	for rows.Next() {
 		var (
-			c          CreatorItem
-			avatarHash []byte
+			c         CreatorItem
+			avatarKey string
 		)
-		if err := rows.Scan(&c.ID, &c.Platform, &c.PlatformUID, &c.Name, &avatarHash, &c.SpaceURL); err != nil {
+		if err := rows.Scan(&c.ID, &c.Platform, &c.PlatformUID, &c.Name, &avatarKey, &c.SpaceURL); err != nil {
 			return nil, fmt.Errorf("scan creator: %w", err)
 		}
-		c.AvatarHash = cas.EncodeHex(avatarHash)
+		c.AvatarURL = s.presignGet(avatarKey, now)
 		raw, score := ScoreCreatorMatch(terms, c.Name, c.PlatformUID, idf)
 		if score <= 0 {
 			continue
@@ -776,6 +777,7 @@ func (s *Service) hydrateAllEntries(ctx context.Context, entries []cachedAllEntr
 		}
 	}
 
+	now := time.Now()
 	creatorMap := make(map[uint64]CreatorItem, len(creatorIDs))
 	if len(creatorIDs) > 0 {
 		ph := strings.TrimSuffix(strings.Repeat("?,", len(creatorIDs)), ",")
@@ -784,7 +786,7 @@ func (s *Service) hydrateAllEntries(ctx context.Context, entries []cachedAllEntr
 			args = append(args, id)
 		}
 		rows, err := s.db.QueryContext(ctx,
-			"SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_hash, c.space_url, COUNT(v.id) "+
+			"SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_key, c.space_url, COUNT(v.id) "+
 				"FROM creator c LEFT JOIN video_item v ON v.creator_id = c.id "+
 				"WHERE c.id IN ("+ph+") GROUP BY c.id",
 			args...)
@@ -794,13 +796,13 @@ func (s *Service) hydrateAllEntries(ctx context.Context, entries []cachedAllEntr
 		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var (
-				c          CreatorItem
-				avatarHash []byte
+				c         CreatorItem
+				avatarKey string
 			)
-			if err := rows.Scan(&c.ID, &c.Platform, &c.PlatformUID, &c.Name, &avatarHash, &c.SpaceURL, &c.VideoCount); err != nil {
+			if err := rows.Scan(&c.ID, &c.Platform, &c.PlatformUID, &c.Name, &avatarKey, &c.SpaceURL, &c.VideoCount); err != nil {
 				return nil, fmt.Errorf("scan hydrated creator: %w", err)
 			}
-			c.AvatarHash = cas.EncodeHex(avatarHash)
+			c.AvatarURL = s.presignGet(avatarKey, now)
 			creatorMap[c.ID] = c
 		}
 		if err := rows.Err(); err != nil {
@@ -817,7 +819,7 @@ func (s *Service) hydrateAllEntries(ctx context.Context, entries []cachedAllEntr
 		}
 		rows, err := s.db.QueryContext(ctx,
 			"SELECT v.id, v.creator_id, COALESCE(c.name, ''), COALESCE(c.platform, 'other'), v.ingest_mode, "+
-				"v.title, v.part_title, v.cover_hash, v.duration_sec, "+
+				"v.title, v.part_title, v.cover_key, v.duration_sec, "+
 				"DATE_FORMAT(v.pub_time, '%Y-%m-%dT%H:%i:%sZ'), v.source_url, "+
 				"v.media_status, v.cc_status, v.asr_status, v.visual_status, v.summary_status, "+
 				"v.norm_version, v.visual_model, "+db.LatestTaskStatusExpr+
@@ -831,19 +833,19 @@ func (s *Service) hydrateAllEntries(ctx context.Context, entries []cachedAllEntr
 		for rows.Next() {
 			var (
 				v           AllVideoItem
-				coverHash   []byte
+				coverKey    string
 				pubTime     *string
 				visualModel string
 			)
 			if err := rows.Scan(
 				&v.VideoItemID, &v.CreatorID, &v.CreatorName, &v.Platform, &v.IngestMode,
-				&v.Title, &v.PartTitle, &coverHash, &v.DurationSec, &pubTime, &v.SourceURL,
+				&v.Title, &v.PartTitle, &coverKey, &v.DurationSec, &pubTime, &v.SourceURL,
 				&v.MediaStatus, &v.CCStatus, &v.ASRStatus, &v.VisualStatus, &v.SummaryStatus,
 				&v.NormVersion, &visualModel, &v.TaskStatus,
 			); err != nil {
 				return nil, fmt.Errorf("scan hydrated video: %w", err)
 			}
-			v.CoverHash = cas.EncodeHex(coverHash)
+			v.CoverURL = s.presignGet(coverKey, now)
 			if pubTime != nil && *pubTime != "" {
 				v.PubTime = pubTime
 			}

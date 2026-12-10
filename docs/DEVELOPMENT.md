@@ -35,7 +35,7 @@
 | Redis core | `6380` | 会话、锁、限流、任务实时日志（`noeviction`） |
 | Redis cache | `6381` | 检索与查询向量缓存（`allkeys-lru`，无持久化） |
 | Qdrant | `6333` | REST（gRPC `6334`）；首个 `VISUAL` 任务收尾时自动建集合与 4 个 Payload Index |
-| SeaweedFS S3 | `8333` | 凭据 `upseek / upseeksecret`；一次性 `s3-init` 容器自动建 `upseek` 桶并挂载 Lifecycle（`1d` 分片中止 + `3d` `tmp/` 过期） |
+| SeaweedFS S3 | `8333` | 凭据 `upseek / upseeksecret`；一次性 `s3-init` 容器自动建 `upseek` 桶并挂载 Lifecycle（`1d` 分片中止 + `3d` `tmp/` 过期）与 Bucket CORS |
 | RocketMQ gRPC | `8081` | 独立 `rmqproxy`（Cluster Mode，后端连 `rmqbroker`）；一次性 `rocketmq-init` 容器按 `deploy/rocketmq/{topics,groups}.json` 批量预建业务/延迟/死信 Topic 与订阅组 |
 
 此外，空库首次启动 Master 时会自动写入初始管理员（`db.BootstrapAdmin`）、补齐默认 `ai.{visual,asr,llm}.config`（`providers.SeedDefaults`，已存在不覆盖）并创建本地 `./data/bleve` 索引目录。
@@ -76,11 +76,11 @@ uv run python -m upseek_inference.serve visual --port 8102
 ```bash
 cd frontend
 pnpm install --frozen-lockfile
-pnpm run dev       # http://127.0.0.1:5173 ，/api 默认代理至 127.0.0.1:8090（可用 UPSEEK_API_PROXY 覆盖）
+pnpm run dev       # http://127.0.0.1:5173 ，/api 默认代理至 127.0.0.1:8090（UPSEEK_API_PROXY），/<bucket>/ 默认同源反代至 S3 127.0.0.1:8333（UPSEEK_S3_PROXY / UPSEEK_S3_BUCKET）
 pnpm run build     # 产物输出至 dist/
 ```
 
-生产环境由静态服务器托管 `dist/` 并将 `/api` 同源反代至 Go `:8090`（会话 Cookie 与原生 `EventSource` 均依赖同源）。
+生产环境由网关托管 `dist/`，将 `/api` 同源反代至 Go `:8090`（会话 Cookie 与原生 `EventSource` 均依赖同源），并将 `/<s3.bucket>/` 同源透传至内网 S3 `:8333`（或配置外网对象存储 `s3.public_endpoint` 直连；生产网关配置模板留作 **TODO**）。
 
 ## 4. 启动配置（`config.yaml` + 环境变量）
 
@@ -98,6 +98,7 @@ pnpm run build     # 产物输出至 dist/
 | `qdrant.url` / `qdrant.api_key` | `UPSEEK_QDRANT_URL` / `UPSEEK_QDRANT_API_KEY` | `http://127.0.0.1:6333` / 空 | Qdrant REST 地址与可选鉴权头 |
 | `bleve.root` | `UPSEEK_BLEVE_ROOT` | `./data/bleve` | Master 单实例独占倒排目录 |
 | `s3.endpoint` / `s3.region` / `s3.bucket` | `UPSEEK_S3_ENDPOINT` / `UPSEEK_S3_REGION` / `UPSEEK_S3_BUCKET` | `http://127.0.0.1:8333` / `us-east-1` / `upseek` | 单一私有内网桶 |
+| `s3.public_endpoint` | `UPSEEK_S3_PUBLIC_ENDPOINT` | 空 | 浏览器直连预签名 URL 的外部端点；默认空表示按内网 `s3.endpoint` 签名并输出同源相对路径 `/upseek/...`（由 Vite / 生产反代透传） |
 | `s3.access_key` / `s3.secret_key` | `UPSEEK_S3_ACCESS_KEY` / `UPSEEK_S3_SECRET_KEY` | `upseek` / `upseeksecret` | S3 凭据 |
 | `ytdlp` | `UPSEEK_YTDLP` | `yt-dlp` | YouTube 提取器可执行文件路径 |
 | `mq.endpoint` | `UPSEEK_MQ_ENDPOINT` | 空 | RocketMQ gRPC 地址（非进程内调度时必填） |
@@ -139,7 +140,7 @@ pnpm run build     # 产物输出至 dist/
 
 打开 `http://127.0.0.1:5173`，使用默认开发账号 `admin / admin1234` 登录（或 `POST /api/v1/auth/login`）：
 
-1. **新建归档（`/new`）**：测试「链接抓取」粘贴 B 站视频预览勾选入库（`POST /extract/preview` 单次上限 20 条，主页遇 `-352` 风控提示配 `sessdata`），或「本地文件」选定/新建创作者后分片上传（重复传同一文件验证秒传软确认弹窗）。
+1. **新建归档（`/new`）**：测试「链接抓取」粘贴 B 站视频预览勾选入库（`POST /extract/preview` 单次上限 20 条，主页遇 `-352` 风控提示配 `sessdata`），或「本地文件」选定/新建创作者后经预签名 URL 分片直传 S3（重复传同一文件验证 `0` 字节前置唯一判重拦截并引导打开已有视频）。
 2. **管线与导读（`/library/video/{id}`）**：观察五轨状态徽标随 SSE 推进至 `READY / EMPTY`；在 `/admin/ai` 添加并启用 LLM 后手动触发一次「AI 导读」生成章节时间轴。
 3. **多模态检索（`/library`）**：空查询确认底线 Tab 仅展示 `[视频] · [创作者]`；输入标题、台词、创作者名或 `BV/av` 号回车，确认默认进入 `[综合]` 混排并展示细分计数角标；切换 `[视频]`、`[台词]`、`[画面帧]`（含粘贴截图与局部裁剪，通过水平时间轴热力条或「命中明细」抽屉跳秒）。
 4. **三级空间联动**：点击卡片创作者进入 `/library/creator/{id}` 执行创作者内四维检索，浏览器后退确认恢复原筛选与滚动位置。
@@ -177,5 +178,5 @@ docker exec upseek-redis-cache-1 sh -lc \
 1. `docker-compose.yml` 所有端口映射收敛为 `127.0.0.1:port:port`（当前开发态绑 `0.0.0.0`）。
 2. 移除仓库内开发默认凭据（`deploy/seaweedfs/s3.json`、`MYSQL_ROOT_PASSWORD`、`weed admin` 口令、`admin1234`），改由外部配置或环境变量注入。
 3. `s3.json` 拆分最小权限身份：应用仅授予 `upseek` 桶读写，管理权限仅保留给 `s3-init`。
-4. 按宿主机规格配置容器资源上限（`deploy.resources`），前置 TLS 反向代理并开启 `http.cookie_secure: true` 与精确的 `http.trusted_proxies`。
+4. 按宿主机规格配置容器资源上限（`deploy.resources`），前置 TLS 反向代理统一转发 `/api` 与 `/<s3.bucket>/`（生产 Nginx / Caddy 网关模板为 **TODO**，须满足三项硬约束：`proxy_request_buffering off`、`client_max_body_size 16m` 放行 8 MiB 分片 `PUT`、以及将转发 `Host` 头与 `s3.endpoint` / `s3.public_endpoint` 签名主机名保持严格一致），并开启 `http.cookie_secure: true` 与精确的 `http.trusted_proxies`。
 5. 升级中间件镜像前先核对 Docker Hub 当前 release，再同步更新 `docker-compose.yml`。

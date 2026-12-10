@@ -4,11 +4,14 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
+	"upseek/internal/blob"
 	"upseek/internal/extractor"
+	"upseek/internal/objgc"
 	"upseek/internal/tasks"
 )
 
@@ -38,14 +41,58 @@ func TestIsValidUploadSessionID(t *testing.T) {
 	}
 }
 
-func TestMissingPartsCalculation(t *testing.T) {
+func TestMissingPartsAndPresignedPartURLs(t *testing.T) {
 	have := []types.Part{
-		{PartNumber: aws.Int32(1)},
-		{PartNumber: aws.Int32(3)},
+		{PartNumber: aws.Int32(1), Size: aws.Int64(8 << 20), ETag: aws.String(`"e1"`)},
+		{PartNumber: aws.Int32(2), Size: aws.Int64(4 << 20), ETag: aws.String(`"trunc"`)}, // wrong size -> must be re-uploaded
+		{PartNumber: aws.Int32(3), Size: aws.Int64(4 << 20), ETag: aws.String(`"e3"`)},
 	}
 	got := missingParts(20<<20, 8<<20, have)
 	if len(got) != 1 || got[0] != 2 {
 		t.Fatalf("missingParts = %v, want [2]", got)
+	}
+	if _, _, ok := validateCompletedParts(20<<20, 8<<20, have); ok {
+		t.Fatal("validateCompletedParts accepted truncated part 2")
+	}
+	have[1].Size = aws.Int64(8 << 20)
+	completed, gotBytes, ok := validateCompletedParts(20<<20, 8<<20, have)
+	if !ok || gotBytes != 20<<20 || len(completed) != 3 || aws.ToString(completed[1].ETag) != `"trunc"` {
+		t.Fatalf("validateCompletedParts = (%+v, %d, %v)", completed, gotBytes, ok)
+	}
+
+	bl, err := blob.New("http://127.0.0.1:8333", "us-east-1", "ak", "sk", "upseek")
+	if err != nil {
+		t.Fatalf("blob.New: %v", err)
+	}
+	s := &Server{blob: bl}
+	urls := s.signPartURLs("uploads/test-uuid.mp4", "upload-123", 20<<20, 8<<20, []int{1, 2, 3}, time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC))
+	if len(urls) != 3 {
+		t.Fatalf("len(urls) = %d, want 3", len(urls))
+	}
+	if !strings.HasPrefix(urls[1], "/upseek/uploads/test-uuid.mp4?") || !strings.Contains(urls[1], "partNumber=1") || !strings.Contains(urls[1], "content-length") {
+		t.Fatalf("unexpected part 1 url: %q", urls[1])
+	}
+	if !strings.Contains(urls[2], "partNumber=2") || !strings.Contains(urls[2], "uploadId=upload-123") {
+		t.Fatalf("unexpected part 2 url: %q", urls[2])
+	}
+
+	// Batch cap: signing 300 missing parts caps response at maxPresignBatch (128).
+	many := make([]int, 300)
+	for i := range many {
+		many[i] = i + 1
+	}
+	capped := s.signPartURLs("uploads/big.mp4", "upload-big", 300*(8<<20), 8<<20, many, time.Now())
+	if len(capped) != maxPresignBatch {
+		t.Fatalf("len(capped) = %d, want %d", len(capped), maxPresignBatch)
+	}
+
+	// Non-sliding 20h max lifetime cap (< S3 24h abort-multipart lifecycle).
+	t0 := time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC)
+	if rem := sessionRemainingTTL(t0.Unix(), t0.Add(19*time.Hour)); rem != 1*time.Hour {
+		t.Fatalf("sessionRemainingTTL(19h) = %v, want 1h", rem)
+	}
+	if rem := sessionRemainingTTL(t0.Unix(), t0.Add(21*time.Hour)); rem != 0 {
+		t.Fatalf("sessionRemainingTTL(21h) = %v, want 0", rem)
 	}
 }
 
@@ -101,7 +148,7 @@ func TestUploadSessionBoundsConstants(t *testing.T) {
 	if maxUploadTotalSize != 32<<30 {
 		t.Fatalf("maxUploadTotalSize = %d, want 32 GiB", maxUploadTotalSize)
 	}
-	if uploadCASGrace <= uploadSessionTTL {
-		t.Fatalf("uploadCASGrace (%s) must exceed uploadSessionTTL (%s)", uploadCASGrace, uploadSessionTTL)
+	if objgc.StageGrace <= uploadSessionTTL {
+		t.Fatalf("objgc.StageGrace (%s) must exceed uploadSessionTTL (%s)", objgc.StageGrace, uploadSessionTTL)
 	}
 }

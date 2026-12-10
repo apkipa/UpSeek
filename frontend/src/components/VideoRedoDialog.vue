@@ -84,7 +84,7 @@ const options = computed<RedoOption[]>(() => {
       title: '时间轴雪碧图',
       desc: '从已归档原视频流按当前母版配置重新截取悬停预览雪碧图（零外网请求）。',
       icon: LayoutGrid,
-      badge: v.has_video && !v.sprite_hash && v.sprite_status !== 'EMPTY' ? { text: '待生成' } : undefined,
+      badge: v.has_video && !v.sprite_url && v.sprite_status !== 'EMPTY' ? { text: '待生成' } : undefined,
       disabledReason: hasActiveSlot(['SPRITE', 'FETCH', 'DEMUX', 'SUMMARY'])
         ? '相关任务运行中'
         : v.media_status !== 'READY'

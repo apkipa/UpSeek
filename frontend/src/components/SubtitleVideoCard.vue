@@ -44,7 +44,7 @@ function jumpTo(url: string | undefined) {
     :video-id="video.video_item_id"
     :title="video.title"
     :part-title="video.part_title"
-    :cover-hash="video.cover_hash"
+    :cover-url="video.cover_url"
     :creator-id="video.creator_id"
     :creator-name="video.creator_name"
     :ingest-mode="video.ingest_mode"

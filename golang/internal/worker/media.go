@@ -67,12 +67,15 @@ func (r *Runner) runMediaFetch(ctx context.Context, wm queue.WorkMessage) (queue
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	if r.isCancelled(ctx, wm.TaskID) {
+	if r.isCancelled(ctx, wm.TaskID, wm.DispatchGen) {
 		return queue.DoneResult{}, errTaskCancelled
 	}
 
+	if wm.Out.Audio == "" || wm.Out.Video == "" {
+		return queue.DoneResult{}, errors.New("FETCH missing pre-allocated out.audio or out.video key")
+	}
+
 	hc := &http.Client{Timeout: 30 * time.Minute}
-	prefix := blob.TmpAttemptPrefix(wm.TaskID, wm.Attempt)
 
 	var res queue.DoneResult
 	res.OwnerSpace = meta.OwnerSpaceURL
@@ -83,36 +86,32 @@ func (r *Runner) runMediaFetch(ctx context.Context, wm queue.WorkMessage) (queue
 
 	r.emitProgress(ctx, wm, 30, "下载音频流")
 	r.emitLog(ctx, wm, "info", "开始下载音频流")
-	audioTmpKey := prefix + "audio.m4s"
-	audioHash, audioSize, err := r.blob.IngestURL(ctx, hc, streams.Audio.URL, streams.Audio.Headers, audioTmpKey, 8<<20)
-	if err != nil {
+	if _, err := r.blob.IngestURLNoHash(ctx, hc, streams.Audio.URL, streams.Audio.Headers, wm.Out.Audio, 8<<20); err != nil {
 		return queue.DoneResult{}, fmt.Errorf("audio: %w", err)
 	}
-	res.Audio = &queue.StagedBlob{TmpKey: audioTmpKey, SHA256: audioHash, Size: audioSize}
+	res.AudioKey = wm.Out.Audio
 
-	if r.isCancelled(ctx, wm.TaskID) {
+	if r.isCancelled(ctx, wm.TaskID, wm.DispatchGen) {
 		return queue.DoneResult{}, errTaskCancelled
 	}
 
 	r.emitProgress(ctx, wm, 50, "下载视频流")
 	r.emitLog(ctx, wm, "info", "开始下载视频流")
-	videoTmpKey := prefix + "video.m4s"
-	videoHash, videoSize, err := r.blob.IngestURL(ctx, hc, streams.Video.URL, streams.Video.Headers, videoTmpKey, 8<<20)
-	if err != nil {
+	if _, err := r.blob.IngestURLNoHash(ctx, hc, streams.Video.URL, streams.Video.Headers, wm.Out.Video, 8<<20); err != nil {
 		return queue.DoneResult{}, fmt.Errorf("video: %w", err)
 	}
-	res.Video = &queue.StagedBlob{TmpKey: videoTmpKey, SHA256: videoHash, Size: videoSize}
+	res.VideoKey = wm.Out.Video
 
-	if r.isCancelled(ctx, wm.TaskID) {
+	if r.isCancelled(ctx, wm.TaskID, wm.DispatchGen) {
 		return queue.DoneResult{}, errTaskCancelled
 	}
-	r.emitProgress(ctx, wm, 70, "音视频流已写入暂存区")
+	r.emitProgress(ctx, wm, 70, "音视频流下载完成")
 	r.emitLog(ctx, wm, "info", "音视频流下载完成")
 
 	// Cover: prefer platform cover image; if missing or broken, log warning and
 	// fall back to decoding the first non-black frame of the video stream.
 	coverOK := false
-	if meta.CoverURL != "" {
+	if meta.CoverURL != "" && wm.Out.Cover != "" {
 		coverPath := filepath.Join(dir, "cover.img")
 		if _, derr := blob.DownloadURLToFile(ctx, hc, meta.CoverURL, streams.Audio.Headers, coverPath); derr != nil {
 			slog.Warn("download platform cover failed, falling back to video frame", "task_id", wm.TaskID, "url", meta.CoverURL, "err", derr)
@@ -122,23 +121,19 @@ func (r *Runner) runMediaFetch(ctx context.Context, wm queue.WorkMessage) (queue
 		} else if webp, werr := imageio.Thumbnail(raw, 640, 80); werr != nil {
 			slog.Warn("transcode platform cover failed, falling back to video frame", "task_id", wm.TaskID, "err", werr)
 			r.emitLog(ctx, wm, "warn", "平台封面解码失败，回退为首帧截取")
+		} else if uerr := r.blob.PutBytesWithCache(ctx, wm.Out.Cover, webp, "image/webp", blob.CacheControlImmutable); uerr != nil {
+			slog.Warn("write cover failed", "task_id", wm.TaskID, "err", uerr)
 		} else {
-			coverTmpKey := prefix + "cover.webp"
-			if cHash, cSize, uerr := r.blob.PutBytesHashed(ctx, coverTmpKey, webp, "image/webp"); uerr != nil {
-				slog.Warn("stage cover failed", "task_id", wm.TaskID, "err", uerr)
-			} else {
-				res.Cover = &queue.StagedBlob{TmpKey: coverTmpKey, SHA256: cHash, Size: cSize}
-				coverOK = true
-			}
+			res.CoverKey = wm.Out.Cover
+			coverOK = true
 		}
 	}
-	if !coverOK {
+	if !coverOK && wm.Out.Cover != "" {
 		localVideo := filepath.Join(dir, "fallback_video.m4s")
-		if derr := r.blob.DownloadTo(ctx, videoTmpKey, localVideo); derr == nil {
+		if derr := r.blob.DownloadTo(ctx, wm.Out.Video, localVideo); derr == nil {
 			if webp, dur, ferr := extractFirstCover(localVideo); ferr == nil && len(webp) > 0 {
-				coverTmpKey := prefix + "cover.webp"
-				if cHash, cSize, uerr := r.blob.PutBytesHashed(ctx, coverTmpKey, webp, "image/webp"); uerr == nil {
-					res.Cover = &queue.StagedBlob{TmpKey: coverTmpKey, SHA256: cHash, Size: cSize}
+				if uerr := r.blob.PutBytesWithCache(ctx, wm.Out.Cover, webp, "image/webp", blob.CacheControlImmutable); uerr == nil {
+					res.CoverKey = wm.Out.Cover
 				}
 				if res.DurationSec == nil && dur > 0 {
 					d := dur
@@ -148,17 +143,16 @@ func (r *Runner) runMediaFetch(ctx context.Context, wm queue.WorkMessage) (queue
 		}
 	}
 
-	// Creator avatar: always fetch & normalize to 256p WebP when available;
-	// Master deduplicates identical avatar_hash values via CAS.
-	if meta.OwnerAvatarURL != "" {
+	// Creator avatar: fetch & normalize to 256p WebP when available, writing
+	// directly to pre-allocated avatars/{creator_id}/avatar_{tok}.webp.
+	if meta.OwnerAvatarURL != "" && wm.Out.Avatar != "" {
 		avatarPath := filepath.Join(dir, "avatar.img")
 		if _, derr := blob.DownloadURLToFile(ctx, hc, meta.OwnerAvatarURL, streams.Audio.Headers, avatarPath); derr != nil {
 			slog.Warn("download creator avatar failed", "task_id", wm.TaskID, "url", meta.OwnerAvatarURL, "err", derr)
 		} else if raw, rerr := os.ReadFile(avatarPath); rerr == nil {
 			if webp, werr := imageio.Thumbnail(raw, 256, 80); werr == nil {
-				avatarTmpKey := prefix + "avatar.webp"
-				if aHash, aSize, uerr := r.blob.PutBytesHashed(ctx, avatarTmpKey, webp, "image/webp"); uerr == nil {
-					res.Avatar = &queue.StagedBlob{TmpKey: avatarTmpKey, SHA256: aHash, Size: aSize}
+				if uerr := r.blob.PutBytesWithCache(ctx, wm.Out.Avatar, webp, "image/webp", blob.CacheControlImmutable); uerr == nil {
+					res.AvatarKey = wm.Out.Avatar
 				}
 			}
 		}
@@ -179,26 +173,27 @@ func (r *Runner) runMediaFetch(ctx context.Context, wm queue.WorkMessage) (queue
 	r.emitLog(ctx, wm, "info", "平台字幕状态："+res.CCState)
 
 	if state == extractor.CCFound {
+		if wm.Out.CC == "" {
+			return queue.DoneResult{}, errors.New("FETCH missing pre-allocated out.cc key")
+		}
 		raw, err := json.Marshal(segs)
 		if err != nil {
 			return queue.DoneResult{}, err
 		}
-		ccTmpKey := prefix + "cc.json"
-		ccHash, ccSize, err := r.blob.PutBytesHashed(ctx, ccTmpKey, raw, "application/json")
-		if err != nil {
-			return queue.DoneResult{}, fmt.Errorf("stage cc: %w", err)
+		if err := r.blob.PutBytes(ctx, wm.Out.CC, raw, "application/json"); err != nil {
+			return queue.DoneResult{}, fmt.Errorf("write cc: %w", err)
 		}
-		res.CC = &queue.StagedBlob{TmpKey: ccTmpKey, SHA256: ccHash, Size: ccSize}
+		res.CCKey = wm.Out.CC
 	}
 
 	return res, nil
 }
 
 // runMediaDemux prepares cover, duration, and demuxed audio for a video
-// uploaded by the browser and already promoted into blobs/{video_hash}.
+// uploaded directly into uploads/{uuid}.{ext}.
 func (r *Runner) runMediaDemux(ctx context.Context, wm queue.WorkMessage) (queue.DoneResult, error) {
-	if wm.VideoHash == "" {
-		return queue.DoneResult{}, errors.New("demux missing video_hash")
+	if wm.VideoKey == "" {
+		return queue.DoneResult{}, errors.New("demux missing video_key")
 	}
 
 	dir, err := os.MkdirTemp("", "upseek-demux-")
@@ -211,15 +206,14 @@ func (r *Runner) runMediaDemux(ctx context.Context, wm queue.WorkMessage) (queue
 	r.emitLog(ctx, wm, "info", "开始提取本地上传视频元数据、首帧封面与音轨")
 
 	localVideo := filepath.Join(dir, "video.mp4")
-	if err := r.blob.DownloadTo(ctx, blob.CASKey(wm.VideoHash), localVideo); err != nil {
-		return queue.DoneResult{}, fmt.Errorf("download video blob: %w", err)
+	if err := r.blob.DownloadTo(ctx, wm.VideoKey, localVideo); err != nil {
+		return queue.DoneResult{}, fmt.Errorf("download video object: %w", err)
 	}
-	if r.isCancelled(ctx, wm.TaskID) {
+	if r.isCancelled(ctx, wm.TaskID, wm.DispatchGen) {
 		return queue.DoneResult{}, errTaskCancelled
 	}
 
 	var res queue.DoneResult
-	prefix := blob.TmpAttemptPrefix(wm.TaskID, wm.Attempt)
 
 	r.emitProgress(ctx, wm, 40, "截取首帧封面与探测时长")
 	coverWebP, durSec, err := extractFirstCover(localVideo)
@@ -230,16 +224,14 @@ func (r *Runner) runMediaDemux(ctx context.Context, wm queue.WorkMessage) (queue
 		d := durSec
 		res.DurationSec = &d
 	}
-	if len(coverWebP) > 0 {
-		coverTmpKey := prefix + "cover.webp"
-		cHash, cSize, err := r.blob.PutBytesHashed(ctx, coverTmpKey, coverWebP, "image/webp")
-		if err != nil {
-			return queue.DoneResult{}, fmt.Errorf("stage cover: %w", err)
+	if len(coverWebP) > 0 && wm.Out.Cover != "" {
+		if err := r.blob.PutBytesWithCache(ctx, wm.Out.Cover, coverWebP, "image/webp", blob.CacheControlImmutable); err != nil {
+			return queue.DoneResult{}, fmt.Errorf("write cover: %w", err)
 		}
-		res.Cover = &queue.StagedBlob{TmpKey: coverTmpKey, SHA256: cHash, Size: cSize}
+		res.CoverKey = wm.Out.Cover
 	}
 
-	if r.isCancelled(ctx, wm.TaskID) {
+	if r.isCancelled(ctx, wm.TaskID, wm.DispatchGen) {
 		return queue.DoneResult{}, errTaskCancelled
 	}
 
@@ -252,13 +244,13 @@ func (r *Runner) runMediaDemux(ctx context.Context, wm queue.WorkMessage) (queue
 		}
 		return queue.DoneResult{}, fmt.Errorf("remux audio: %w", err)
 	}
-
-	audioTmpKey := prefix + "audio.mka"
-	audioHash, audioSize, err := r.blob.UploadFileMultipart(ctx, audioTmpKey, localAudio, 8<<20)
-	if err != nil {
-		return queue.DoneResult{}, fmt.Errorf("stage audio: %w", err)
+	if wm.Out.Audio == "" {
+		return queue.DoneResult{}, errors.New("demux missing pre-allocated out.audio key")
 	}
-	res.Audio = &queue.StagedBlob{TmpKey: audioTmpKey, SHA256: audioHash, Size: audioSize}
+	if _, err := r.blob.UploadFileMultipartNoHash(ctx, wm.Out.Audio, localAudio, 8<<20); err != nil {
+		return queue.DoneResult{}, fmt.Errorf("write audio: %w", err)
+	}
+	res.AudioKey = wm.Out.Audio
 	r.emitLog(ctx, wm, "info", "首帧封面与独立音轨提取完成")
 	return res, nil
 }

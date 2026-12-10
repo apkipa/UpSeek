@@ -77,7 +77,7 @@ func (s *Service) consumeMemoryLoop(ctx context.Context, mem *queue.MemoryTransp
 							return
 						}
 					}
-					_ = s.FailTask(ctx, msg.TaskID, "close_failed")
+					_ = s.FailTaskWithGen(ctx, msg.TaskID, msg.DispatchGen, "close_failed")
 				}(dm)
 			}
 		}
@@ -223,8 +223,9 @@ func (s *Service) consumeDLQOnce(ctx context.Context, endpoint, accessKey, secre
 
 func (s *Service) handleDeadLetter(ctx context.Context, body []byte) error {
 	var envelope struct {
-		TaskID uint64 `json:"task_id"`
-		Kind   string `json:"kind"`
+		TaskID      uint64 `json:"task_id"`
+		DispatchGen int64  `json:"dispatch_gen"`
+		Kind        string `json:"kind"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		slog.Error("mq dead letter discarded", "err", err, "body_len", len(body))
@@ -238,7 +239,7 @@ func (s *Service) handleDeadLetter(ctx context.Context, body []byte) error {
 		slog.Error("mq dead letter discarded", "reason", "no task_id", "body_len", len(body))
 		return nil
 	}
-	if err := s.FailTask(ctx, envelope.TaskID, "dead_letter"); err != nil {
+	if err := s.FailTaskWithGen(ctx, envelope.TaskID, envelope.DispatchGen, "dead_letter"); err != nil {
 		return fmt.Errorf("handleDeadLetter: %w", err)
 	}
 	return nil

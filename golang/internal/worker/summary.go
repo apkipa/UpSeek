@@ -15,7 +15,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"upseek/internal/blob"
 	"upseek/internal/infer"
 	"upseek/internal/queue"
 	"upseek/internal/sprite"
@@ -87,8 +86,8 @@ type summaryChapter struct {
 type summaryDoc struct {
 	OverallSummary string           `json:"overall_summary"`
 	Chapters       []summaryChapter `json:"chapters"`
-	SrcASRHash     string           `json:"src_asr_hash"`
-	SrcCCHash      string           `json:"src_cc_hash"`
+	SrcASRKey      string           `json:"src_asr_key"`
+	SrcCCKey       string           `json:"src_cc_key"`
 }
 
 func formatPromptTimecode(sec int, useHours bool) string {
@@ -108,12 +107,12 @@ func (r *Runner) runSummary(ctx context.Context, wm queue.WorkMessage) (queue.Do
 	spec := wm.ModelSpec
 
 	r.emitProgress(ctx, wm, 10, "读取双轨字幕对象")
-	if wm.CCHash == "" && wm.ASRHash == "" {
+	if wm.CCKey == "" && wm.ASRKey == "" {
 		r.emitProgress(ctx, wm, 95, "无可用字幕，按空导读收尾")
 		r.emitLog(ctx, wm, "info", "双轨字幕皆为空，跳过 AI 导读生成并按 EMPTY 收尾")
 		return queue.DoneResult{}, nil
 	}
-	subs, err := r.buildSubtitlePrompt(ctx, wm.CCHash, wm.ASRHash, wm.DurationSec)
+	subs, err := r.buildSubtitlePrompt(ctx, wm.CCKey, wm.ASRKey, wm.DurationSec)
 	if err != nil {
 		return queue.DoneResult{}, err
 	}
@@ -121,6 +120,9 @@ func (r *Runner) runSummary(ctx context.Context, wm queue.WorkMessage) (queue.Do
 		r.emitProgress(ctx, wm, 95, "无可用字幕，按空导读收尾")
 		r.emitLog(ctx, wm, "info", "字幕文本为空，跳过 AI 导读生成并按 EMPTY 收尾")
 		return queue.DoneResult{}, nil
+	}
+	if wm.Out.Summary == "" {
+		return queue.DoneResult{}, errors.New("SUMMARY missing pre-allocated out.summary key")
 	}
 	r.emitLog(ctx, wm, "info", fmt.Sprintf("字幕素材 %d 字节，准备以流式协议请求摘要模型 %s", len(subs), spec.Model))
 
@@ -173,23 +175,21 @@ func (r *Runner) runSummary(ctx context.Context, wm queue.WorkMessage) (queue.Do
 	if err != nil {
 		return queue.DoneResult{}, err
 	}
-	doc.SrcASRHash = wm.ASRHash
-	doc.SrcCCHash = wm.CCHash
+	doc.SrcASRKey = wm.ASRKey
+	doc.SrcCCKey = wm.CCKey
 
 	out, err := json.Marshal(doc)
 	if err != nil {
 		return queue.DoneResult{}, err
 	}
-	tmpKey := blob.TmpAttemptPrefix(wm.TaskID, wm.Attempt) + "summary.json"
-	hashHex, size, err := r.blob.PutBytesHashed(ctx, tmpKey, out, "application/json")
-	if err != nil {
-		return queue.DoneResult{}, fmt.Errorf("stage summary: %w", err)
+	if err := r.blob.PutBytes(ctx, wm.Out.Summary, out, "application/json"); err != nil {
+		return queue.DoneResult{}, fmt.Errorf("write summary: %w", err)
 	}
 	r.emitProgress(ctx, wm, 92, fmt.Sprintf("已生成 %d 个导读章节", len(doc.Chapters)))
 	r.emitLog(ctx, wm, "info", fmt.Sprintf("AI 导读生成完成：%d 个章节", len(doc.Chapters)))
 
 	return queue.DoneResult{
-		Summary: &queue.StagedBlob{TmpKey: tmpKey, SHA256: hashHex, Size: size},
+		SummaryKey: wm.Out.Summary,
 	}, nil
 }
 
@@ -247,8 +247,8 @@ func (r *Runner) tryVisionSummary(
 		sumCfg.MaxSheets = wm.SummarySprite.MaxSheets
 	}
 
-	if wm.SpriteHash != "" && sumCfg.MaxSheets > 0 {
-		if packBytes, gerr := r.blob.GetBytes(ctx, blob.CASKey(wm.SpriteHash)); gerr == nil && len(packBytes) > 0 {
+	if wm.SpriteKey != "" && sumCfg.MaxSheets > 0 {
+		if packBytes, gerr := r.blob.GetBytes(ctx, wm.SpriteKey); gerr == nil && len(packBytes) > 0 {
 			sheets, berr := sprite.BuildContactSheets(packBytes, float64(wm.DurationSec), sumCfg)
 			if berr != nil {
 				slog.Warn("resample contact sheets failed, falling back to cover", "task_id", wm.TaskID, "err", berr)
@@ -275,8 +275,8 @@ func (r *Runner) tryVisionSummary(
 		}
 	}
 
-	if wm.CoverHash != "" {
-		if coverBytes, cerr := r.blob.GetBytes(ctx, blob.CASKey(wm.CoverHash)); cerr == nil && len(coverBytes) > 0 {
+	if wm.CoverKey != "" {
+		if coverBytes, cerr := r.blob.GetBytes(ctx, wm.CoverKey); cerr == nil && len(coverBytes) > 0 {
 			dataURI := "data:image/webp;base64," + base64.StdEncoding.EncodeToString(coverBytes)
 			raw, verr := vl.CompleteJSONWithImage(streamCtx, summarySystemPrompt, basePrompt, dataURI, summarySchema)
 			if verr == nil {
@@ -289,7 +289,7 @@ func (r *Runner) tryVisionSummary(
 			}
 			return nil, verr
 		} else if cerr != nil {
-			slog.Warn("read cover blob for vision summary failed, falling back to text", "task_id", wm.TaskID, "err", cerr)
+			slog.Warn("read cover object for vision summary failed, falling back to text", "task_id", wm.TaskID, "err", cerr)
 		}
 	}
 	return nil, nil
@@ -480,8 +480,8 @@ func parseAndValidateSummary(raw []byte, durationSec int) (summaryDoc, error) {
 	return doc, nil
 }
 
-func (r *Runner) buildSubtitlePrompt(ctx context.Context, ccHash, asrHash string, durationSec int) (string, error) {
-	hasBoth := ccHash != "" && asrHash != ""
+func (r *Runner) buildSubtitlePrompt(ctx context.Context, ccKey, asrKey string, durationSec int) (string, error) {
+	hasBoth := ccKey != "" && asrKey != ""
 	useHours := durationSec >= 3600
 	perTrackRuneBudget := maxSubtitlePromptRunes
 	if hasBoth {
@@ -489,17 +489,17 @@ func (r *Runner) buildSubtitlePrompt(ctx context.Context, ccHash, asrHash string
 	}
 
 	var b strings.Builder
-	appendTrack := func(header, hashHex string) error {
-		if hashHex == "" {
+	appendTrack := func(header, subKey string) error {
+		if subKey == "" {
 			return nil
 		}
-		raw, err := r.blob.GetBytes(ctx, blob.CASKey(hashHex))
+		raw, err := r.blob.GetBytes(ctx, subKey)
 		if err != nil {
-			return fmt.Errorf("read subtitle blob %s: %w", hashHex, err)
+			return fmt.Errorf("read subtitle object %s: %w", subKey, err)
 		}
 		var segs []subtitle.Segment
 		if err := json.Unmarshal(raw, &segs); err != nil {
-			return fmt.Errorf("decode subtitle blob %s: %w", hashHex, err)
+			return fmt.Errorf("decode subtitle object %s: %w", subKey, err)
 		}
 
 		lines := make([]string, 0, len(segs))
@@ -564,10 +564,10 @@ func (r *Runner) buildSubtitlePrompt(ctx context.Context, ccHash, asrHash string
 		ccHeader  = "=== 原生 CC 字幕（源站字幕轨，准确度高） ==="
 		asrHeader = "=== ASR 自动语音识别字幕（可能含同音错别字或歌声/外语误识，请结合标题、简介与画面文字甄别，勿照搬不通顺错词） ==="
 	)
-	if err := appendTrack(ccHeader, ccHash); err != nil {
+	if err := appendTrack(ccHeader, ccKey); err != nil {
 		return "", err
 	}
-	if err := appendTrack(asrHeader, asrHash); err != nil {
+	if err := appendTrack(asrHeader, asrKey); err != nil {
 		return "", err
 	}
 	return b.String(), nil

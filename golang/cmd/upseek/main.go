@@ -15,12 +15,12 @@ import (
 
 	"upseek/internal/auth"
 	"upseek/internal/blob"
-	"upseek/internal/cas"
 	"upseek/internal/config"
 	"upseek/internal/db"
 	"upseek/internal/extractor"
 	"upseek/internal/httpapi"
 	"upseek/internal/logging"
+	"upseek/internal/objgc"
 	"upseek/internal/orchestrator"
 	"upseek/internal/progress"
 	"upseek/internal/providers"
@@ -108,7 +108,13 @@ func main() {
 	}
 	defer func() { _ = database.Close() }()
 
-	if err := database.Migrate(ctx); err != nil {
+	storage, err := blob.New(cfg.S3Endpoint, cfg.S3Region, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Bucket)
+	if err != nil {
+		fail("s3", "err", err)
+	}
+	storage.WithPublicEndpoint(cfg.S3PublicEndpoint)
+
+	if err := database.Migrate(ctx, storage); err != nil {
 		fail("migrate", "err", err)
 	}
 	if err := database.BootstrapAdmin(ctx, cfg.AdminUsername, cfg.AdminPassword); err != nil {
@@ -138,11 +144,6 @@ func main() {
 		fail("redis-cache", "err", err)
 	}
 	cancelCache()
-
-	storage, err := blob.New(cfg.S3Endpoint, cfg.S3Region, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Bucket)
-	if err != nil {
-		fail("s3", "err", err)
-	}
 
 	idx, err := search.OpenIndex(cfg.BleveRoot, orchestrator.CurrentNormVersion)
 	if err != nil {
@@ -181,7 +182,7 @@ func main() {
 	} else if n > 0 {
 		slog.Info("meta index rebuilt", "docs", n)
 	}
-	visualSvc := search.NewVisualService(vectors, database, cache, cfgStore, extractors, search.DefaultVisualK)
+	visualSvc := search.NewVisualService(vectors, database, cache, cfgStore, extractors, search.DefaultVisualK).WithBlob(storage)
 
 	orch := orchestrator.New(database.DB, storage).
 		WithDocCache(cache).
@@ -243,7 +244,7 @@ func main() {
 	}
 
 	go orch.RunRecoverStale(ctx, 5*time.Minute)
-	go cas.RunGC(ctx, database.DB, storage, 5*time.Minute)
+	go objgc.RunGC(ctx, database.DB, storage, 1*time.Minute)
 	go retention.Run(ctx, database, cfgStore, 24*time.Hour, retention.Hooks{Live: live, Hub: hub})
 
 	sessions := auth.NewSessions(core, cfg.SessionTTL)

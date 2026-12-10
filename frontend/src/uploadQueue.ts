@@ -1,5 +1,5 @@
 import { computed, reactive } from 'vue'
-import { ApiError, api, type ExistingVideoHint, type UploadCompletePayload } from './api'
+import { ApiError, S3PartUploadError, api, type ExistingVideoHint, type UploadCompletePayload } from './api'
 import { confirmDialog } from './dialog'
 import { friendlyError } from './errors'
 import { sha256File } from './fileHash'
@@ -19,6 +19,7 @@ const RESUME_KEY = 'upseek.upload.resume.v2'
 const RESUME_MAX_AGE_MS = 12 * 3600 * 1000
 const RESUME_MAX_ENTRIES = 30
 const AUTO_DISMISS_DONE_MS = 4500
+const PRESIGN_BATCH_SIZE = 128
 
 export type UploadJobStatus = 'queued' | 'uploading' | 'done' | 'error' | 'cancelled'
 
@@ -164,18 +165,18 @@ function dropResume(f: File) {
   writeResumeRecords(all)
 }
 
-function promptDuplicateVideo(existing: ExistingVideoHint): Promise<boolean> {
+function promptExistingDuplicate(existing: ExistingVideoHint): Promise<boolean> {
   const who = existing.creator_name ? '（创作者：' + existing.creator_name + '）' : ''
   return confirmDialog({
-    title: '检测到相同视频内容（CAS 秒传）',
+    title: '该视频内容已归档',
     message:
       '归档库中已存在相同内容的视频《' +
       existing.title +
       '》' +
       who +
-      '。点击「继续秒传新建」将 0 字节秒传创建新条目；点击「查看已有归档」直接打开该视频。',
-    confirmText: '继续秒传新建',
-    cancelText: '查看已有归档',
+      '，无需重复上传。是否直接打开已有归档？',
+    confirmText: '查看已有归档',
+    cancelText: '留在当前页',
   })
 }
 
@@ -234,6 +235,9 @@ export async function cancelUploadJob(id: string): Promise<void> {
     return
   }
   currentCancelRequested = true
+  // Clear resume before aborting & awaiting uploadAbort so a queued retry for
+  // the same file cannot have its newly created resume entry wiped afterwards.
+  dropResume(job.file)
   job.prehashAbort?.()
   currentAbort?.abort()
   job.phase = '正在取消'
@@ -243,7 +247,6 @@ export async function cancelUploadJob(id: string): Promise<void> {
   if (sid) {
     await api.uploadAbort(sid).catch(() => undefined)
   }
-  dropResume(job.file)
 }
 
 export function cancelAllUploads(): void {
@@ -314,7 +317,6 @@ async function runSingleJob(job: UploadJob): Promise<void> {
     updateUpload(job.phase, clamped)
   }
 
-  let forceDuplicate = false
   try {
     setJobPhase('计算文件摘要')
     let digest = ''
@@ -347,6 +349,7 @@ async function runSingleJob(job: UploadJob): Promise<void> {
       {
         creator_id: job.creatorId,
         source_url: job.sourceUrl || undefined,
+        filename: job.file.name,
         file_sha256: digest,
         total_size: job.file.size,
         resume_session_id: resumeSessionId,
@@ -361,32 +364,12 @@ async function runSingleJob(job: UploadJob): Promise<void> {
       throw new DOMException('aborted', 'AbortError')
     }
 
-    if (init.instant && init.existing_video) {
-      setJobPhase('检测到相同视频内容，等待确认')
-      const createNew = await promptDuplicateVideo(init.existing_video)
-      if (currentCancelRequested || signal.aborted) {
-        await api.uploadAbort(init.session_id).catch(() => undefined)
-        currentSessionId = ''
-        dropResume(job.file)
-        throw new DOMException('aborted', 'AbortError')
-      }
-      if (!createNew) {
-        const targetId = init.existing_video.id
-        await api.uploadAbort(init.session_id).catch(() => undefined)
-        currentSessionId = ''
-        dropResume(job.file)
-        const idx = uploadQueue.jobs.findIndex((j) => j.id === job.id)
-        if (idx >= 0) uploadQueue.jobs.splice(idx, 1)
-        emitCompleted({ jobId: job.id, id: targetId, title: job.title, existing: true })
-        return
-      }
-      forceDuplicate = true
-    }
-
     const missing = init.missing_parts
     const total = init.total_parts
-    if (init.instant || missing.length === 0) {
-      setJobPhase(init.instant ? 'CAS 秒传命中，正在创建归档' : '分片已齐备，正在校验归档')
+    const partUrls: Record<string, string> = { ...(init.part_urls ?? {}) }
+
+    if (missing.length === 0) {
+      setJobPhase('分片已齐备，正在校验归档')
       setJobProgress(100)
     } else {
       saveResume(job.file, {
@@ -396,6 +379,49 @@ async function runSingleJob(job: UploadJob): Promise<void> {
         name: job.file.name,
         lastModified: job.file.lastModified,
       })
+
+      // Separate worker-group abort controller so a part-upload failure stops
+      // sibling workers without tripping the outer user-cancellation branch.
+      const partAbort = new AbortController()
+      const forwardUserAbort = () => partAbort.abort()
+      if (signal.aborted) partAbort.abort()
+      else signal.addEventListener('abort', forwardUserAbort, { once: true })
+
+      const uploadedParts = new Set<number>()
+      let inflightSign: Promise<void> | null = null
+
+      const getPartUrl = async (partNumber: number, expiredUrl?: string): Promise<string> => {
+        const key = String(partNumber)
+        if (!expiredUrl && partUrls[key]) return partUrls[key]
+        if (expiredUrl && partUrls[key] && partUrls[key] !== expiredUrl) {
+          return partUrls[key]
+        }
+        if (!inflightSign) {
+          inflightSign = (async () => {
+            if (expiredUrl) {
+              for (const k of Object.keys(partUrls)) {
+                delete partUrls[k]
+              }
+            }
+            const remaining = missing.filter((p) => !uploadedParts.has(p) && !partUrls[String(p)])
+            if (!uploadedParts.has(partNumber) && !remaining.includes(partNumber)) {
+              remaining.unshift(partNumber)
+            }
+            const batch = remaining.slice(0, PRESIGN_BATCH_SIZE)
+            if (batch.length === 0) return
+            const refreshed = await api.uploadSignParts(init.session_id, batch, partAbort.signal)
+            Object.assign(partUrls, refreshed.part_urls)
+          })().finally(() => {
+            inflightSign = null
+          })
+        }
+        await inflightSign
+        if (!partUrls[key]) {
+          throw new Error('storage_error: missing presigned URL for part ' + partNumber)
+        }
+        return partUrls[key]
+      }
+
       const partBytes = (partNumber: number) => {
         const start = (partNumber - 1) * init.part_size
         const end = Math.min(start + init.part_size, job.file.size)
@@ -410,31 +436,51 @@ async function runSingleJob(job: UploadJob): Promise<void> {
 
       const worker = async () => {
         while (firstError === null) {
-          if (signal.aborted) throw new DOMException('aborted', 'AbortError')
+          if (partAbort.signal.aborted) return
           const idx = cursor++
           if (idx >= missing.length) return
           const partNumber = missing[idx]
           const start = (partNumber - 1) * init.part_size
           const end = Math.min(start + init.part_size, job.file.size)
+          const slice = job.file.slice(start, end)
           try {
-            await api.uploadChunk(init.session_id, partNumber, job.file.slice(start, end), signal)
+            let partUrl = await getPartUrl(partNumber)
+            try {
+              await api.uploadPartToUrl(partUrl, slice, partAbort.signal)
+            } catch (partErr) {
+              if (partErr instanceof S3PartUploadError && partErr.status === 403 && !partAbort.signal.aborted) {
+                partUrl = await getPartUrl(partNumber, partUrl)
+                await api.uploadPartToUrl(partUrl, slice, partAbort.signal)
+              } else {
+                throw partErr
+              }
+            }
+            uploadedParts.add(partNumber)
+            delete partUrls[String(partNumber)]
             uploadedBytes += Math.max(0, end - start)
             finishedParts++
-            setJobPhase('并发上传分片 (' + finishedParts + '/' + total + ')')
+            setJobPhase('并发直传分片 (' + finishedParts + '/' + total + ')')
             setJobProgress((uploadedBytes / Math.max(1, job.file.size)) * 100)
           } catch (err) {
-            if (firstError === null) {
+            if (firstError === null && !currentCancelRequested && !signal.aborted) {
               firstError = err
-              currentAbort?.abort()
+              partAbort.abort()
             }
             return
           }
         }
       }
 
-      setJobPhase('并发上传分片 (' + finishedParts + '/' + total + ')')
-      setJobProgress((uploadedBytes / Math.max(1, job.file.size)) * 100)
-      await Promise.all(Array.from({ length: concurrency }, () => worker()))
+      try {
+        setJobPhase('并发直传分片 (' + finishedParts + '/' + total + ')')
+        setJobProgress((uploadedBytes / Math.max(1, job.file.size)) * 100)
+        await Promise.all(Array.from({ length: concurrency }, () => worker()))
+      } finally {
+        signal.removeEventListener('abort', forwardUserAbort)
+      }
+      if (currentCancelRequested || signal.aborted) {
+        throw new DOMException('aborted', 'AbortError')
+      }
       if (firstError !== null) throw firstError
     }
 
@@ -443,38 +489,8 @@ async function runSingleJob(job: UploadJob): Promise<void> {
       creator_id: job.creatorId,
       title: job.title,
       source_url: job.sourceUrl,
-      force_duplicate: forceDuplicate,
     }
-    let completed: Awaited<ReturnType<typeof api.uploadComplete>>
-    try {
-      completed = await api.uploadComplete(init.session_id, completeBody, signal)
-    } catch (e) {
-      if (e instanceof ApiError && e.code === 'duplicate_content' && e.existingVideo) {
-        setJobPhase('检测到相同视频内容，等待确认')
-        const createNew = await promptDuplicateVideo(e.existingVideo)
-        if (currentCancelRequested || signal.aborted) {
-          throw new DOMException('aborted', 'AbortError')
-        }
-        if (!createNew) {
-          const targetId = e.existingVideo.id
-          await api.uploadAbort(init.session_id).catch(() => undefined)
-          currentSessionId = ''
-          dropResume(job.file)
-          const idx = uploadQueue.jobs.findIndex((j) => j.id === job.id)
-          if (idx >= 0) uploadQueue.jobs.splice(idx, 1)
-          emitCompleted({ jobId: job.id, id: targetId, title: job.title, existing: true })
-          return
-        }
-        setJobPhase('正在秒传创建归档')
-        completed = await api.uploadComplete(
-          init.session_id,
-          { ...completeBody, force_duplicate: true },
-          signal,
-        )
-      } else {
-        throw e
-      }
-    }
+    const completed = await api.uploadComplete(init.session_id, completeBody, signal)
 
     currentSessionId = ''
     dropResume(job.file)
@@ -485,11 +501,31 @@ async function runSingleJob(job: UploadJob): Promise<void> {
     scheduleAutoDismiss(job.id)
     emitCompleted({ jobId: job.id, id: completed.id, title: job.title, existing: false })
   } catch (e) {
-    if (currentCancelRequested || (e as Error).name === 'AbortError' || signal.aborted) {
+    if (currentCancelRequested || signal.aborted) {
       job.status = 'cancelled'
       const idx = uploadQueue.jobs.findIndex((j) => j.id === job.id)
       if (idx >= 0) uploadQueue.jobs.splice(idx, 1)
       toast('已取消上传：' + job.title, 'info')
+      return
+    }
+    if (e instanceof ApiError && e.code === 'already_exists' && e.existingVideo) {
+      if (currentSessionId) {
+        void api.uploadAbort(currentSessionId).catch(() => undefined)
+        currentSessionId = ''
+      }
+      dropResume(job.file)
+      const target = e.existingVideo
+      const openIt = await promptExistingDuplicate(target)
+      if (openIt) {
+        const idx = uploadQueue.jobs.findIndex((j) => j.id === job.id)
+        if (idx >= 0) uploadQueue.jobs.splice(idx, 1)
+        emitCompleted({ jobId: job.id, id: target.id, title: job.title, existing: true })
+        return
+      }
+      job.status = 'error'
+      job.phase = '视频内容已归档'
+      job.error = friendlyError(e)
+      toast(job.error, 'info')
       return
     }
     if (e instanceof ApiError && e.code === 'already_exists' && e.existingVideoId) {
@@ -515,7 +551,8 @@ async function runSingleJob(job: UploadJob): Promise<void> {
     }
     if (
       e instanceof ApiError &&
-      ['sha256_mismatch', 'upload_session_not_found', 'upload_session_lost', 'instant_blob_missing', 'size_mismatch'].includes(e.code)
+      (['sha256_mismatch', 'upload_session_not_found', 'upload_session_lost'].includes(e.code) ||
+        e.code.startsWith('incomplete:'))
     ) {
       dropResume(job.file)
     }

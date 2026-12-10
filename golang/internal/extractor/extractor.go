@@ -82,8 +82,8 @@ type Meta struct {
 	OwnerUID      string
 	OwnerName     string
 	OwnerSpaceURL string
-	// OwnerAvatarURL lets FETCH stage the creator avatar into CAS, updating
-	// creator.avatar_hash when settled by Master.
+	// OwnerAvatarURL lets FETCH write the creator avatar directly to S3, updating
+	// creator.avatar_key when settled by Master.
 	OwnerAvatarURL string
 }
 

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"reflect"
 	"strconv"
@@ -39,11 +40,12 @@ type Config struct {
 	RedisCoreAddr  string `koanf:"redis.core_addr"`
 	RedisCacheAddr string `koanf:"redis.cache_addr"`
 
-	S3Endpoint  string `koanf:"s3.endpoint"`
-	S3AccessKey string `koanf:"s3.access_key"`
-	S3SecretKey string `koanf:"s3.secret_key"`
-	S3Region    string `koanf:"s3.region"`
-	S3Bucket    string `koanf:"s3.bucket"`
+	S3Endpoint       string `koanf:"s3.endpoint"`
+	S3PublicEndpoint string `koanf:"s3.public_endpoint"`
+	S3AccessKey      string `koanf:"s3.access_key"`
+	S3SecretKey      string `koanf:"s3.secret_key"`
+	S3Region         string `koanf:"s3.region"`
+	S3Bucket         string `koanf:"s3.bucket"`
 
 	QdrantURL    string `koanf:"qdrant.url"`
 	QdrantAPIKey string `koanf:"qdrant.api_key"`
@@ -187,11 +189,12 @@ func defaultMap() map[string]any {
 		"redis.core_addr":  "127.0.0.1:6380",
 		"redis.cache_addr": "127.0.0.1:6381",
 
-		"s3.endpoint":   "http://127.0.0.1:8333",
-		"s3.access_key": "upseek",
-		"s3.secret_key": "upseeksecret",
-		"s3.region":     "us-east-1",
-		"s3.bucket":     "upseek",
+		"s3.endpoint":        "http://127.0.0.1:8333",
+		"s3.public_endpoint": "",
+		"s3.access_key":      "upseek",
+		"s3.secret_key":      "upseeksecret",
+		"s3.region":          "us-east-1",
+		"s3.bucket":          "upseek",
 
 		"qdrant.url":     "http://127.0.0.1:6333",
 		"qdrant.api_key": "",
@@ -283,8 +286,25 @@ func validate(cfg *Config) error {
 	if cfg.Role == "worker" && cfg.InProcessDispatch {
 		return fmt.Errorf("dispatch.in_process cannot be enabled when role=worker")
 	}
+	cfg.S3Endpoint = strings.TrimSpace(cfg.S3Endpoint)
+	if cfg.S3Endpoint == "" {
+		return fmt.Errorf("s3.endpoint must not be empty")
+	}
+	if u, err := url.Parse(cfg.S3Endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("s3.endpoint: invalid http(s) URL %q", cfg.S3Endpoint)
+	}
 	if strings.TrimSpace(cfg.S3Bucket) == "" {
 		return fmt.Errorf("s3.bucket must not be empty")
+	}
+	cfg.S3PublicEndpoint = strings.TrimRight(strings.TrimSpace(cfg.S3PublicEndpoint), "/")
+	if cfg.S3PublicEndpoint != "" {
+		u, err := url.Parse(cfg.S3PublicEndpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("s3.public_endpoint: invalid http(s) URL %q", cfg.S3PublicEndpoint)
+		}
+		if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("s3.public_endpoint: must be a bare scheme://host[:port] origin without path, query, fragment, or userinfo (%q)", cfg.S3PublicEndpoint)
+		}
 	}
 	if cfg.SessionTTL <= 0 {
 		return fmt.Errorf("session.ttl must be positive")

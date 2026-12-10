@@ -6,29 +6,30 @@
 
 ## 架构决策
 
-### 全链路唯一摘要 `SHA-256`（废除 `CRC64NVME` 与客户端自报直写）
-- **背景**：早期曾设想复用 S3 原生 `CRC64NVME` 校验和加速对象去重，或信任客户端上传时自报的哈希直接落入正式前缀。
-- **问题**：`CRC64NVME` 属于非密码学校验和，不具备抗碰撞安全性；而在全局内容寻址（CAS）存储中，一旦允许未由服务端亲自字节级复核的对象进入 `blobs/xx/{hash}`，恶意或损坏客户端即可污染所有同哈希条目的共享资产（CAS 投毒）。
-- **结论**：全链路统一只用 **`SHA-256`**（数据库存 `BINARY(32)`）。客户端分片与 Worker 产出统一先写隔离暂存区 `tmp/`，**必须经服务端流式读取实际对象验算真实 `SHA-256` 一致后**，方可由 Master `Promote` 进 `blobs/`。
+### 不可变业务路径一步直写与本地上传唯一指纹判重（废除全量 `SHA-256` CAS、`CopyObject` 晋升与重复秒传建档）
+- **背景**：v2 初版为维持“全站单一对象存储抽象”，曾将源视频、外网拉取的 `.m4s` 流、分离音轨、封面、头像、雪碧图、双轨字幕与 AI 导读共 8 类对象全部计算 `SHA-256` 后经 `tmp/ → CopyObject → blobs/xx/{sha256}` 入库，配 `cas_blob` 表与 8 路二级索引 `EXISTS` Online GC，并在本地上传命中已有哈希时提供 `force_duplicate`「继续秒传新建」重复条目。
+- **问题**：
+  1. **业务模型错配（检索库 $\ne$ 多租户个人网盘）**：UpSeek 全库为共享检索空间，允许同一视频文件重复建档只会白烧一轮 GPU 推理并在台词/画面检索结果中制造双胞胎脏数据，且与 `URL_FETCH` 命中 `(creator_id, source_key)` 直接 `409 already_exists` 硬拦截的行为自相矛盾。一旦收紧为同文件禁止重复建档，全系统便不存在任何“多条目共享同一物理文件”的场景。
+  2. **无谓算力、索引与跨云 `CopyObject` 开销**：内部受控 Worker 产出的派生资产与官方 CDN 拉取的 `.m4s` 流既无客户端投毒风险，跨视频撞哈希概率也为 `0`，却被迫全量流式跑 `SHA-256`（甚至 `100.75 MiB` 临时文件 `visual.json` 算完哈希当场丢弃）；因哈希在写完前未知，所有文件必须先落 `tmp/` 再调 `CopyObject` 二次搬运（公有云 S3 收双倍 Tier-1 请求费且跨分片真实拷贝字节）；同时为支撑无主哈希反向判活，主表被迫背负 7 棵 `BINARY(32)` 二级索引。
+  3. **为什么不用固定文件名原地覆写，也不用 S3 `PutObject If-Match` 条件写**：对标线上生产系统（B 站 `videoshotpvhdboss/{cid}_{6位随机盐}-0001.jpg`、PeerTube UUID 文件名、Rails ActiveStorage 不可变随机 `key` + `purge_later`）与本地覆盖反例（Jellyfin 固定 `.trickplay` 目录重生成易致网格/缓存错位），在 S3 + 强缓存 + 分布式无状态 Worker 下原地覆写同名 Key 会引发在途读偏移失配（如雪碧图 `Range` 切片）与缓存脏读；而 `PutObject If-Match / If-None-Match` 在阿里云 OSS S3 兼容接口（报错 `0017-00000245`）等跨云网关上不通用。
+- **结论**：
+  1. **仅本地上传保留服务端流式 `SHA-256` 唯一指纹（`uk_video_hash`）**：`/uploads/init` 命中已有 `video_hash` 时 **0 字节上传直接返回 `409 already_exists` 引导查看已有归档**；未命中时直接分配 `uploads/{uuid}.{ext}` 分片直传（无需等待数据库自增 `id`），`/complete` 流式复核真实 `SHA-256` 防传输损坏与谎报指纹。检索层查询缓存键保留 `SHA-256` 防外部输入碰撞投毒；其余内部与外网流全部 `0` 哈希计算。
+  2. **带短随机版本串 `tok` 的预分配不可变路径一步直写（`0` 次 `CopyObject`）**：废除 `cas_blob` 表、`blobs/` 前缀与 7 棵哈希二级索引；Master 派发时预生成目标输出路径并预埋 `48h` 回收记录，Worker 直接一次 `PUT / MultipartUpload` 写入 `videos/{id}/{type}_{tok}.{ext}` 与 `avatars/{creator_id}/avatar_{tok}.webp`，主表存无索引相对路径 `*_key`。
+  3. **业务表零耦合的无锁异步回收（`obj_gc_queue`）**：仅维护 `(target, is_prefix, review_after)`，仅调基础 `DeleteObject / DeletePrefix`（公有云 `DELETE` 免费）；建档/收尾事务提交时同事务 `DELETE` 拆掉新路径预埋行并将 `old_key` 延迟 `5m` 入队，任务失败/取消/验牌拒收时立即将 `review_after` 置 `NOW()`，删视频时将 `'videos/{id}/'` 前缀入队，GC 模块对业务表 `0` 依赖。
 
-### 无 `ref_count` 列的事件驱动增量 Online GC
-- **背景**：CAS 共享对象需要安全的垃圾回收，常见直觉是在 `cas_blob` 上维护整数 `ref_count`。
-- **问题**：对象存储（S3）与关系库（MySQL）之间不存在跨系统事务；进程崩溃、重试或并发秒传极易造成 `ref_count` 永久漂移（多减导致误删在用资产，少减导致永久泄漏），而定时全表扫描在数据增长后代价过高。
-- **结论**：不设 `ref_count` 列。仅在「新晋升登记、重做替换旧哈希、删除视频行」三处事务内幂等写入 `cas_gc_queue(sha256, review_after)`；后台 GC 对到期哈希加 `cas_blob FOR UPDATE` 行锁（与并发晋升/秒传严格互斥），通过 `video_item` 7 个 `*_hash` 二级索引与 `creator.avatar_hash` 二级索引执行 `EXISTS` 判活，确认零引用后再调幂等 `DeleteObject`，实现零漂移与 $O(\text{变更量})$ 回收。
-
-### 显式轨道状态 + 内容哈希列（废除 `*_ver = task_id` 一列四用）
+### 显式轨道状态 + 不可变对象路径列（废除 v1 `*_ver = task_id` 一列四用）
 - **背景**：v1 曾将 `video_item.{media,cc,asr,visual,summary}_ver` 指向产出该资产的 `video_task.id`，一列同时充当「三态枚举、S3 路径版本号、Qdrant 过滤键、前端缓存破坏键」。
 - **问题**：资产主表与历史任务表强耦合，无法独立清理过期 `video_task` 记录；无法自然表达“任务已完成但源视频确无 CC 字幕 / 无音轨”（缺席 $\ne$ 未跑完）；视觉检索每次查询完 Qdrant 都必须回表核对 `point.visual_ver == video_item.visual_ver` 过滤历史孤儿点，拖慢热路径且堆积陈旧向量。
-- **结论**：拆分为 6 个显式状态列（`media_status` 为 `PENDING | READY`，其余五轨为 `PENDING | READY | EMPTY`）与 7 个 `BINARY(32)` 内容哈希列；`VISUAL` 收尾与视频删除时由 Master 直接对 Qdrant 执行 `DeleteByFilter(video_item_id) + Upsert` 原位覆盖，库内永无旧代孤儿点，检索端零版本过滤开销。
+- **结论**：拆分为 6 个显式状态列（`media_status` 为 `PENDING | READY`，其余五轨为 `PENDING | READY | EMPTY`）与无二级索引的对象路径列 `*_key`；`VISUAL` 收尾与视频删除时由 Master 直接对 Qdrant 执行 `DeleteByFilter(video_item_id) + Upsert` 原位覆盖，库内永无旧代孤儿点，检索端零版本过滤开销。
 
-### 封面与头像 `?h={sha256}` 强不可变缓存（废除伪造 `ETag`）
-- **背景**：早期封面接口直接拼接查询参数构造响应 `ETag`，浏览器仍需发起条件请求往返，且查询参数与真实对象内容不一致时存在缓存污染隐患。
-- **结论**：接口回表核对当前 `cover_hash` / `avatar_hash`；当请求参数 `?h=` 与数据库当前哈希一致时直接返回 `Cache-Control: private, max-age=31536000, immutable`（内容不变 URL 恒定、浏览器零重验证；重做换图后哈希必变、前端 URL 自动切换立即穿透缓存）。
+### 控制面与数据面彻底旁路：全链路 S3 Presigned URL 直连与按天时间窗对齐缓存（废除 Master 字节转发与伪造 `ETag`）
+- **背景**：早期客户端分片上传（`PUT /uploads/.../chunks`）及封面、头像、雪碧图读取全部流经 Go Master `io.Copy` 转发，多并发大文件上传或密集列表刷新会占满控制面网卡带宽；而若朴素按 `time.Now()` 签发短期 Presigned `GetObject` URL，每次刷新页面 `X-Amz-Date` 均变化会导致浏览器本地图片缓存全部失效。
+- **结论**：基于 `s3.public_endpoint`（兼容同源反代透传 `/upseek` 免 CORS 预检，或独立 S3/CDN 端点配 Bucket CORS）由 Master 纯内存离线签发预签名 URL：写路径签发分片 `UploadPart` URL 直传 S3；读路径将 `cover_key / avatar_key / sprite_key` 按 UTC 天向下取整（`Truncate(24h)`，有效期 `48h`）签发 `GetObject` URL，既保证日内 URL 恒定命中浏览器缓存、重做换新 `*_key` 立即刷新，又使前端可直接对 `sprite_url` 发 HTTP `Range` 按页读取 `USPR`，彻底移除 Master 上的媒体字节转发接口。
 
 ### 剥离客户端 `uploads` 会话（废除伪造来源键与全表硬唯一锁）
 - **背景**：v1 将浏览器分片上传也建成 `video_task` 行，并在 `video_item` 上对 `(creator_id, external_id, part_id)` 建强唯一索引；无外链的本地上传被迫伪造 `up_<uuid>` / `url_<hash>` 塞进 `external_id`。
 - **问题**：用户关掉网页即留下半截僵尸 `video_item` / `video_task`；平台私有标识（B 站 `cid`、`page_no`）侵入主表模式；强唯一键既阻碍源站“换源重传”时并列保留新旧媒体快照，又迫使本地抢救性上传去请求可能已 404/风控的源站接口。
-- **结论**：`video_task` 只承载服务端可独立调度的 6 类算力工单；客户端上传剥离为 `redis-core` + S3 Multipart 纯字节会话（`tmp/uploads/{session_id}/raw`），`complete` 验算通过后才单事务建档，中途放弃零数据库残留。平台私有拉流参数收敛进 `Extractor` 与 `FETCH.payload_json`，主表仅留可重复的不透明软关联键 `source_key`（无源上传置空串 `''`），本地上传对可选 `source_url` 仅做纯离线规范化（0 外网请求），防重交由 `URL_FETCH` 建档行锁判重与 `FILE_UPLOAD` 的 `video_hash` 秒传软确认。
+- **结论**：`video_task` 只承载服务端可独立调度的 6 类算力工单；客户端上传剥离为 `redis-core` + S3 Multipart 纯字节会话（直传 `uploads/{uuid}.{ext}`），`complete` 验算 `SHA-256` 通过后才单事务建档，中途放弃零数据库残留。平台私有拉流参数收敛进 `Extractor` 与 `FETCH.payload_json`，主表仅留可重复的不透明软关联键 `source_key`（无源上传置空串 `''`），本地上传对可选 `source_url` 仅做纯离线规范化（0 外网请求），防重统一收口为 `URL_FETCH` 的 `(creator_id, source_key)` 行锁判重与 `FILE_UPLOAD` 的 `uk_video_hash` 唯一索引 `0` 字节硬拦截。
 
 ### 流式静帧折叠与 Master 内联建索引（废除 `FRAMES` 与 `INDEX` 工单）
 - **背景**：v1 设有独立 `FRAMES` 工单（抽帧打包落 S3 再由 `VISUAL` 拉回编码）与独立 `INDEX` 工单（异步建 Bleve 字幕倒排）。
@@ -36,7 +37,7 @@
 - **结论**：抽帧解码经 Go 有界内存 Channel（`2 × batch_size`，峰值 ~1.6MB）在 `VISUAL` Worker 进程内背压直推 Embedding 服务；Bleve 单视频双轨更新与 Qdrant 单视频点集覆盖耗时仅数十毫秒，全部收口至 Master `CG_GO_ORCH` 收尾流程同步完成（`redo` 的 `target="index"` 亦直接毫秒级同步重刷）。
 
 ### 纯无状态 Worker 与无断点从头幂等重跑
-- **零核心句柄与僵尸 Worker 免疫**：Worker 不连 DB/Redis/Bleve/Qdrant 且只写独占暂存区 `tmp/{task_id}/`；超时或取消后的旧 Worker 即使苏醒跑完，上报 `TASK_DONE` 时也会被 Master 按 `video_task.id` Fencing 直接丢弃，从根源上杜绝乱序覆盖。
+- **零核心句柄与僵尸 Worker 免疫**：Worker 不连 DB/Redis/Bleve/Qdrant，每次产出均生成带新随机版本串的不可变对象路径一步直写 S3；超时或取消后的旧 Worker 即使苏醒写出孤儿文件，上报 `TASK_DONE` 时也会被 Master 按 `video_task.id` Fencing 直接拒收并入队 `obj_gc_queue` 清理，绝不污染线上生效指针。
 - **无推理断点缓存**：视频解码受 GOP 帧间预测约束，且 `MAD <= 3.0` 静帧折叠是顺序状态机，无法跳帧恢复；实测端到端吞吐视觉达 `19 ~ 99× 实时`（407.5s 视频仅 `20.5s`）、ASR 达 `23 ~ 85× 实时`（180s 口播仅 `7.78s`）。重跑成本极低，省去断点序号错位与切换模型后的脏缓存治理复杂度。
 
 ### 推理输入一律主动 Push（废除内网 S3 Presigned URL 传参）
@@ -61,7 +62,7 @@
 
 ### 字幕倒排关闭位置向量，改用不可变 `NormSeq` 单趟线性扫描
 - **背景**：在 Bleve 字符 `g1 / g2 / g3` 上开启 `IncludeTermVectors` 会为长视频逐字稿写入海量字符级位置数组，显著放大索引体积与建索引写放大。
-- **结论**：字幕轨仅用 Bleve `BM25` 做按词分组归一化的 Top-`C` 粗召回；精排直接从 `redis-cache` `MGet` 按 `(NormVersion, sha256)` 不可变寻址的纯 UTF-8 `NormSeq`，用首双字哈希索引单趟扫描提取极大连续公共子串（与二维 LCP DP 严格等价，零矩阵分配），仅对最终 Top-`M` 命中按需反序列化 `SubtitleDoc` 还原毫秒时间戳与 Snippet。
+- **结论**：字幕轨仅用 Bleve `BM25` 做按词分组归一化的 Top-`C` 粗召回；精排直接从 `redis-cache` `MGet` 按 `(NormVersion, sub_key)` 不可变路径寻址的纯 UTF-8 `NormSeq`，用首双字哈希索引单趟扫描提取极大连续公共子串（与二维 LCP DP 严格等价，零矩阵分配），仅对最终 Top-`M` 命中按需反序列化 `SubtitleDoc` 还原毫秒时间戳与 Snippet。
 
 ### 「综合」异构混排去除分档特判，收敛为单一通道权重
 - **背景**：初版混排曾叠加创作者前后缀加分、分档跳变（`tier`）、ASCII `0.5` 字重、`0.50` 准入硬门槛、多值字段 `0.95` 折扣、`?p=N` 额外 `+0.02` 补丁以及原始 URL 域名入索引等大量局部规则。
@@ -71,14 +72,14 @@
 ### RocketMQ 5.5 独立 Proxy（Cluster Mode，废除 `--enable-proxy` Local Mode）
 - **背景**：单机开发态最初采用 `mqbroker --enable-proxy`（Local Mode）同进程内嵌 gRPC Proxy，以减少一个 JVM 容器。
 - **问题**：定位长视频任务无限重跑时发现 RocketMQ `5.0 ~ 5.5.x` Local Mode 存在上游续租缺陷（`LocalMessageService#changeInvisibleTime`）：当单 Topic 多 Tag 过滤或批量拉取使消息偏移量 `offset` 大于拉取起始点 `startOffset` 时，Broker 侧 `ChangeInvisibleTimeProcessor#appendCheckPointThenAckOrigin` 以 `ck.setStartOffset(offset)` 写入新 Checkpoint，但 `LocalMessageService` 组装返回给客户端的新 `ReceiptHandle` 时仍填入了旧的 `handle.getStartOffset()`。自第二次续租起，后续续租与最终 `Ack` 携带的 `startOffset` 均无法命中新 Checkpoint，每次续租到期都会向 `%RETRY%` 裂变出一条幽灵重投消息。
-- **结论**：Compose 切换为官方主干 **Cluster Mode**（独立 `rmqbroker` + `rmqproxy`，`ClusterMessageService` 经 `MQClientAPIImpl` 原生以 `offset` 构造新 `ReceiptHandle`，客户端无需侵入解析私有句柄格式）。同时保留纵深防线：`queue.RenewMessageLease` 在 RPC 报错或返回空句柄时回滚原 `ReceiptHandle`（防止 Go SDK 置空句柄），`WaitGroup` 串行等待续租协程退出后再发 `Ack`，且 Master 在任务进入终态或收到已终态任务的迟到 `TASK_EVENT` 时统一写 `tmp/cancel/{task_id}` 墓碑（重试派发前清理），确保任何至少一次重投都能被无状态 Worker 毫秒级短路。
+- **结论**：Compose 切换为官方主干 **Cluster Mode**（独立 `rmqbroker` + `rmqproxy`，`ClusterMessageService` 经 `MQClientAPIImpl` 原生以 `offset` 构造新 `ReceiptHandle`，客户端无需侵入解析私有句柄格式）。同时保留纵深防线：`queue.RenewMessageLease` 在 RPC 报错或返回空句柄时回滚原 `ReceiptHandle`（防止 Go SDK 置空句柄），`WaitGroup` 串行等待续租协程退出后再发 `Ack`，且 Master 在任务进入终态或收到已终态/旧代次任务的迟到 `TASK_EVENT` 时统一写按派发代次隔离的 `tmp/cancel/{task_id}/{dispatch_gen}` 墓碑（重试直接递增 `dispatch_gen`，绝不删除旧墓碑），确保任何至少一次重投都能被无状态 Worker 毫秒级短路。
 
 ### 独立 `SPRITE` 节点与单包两级雪碧图（废除入口混装与临时多图散存）
 - **背景**：时间轴悬停预览与多模态 AI 导读均需要视频关键帧雪碧图。但前端预览需要高密度（如 B 站 `5s` 最小步长、`10×10` 分页至多 `18` 张共 `1,800` 帧，详参 [`docs/research/sprite_sheet_sampling.md`](research/sprite_sheet_sampling.md)），而多模态 LLM 视觉编码器单图长边约 `1024~1536px`，直接塞 `10×10` 会压糊文字且单次塞十几张消耗数万视觉 Token。
 - **为什么不塞进 `FETCH / DEMUX` 或 `VISUAL`**：塞进 `FETCH` 会迫使原本零落盘流式直传 S3 的外网拉流节点混入本地 FFmpeg 解码，且历史稿件补刷或调整母版参数时若走 `DEMUX` 特判 `payload_json` 会导致同一条 `URL_FETCH` 视频同时出现 `FETCH` 与 `DEMUX` 两个互斥入口状态；塞进 `VISUAL` 则把纯 CPU 预览资产强绑到慢速 GPU 服务与 `visual_model` 空间重算上，并阻塞导读。至于早年废除的 `FRAMES` 只是 `VISUAL` 上游用完即焚的临时跳板，而 `SPRITE` 是与 `ASR` 平级的一等持久化资产。
 - **结论**：
-  1. **中游对称分支 `FETCH|DEMUX → {ASR, SPRITE, VISUAL}` + `{ASR, SPRITE} → SUMMARY`**：`SPRITE` 仅读本地 `blobs/xx/{video_hash}` 做 Cgo 关键帧跳解，可独立 `redo("sprite")` 零外网补刷，同时解除自动导读对慢速 GPU `VISUAL` 的无谓等待。
-  2. **确定性单包容器 `USPR` + 两级解耦采样**：多张 `320×180 @ 10×10` WebP 分页与时间戳清单封装进单一 `USPR` 二进制对象（`video_item.sprite_hash` 一列接入无计数器 CAS Online GC，前端接口通过 S3 `Range` 零解包按页直出 WebP）；`SUMMARY` 阶段按 `sys_config`（`summary.sprite`，默认 `4×4` 最多 `18` 张）从母版等距挑格零缩放拼成 `1280×720` Contact Sheet 推送给多模态 LLM。
+  1. **中游对称分支 `FETCH|DEMUX → {ASR, SPRITE, VISUAL}` + `{ASR, SPRITE} → SUMMARY`**：`SPRITE` 仅读本地 `video_key` 做 Cgo 关键帧跳解，可独立 `redo("sprite")` 零外网补刷，同时解除自动导读对慢速 GPU `VISUAL` 的无谓等待。
+  2. **单包容器 `USPR` + 两级解耦采样**：多张 `320×180 @ 10×10` WebP 分页与时间戳清单封装进单一 `USPR` 二进制对象（`videos/{id}/sprite_{tok}.pack`，将单视频至多 `19` 次小对象 `PUT/DELETE` 合并为 `1` 次，浏览器凭离线预签名 `sprite_url` 直接向 S3 发 `HTTP Range` 零解包按页拉取 WebP）；`SUMMARY` 阶段按 `sys_config`（`summary.sprite`，默认 `4×4` 最多 `18` 张）从母版等距挑格零缩放拼成 `1286×798` Contact Sheet 推送给多模态 LLM。
 
 ---
 
@@ -116,9 +117,13 @@
   2. **非严格 `json_schema` + 空洞提示词导致空壳导读入库**：OpenAI `json_schema` 协议在未显式声明 `"strict": true` 与 `"additionalProperties": false` 时不保证受限语法解码（实测 `auto/deepseek-v4.1-flash` 在省略 `strict` 时退化为普通 `json_object` 自拟键名，而在传 `strict: true` 但提示词未解释字段语义时又会填出 `overall_summary: ""`、全 `0` 秒空串来满足裸 Schema），同时部分纯 `openai_compat` 端点（如官方 DeepSeek / 部分推理路由）仅支持 `json_object` 不支持 `json_schema`；旧版 `json.Unmarshal` 未做业务非空校验，导致空壳结果直接晋升入 `blobs/`。
 - **结论**：`HTTPLLM` 统一开启 `stream: true`（`Accept: text/event-stream`），取消固定整包 `Client.Timeout`，改为响应头超时 + 单次读块空闲看门狗（`90s`，任意 SSE 注释行、`reasoning_content` 或正文增量均续期）；请求侧改用跨平台通用的 `response_format: {"type": "json_object"}`（遇 `400` 拒绝 `response_format` 的端点自动无该字段重试一次），提示词显式内嵌字段契约并为每条字幕标注 `[Ns | MM:SS]` 精确秒数，落库前强制剥离可选代码块围栏并校验 `overall_summary`、章节 `title / summary` 非空及时间区间有效。
 
-### 高动态 4K 视频 `visual.json` 突破 `64 MiB` 单缓冲上限（改用流式编解码与 Multipart 上传）
-- **实测现象与根因**：`#5 False Alarm`（`346s` 4K 高动 MV）经 `MAD <= 3.0` 折叠保留 `7,805` 锚点帧，在 `2048d` + `τ = 0.960` 下聚簇出 `4,065` 个代表帧点位，序列化的 `visual.json` 达 **`105,647,063` 字节（`100.75 MiB`）**。`VISUAL` Worker 用单次 `PutFile` 上传，而 Master 结算 `Close` 调 `blob.GetBytes` 读 `tmp/{task_id}/{attempt}/visual.json` 时触发了对象读入单缓冲 `64 MiB`（`67,108,864` 字节）硬上限报错 `object exceeds 67108864 bytes` 并导致 MQ 工单反复 unacked。
-- **解决**：`worker/visual.go` 改为逐点流式落盘（`writeVisualPointsJSON` + `256 KiB` 写缓冲）后经 `UploadFileMultipart(..., 8<<20)` 分片上载；`orchestrator/close.go` 改为 `loadVisualPoints` $\to$ `blob.GetStream` + `decodeVisualPointsStream` 用 `json.Decoder` 逐元素流式解码并配 `limitedStreamReader` 施加 **`1 GiB`**（`maxVisualJSONBytes`，约 4.2 万个 `2048d` 簇点）安全上限，彻底解除长视频/高动态视频视觉结算的 `64 MiB` 天花板。
+### 高维浮点向量二进制化传输（`UVIS` v1 `visual.bin` 与 `/v1/embeddings` Base64，废除 JSON 十进制浮点文本）
+- **实测现象与根因**：
+  1. **聚簇交接文件 `3.16×` 体积膨胀与 `64 MiB` 击穿**：`#5 False Alarm`（`346s` 4K 高动 MV）保留 `7,805` 锚点帧，在 `2048d` + `τ = 0.960` 下聚簇出 `4,065` 个代表帧点位（`832.5 万` 个 `float32`，原生小端二进制仅 `31.76 MiB`），旧版序列化为十进制 ASCII `visual.json` 后暴涨至 **`105,647,063` 字节（`100.75 MiB`）**——既击穿了旧 `blob.GetBytes` `64 MiB` 单缓冲硬上限，又在 Worker/Master 双端白跑近千万次 `strconv` 浮点文本转换，且原 `UploadFileMultipart` 还对临时文件白算了一遍整文件 `SHA-256`。
+  2. **聚簇前推理接口 `3,235 万` 浮点数文本编解码**：`#4` 29 分钟 4K 视频解码出 `15,799` 锚点帧（`15,799 × 2,048 = 3,235.6 万` 个 `float32`），旧版 `HTTPEmbedder` 请求 `"encoding_format": "float"`，导致 Python 推理端与 Go Worker 之间往返序列化/反序列化约 **`370 MiB`** 的十进制浮点 JSON。
+- **解决**：
+  1. **临时点集改用 `UVIS` v1 定长二进制流 `visual.bin` + 无哈希分片流上载**：`16B` 文件头（`"UVIS" + uint16(ver=1) + uint16(flags=0) + uint32(count) + uint32(dim)`）保障魔数与版本校验安全，逐点顺序写入标量头、区间与 `dim×4B` 小端 `float32` 裸块（`#5` 暂存体积由 `100.75 MiB` 压回 **`~31.9 MiB`**），Master 经 `blob.GetStream` + `limitedStreamReader`（上限 `1 GiB`）流式逐点读取入库 Qdrant。
+  2. **本地与兼容推理默认启用 `encoding_format: "base64"`**：对齐 OpenAI 官方 SDK 默认行为，Python `/v1/embeddings` 直接输出小端 `<f4` 字节块的 Base64 字符串、Go 端直接按 `binary.LittleEndian` 还原 `[]float32`（仅对 `bailian` 驱动保留 `"float"` 兼容），彻底消除全链路浮点十进制字符串转换。
 
 ### 长视频单线程 `Medoid-Ball` 聚簇 `7.5 分钟` 卡顿（单帧初始堆 `>= τ` 精确剪枝 + 基线 `SSE2` 分块）
 - **实测现象与根因**：为避免多任务并发时单 `VISUAL` Worker 抢占全部 CPU 核心，聚簇坚持**严格单线程执行**。但在 `29 分钟` 4K 演唱会（`#4`，存活 `15,799` 锚点帧、`2048d`）上单线程聚簇耗时长达 **`450.6 秒`（`7 分 30 秒`）**：

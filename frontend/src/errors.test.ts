@@ -4,7 +4,7 @@ import { friendlyError } from './errors'
 describe('friendlyError', () => {
   it('translates a known code', () => {
     expect(friendlyError(new Error('unauthorized'))).toBe('登录已过期，请重新登录')
-    expect(friendlyError(new Error('duplicate_content'))).toBe('库中已存在相同视频内容')
+    expect(friendlyError(new Error('already_exists'))).toBe('这个视频已经归档过了')
     expect(friendlyError(new Error('platform_uid_required'))).toBe('平台创作者必须填写平台 UID（或粘贴链接自动解析）')
     expect(friendlyError(new Error('media_not_ready'))).toBe('媒体处理尚未完成，请等待完成后再试')
     expect(friendlyError(new Error('file_too_large'))).toBe('文件超过最大上传限制（32 GiB）')

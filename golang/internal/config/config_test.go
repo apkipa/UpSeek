@@ -49,8 +49,8 @@ func TestLoadDefaultsWithoutConfigFile(t *testing.T) {
 	if cfg.LogLevel != "info" || cfg.LogFormat != "json" {
 		t.Fatalf("log defaults = (%q, %q)", cfg.LogLevel, cfg.LogFormat)
 	}
-	if cfg.Role != "all" || cfg.S3Bucket != "upseek" {
-		t.Fatalf("role/bucket defaults = (%q, %q), want (all, upseek)", cfg.Role, cfg.S3Bucket)
+	if cfg.Role != "all" || cfg.S3Bucket != "upseek" || cfg.S3PublicEndpoint != "" {
+		t.Fatalf("role/bucket/public_endpoint defaults = (%q, %q, %q), want (all, upseek, empty)", cfg.Role, cfg.S3Bucket, cfg.S3PublicEndpoint)
 	}
 	if cfg.MQEndpoint != "" || cfg.InProcessDispatch {
 		t.Fatalf("queue defaults changed: endpoint=%q inprocess=%v", cfg.MQEndpoint, cfg.InProcessDispatch)
@@ -238,6 +238,32 @@ func TestLoadRoleValidation(t *testing.T) {
 	t.Setenv("UPSEEK_ROLE", "bogus")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "role:") {
 		t.Fatalf("err = %v, want invalid role error", err)
+	}
+
+	t.Setenv("UPSEEK_ROLE", "all")
+	t.Setenv("UPSEEK_S3_ENDPOINT", "not-a-url")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "s3.endpoint") {
+		t.Fatalf("err = %v, want s3.endpoint error", err)
+	}
+	t.Setenv("UPSEEK_S3_ENDPOINT", "http://127.0.0.1:8333")
+	for _, badPub := range []string{
+		"https://cdn.example.com/s3",
+		"https://cdn.example.com?foo=1",
+		"https://user:pass@cdn.example.com",
+		"ftp://cdn.example.com",
+	} {
+		t.Setenv("UPSEEK_S3_PUBLIC_ENDPOINT", badPub)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "s3.public_endpoint") {
+			t.Fatalf("public_endpoint %q err = %v, want rejection", badPub, err)
+		}
+	}
+	t.Setenv("UPSEEK_S3_PUBLIC_ENDPOINT", "https://cdn.example.com/")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("valid public_endpoint rejected: %v", err)
+	}
+	if cfg.S3PublicEndpoint != "https://cdn.example.com" {
+		t.Fatalf("S3PublicEndpoint = %q, want trimmed trailing slash", cfg.S3PublicEndpoint)
 	}
 }
 

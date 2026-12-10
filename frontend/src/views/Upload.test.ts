@@ -139,7 +139,7 @@ describe('Upload (/new) 2-step archive flow', () => {
           platform: 'other',
           platform_uid: 'custom_15',
           name: '公开课录屏',
-          avatar_hash: '',
+          avatar_url: '',
           space_url: '',
           video_count: 3,
         },

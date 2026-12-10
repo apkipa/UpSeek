@@ -12,7 +12,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"upseek/internal/cas"
 	"upseek/internal/orchestrator"
 	"upseek/internal/providers"
 	"upseek/internal/tasks"
@@ -33,8 +32,8 @@ type videoSnapshot struct {
 	VideoItemID   uint64          `json:"video_item_id"`
 	DurationSec   uint32          `json:"duration_sec"`
 	HasVideo      bool            `json:"has_video"`
-	CoverHash     string          `json:"cover_hash"`
-	SpriteHash    string          `json:"sprite_hash"`
+	CoverURL      string          `json:"cover_url"`
+	SpriteURL     string          `json:"sprite_url"`
 	MediaStatus   string          `json:"media_status"`
 	CCStatus      string          `json:"cc_status"`
 	ASRStatus     string          `json:"asr_status"`
@@ -212,25 +211,26 @@ const currentTasksSQL = "SELECT t.id, t.group_id, t.task_type, t.status, t.retry
 func (s *Server) readSnapshot(c *gin.Context, videoID uint64) (videoSnapshot, error) {
 	ctx := c.Request.Context()
 	var (
-		snap       videoSnapshot
-		videoHash  []byte
-		coverHash  []byte
-		spriteHash []byte
+		snap      videoSnapshot
+		videoKey  string
+		coverKey  string
+		spriteKey string
 	)
 	err := s.db.QueryRowContext(ctx,
-		"SELECT id, duration_sec, video_hash, cover_hash, sprite_hash, media_status, cc_status, asr_status, sprite_status, visual_status, visual_model, summary_status, norm_version "+
+		"SELECT id, duration_sec, video_key, cover_key, sprite_key, media_status, cc_status, asr_status, sprite_status, visual_status, visual_model, summary_status, norm_version "+
 			"FROM video_item WHERE id = ?",
 		videoID).Scan(
-		&snap.VideoItemID, &snap.DurationSec, &videoHash, &coverHash, &spriteHash,
+		&snap.VideoItemID, &snap.DurationSec, &videoKey, &coverKey, &spriteKey,
 		&snap.MediaStatus, &snap.CCStatus, &snap.ASRStatus, &snap.SpriteStatus,
 		&snap.VisualStatus, &snap.VisualModel, &snap.SummaryStatus, &snap.NormVersion,
 	)
 	if err != nil {
 		return snap, err
 	}
-	snap.HasVideo = len(videoHash) == 32
-	snap.CoverHash = cas.EncodeHex(coverHash)
-	snap.SpriteHash = cas.EncodeHex(spriteHash)
+	now := time.Now()
+	snap.HasVideo = videoKey != ""
+	snap.CoverURL = s.presignGet(coverKey, now)
+	snap.SpriteURL = s.presignGet(spriteKey, now)
 
 	active, aerr := providers.LoadVisual(ctx, s.cfg)
 	snap.VisualState = computeVisualState(ctx, s.cfg, snap.VisualStatus, snap.VisualModel, active.Space, aerr == nil)

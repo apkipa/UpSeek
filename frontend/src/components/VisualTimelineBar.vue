@@ -1,16 +1,18 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue"
 import { fmtSeconds, type SpriteManifest, type VisualHit } from "../api"
-import { loadSpriteManifest, resolveSpriteTile } from "../spritePreview"
+import { loadSpriteManifest, resolveSpriteTile, spriteCacheKey } from "../spritePreview"
 import { buildTimelineModel, type ScoreRange, type TimelineBin } from "../visualHeatmap"
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   hits: VisualHit[]
   durationSec: number
   scoreRange: ScoreRange
-  videoId?: number
-  spriteHash?: string
-}>()
+  spriteUrl?: string
+  tooltipPlacement?: "top" | "bottom"
+}>(), {
+  tooltipPlacement: "top",
+})
 
 const emit = defineEmits<{
   jump: [payload: { jumpUrl?: string; sec: number }]
@@ -29,19 +31,22 @@ const manifest = ref<SpriteManifest | null>(null)
 
 let manifestSeq = 0
 watch(
-  () => [props.videoId, props.spriteHash] as const,
-  () => {
-    manifestSeq++
-    manifest.value = null
+  () => props.spriteUrl,
+  (url, oldUrl) => {
+    if (spriteCacheKey(url ?? "") !== spriteCacheKey(oldUrl ?? "")) {
+      manifestSeq++
+      manifest.value = null
+    } else if (manifest.value && url) {
+      manifest.value.sprite_url = url
+    }
   },
 )
 
 function ensureManifestLoaded() {
-  if (manifest.value || !props.videoId || !props.spriteHash) return
+  if (manifest.value || !props.spriteUrl) return
   const seq = ++manifestSeq
-  const vid = props.videoId
-  const hash = props.spriteHash
-  void loadSpriteManifest(vid, hash).then((m) => {
+  const url = props.spriteUrl
+  void loadSpriteManifest(url).then((m) => {
     if (seq === manifestSeq) manifest.value = m
   })
 }
@@ -53,8 +58,8 @@ const activeBin = computed<TimelineBin | null>(() => {
 })
 
 const activeTile = computed(() => {
-  if (!activeBin.value || !manifest.value || !props.videoId) return null
-  return resolveSpriteTile(manifest.value, props.videoId, activeBin.value.jumpSec, PREVIEW_W, PREVIEW_H)
+  if (!activeBin.value || !manifest.value) return null
+  return resolveSpriteTile(manifest.value, activeBin.value.jumpSec, PREVIEW_W, PREVIEW_H)
 })
 
 const tooltipLeft = computed(() => {
@@ -99,8 +104,11 @@ function selectBin(bin: TimelineBin) {
     >
       <div
         v-if="activeBin"
-        class="pointer-events-none absolute bottom-full z-20 mb-1.5 max-w-full -translate-x-1/2 rounded-[8px] border border-border-strong bg-card text-[11px] whitespace-nowrap text-foreground shadow-[var(--shadow)] tabular-nums"
-        :class="activeTile ? 'p-1.5' : 'px-2 py-0.5'"
+        class="pointer-events-none absolute max-w-full -translate-x-1/2 rounded-[8px] border border-border-strong bg-card text-[11px] whitespace-nowrap text-foreground shadow-[var(--shadow)] tabular-nums"
+        :class="[
+          activeTile ? 'p-1.5' : 'px-2 py-0.5',
+          tooltipPlacement === 'bottom' ? 'top-full z-30 mt-1.5' : 'bottom-full z-20 mb-1.5',
+        ]"
         :style="{ left: tooltipLeft }"
       >
         <div

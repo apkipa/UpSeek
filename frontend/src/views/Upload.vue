@@ -73,7 +73,7 @@ const creatorPicker = ref<{
     platform: string
     platform_uid: string
     name: string
-    avatar_hash: string
+    avatar_url: string
     space_url: string
     video_count: number
   }) => void
@@ -767,7 +767,7 @@ async function submitUrlArchive() {
           </span>
           <div class="grid gap-0.5">
             <h2 class="m-0 text-[15px] font-semibold text-foreground">本地视频文件</h2>
-            <p class="m-0 text-xs text-muted-foreground">SHA-256 秒传去重 · 侧栏后台分片续传，上传期间可自由浏览检索</p>
+            <p class="m-0 text-xs text-muted-foreground">SHA-256 前置判重 · 预签名直传对象存储，上传期间可自由浏览检索</p>
           </div>
         </header>
 
@@ -842,7 +842,7 @@ async function submitUrlArchive() {
             </template>
             <template v-else-if="archiveDraft.prehashState === 'ready'">
               <Check class="flex-none text-ok" :size="14" />
-              <span>SHA-256 摘要已就绪，提交后即时检测秒传</span>
+              <span>SHA-256 摘要已就绪，提交后即时校验唯一性</span>
             </template>
             <template v-else>
               <UploadCloud class="flex-none text-brand" :size="14" />
@@ -1015,8 +1015,8 @@ async function submitUrlArchive() {
             <div class="flex flex-wrap items-center gap-2.5 rounded-[10px] border border-border bg-surface-subtle px-3 py-2.5">
               <span class="grid size-9 flex-none place-items-center overflow-hidden rounded-full border border-brand/25 bg-brand-soft text-xs font-semibold text-brand">
                 <img
-                  v-if="archiveDraft.previewCreator?.id && archiveDraft.previewCreator.avatar_hash"
-                  :src="api.creatorAvatar(archiveDraft.previewCreator.id, archiveDraft.previewCreator.avatar_hash)"
+                  v-if="archiveDraft.previewCreator?.avatar_url"
+                  :src="archiveDraft.previewCreator.avatar_url"
                   alt=""
                   class="size-full object-cover"
                 >
@@ -1073,8 +1073,8 @@ async function submitUrlArchive() {
           <div class="flex min-w-0 items-center gap-2.5">
             <span class="grid size-9 flex-none place-items-center overflow-hidden rounded-full border border-brand/25 bg-brand-soft text-brand">
               <img
-                v-if="archiveDraft.previewCreator?.id && archiveDraft.previewCreator.avatar_hash"
-                :src="api.creatorAvatar(archiveDraft.previewCreator.id, archiveDraft.previewCreator.avatar_hash)"
+                v-if="archiveDraft.previewCreator?.avatar_url"
+                :src="archiveDraft.previewCreator.avatar_url"
                 alt=""
                 class="size-full object-cover"
               >

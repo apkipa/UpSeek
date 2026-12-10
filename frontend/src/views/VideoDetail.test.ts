@@ -2,6 +2,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, type Snapshot, type Video } from '../api'
+import { clearSpriteManifestCache } from '../spritePreview'
 import VideoDetail from './VideoDetail.vue'
 
 class MockEventSource {
@@ -40,6 +41,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  clearSpriteManifestCache()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
@@ -56,7 +58,7 @@ function makeVideo(overrides: Partial<Video> = {}): Video {
     part_title: '',
     ingest_mode: 'URL_FETCH',
     duration_sec: 315,
-    cover_hash: 'deadbeef',
+    cover_url: '/upseek/videos/42/cover_deadbeef1234.webp?X-Amz-Signature=test',
     has_video: true,
     source_url: 'https://www.bilibili.com/video/BV1xx411c7mD',
     description: '原唱: 郁可唯\n作词: 方文山',
@@ -80,7 +82,7 @@ function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   return {
     video_item_id: 42,
     duration_sec: 315,
-    cover_hash: 'deadbeef',
+    cover_url: '/upseek/videos/42/cover_deadbeef1234.webp?X-Amz-Signature=test',
     media_status: 'READY',
     cc_status: 'EMPTY',
     asr_status: 'READY',
@@ -295,24 +297,32 @@ describe('VideoDetail UI & interactions', () => {
     wrapper.unmount()
   })
 
-  it('mounts timeline hover scrubber when sprite_hash is present', async () => {
-    const hash = 'cd'.repeat(32)
+  it('mounts timeline hover scrubber when sprite_url is present and fetches USPR header via HTTP Range', async () => {
+    const spriteUrl = '/upseek/videos/42/sprite_cd12ef34ab56.pack?X-Amz-Signature=sig'
+    const jsonBytes = new TextEncoder().encode(
+      JSON.stringify({
+        version: 1,
+        tile_w: 320,
+        tile_h: 180,
+        cols: 10,
+        rows: 10,
+        timestamps: [0, 5, 10, 15, 20],
+        pages: [{ offset: 0, size: 16, width: 1600, height: 180, cols: 5, rows: 1, count: 5 }],
+      }),
+    )
+    const pack = new Uint8Array(8 + jsonBytes.byteLength + 16)
+    pack.set([0x55, 0x53, 0x50, 0x52], 0)
+    new DataView(pack.buffer).setUint32(4, jsonBytes.byteLength, false)
+    pack.set(jsonBytes, 8)
+
     vi.spyOn(api, 'video').mockResolvedValue(
-      makeVideo({ sprite_hash: hash, sprite_status: 'READY', task_status: 'DONE' }),
+      makeVideo({ sprite_url: spriteUrl, sprite_status: 'READY', task_status: 'DONE' }),
     )
     vi.spyOn(api, 'snapshot').mockResolvedValue(
-      makeSnapshot({ sprite_hash: hash, sprite_status: 'READY', tasks: [] }),
+      makeSnapshot({ sprite_url: spriteUrl, sprite_status: 'READY', tasks: [] }),
     )
     vi.spyOn(api, 'summary').mockResolvedValue({ available: false })
-    const manifestSpy = vi.spyOn(api, 'spriteManifest').mockResolvedValue({
-      sprite_hash: hash,
-      tile_w: 320,
-      tile_h: 180,
-      cols: 10,
-      rows: 10,
-      timestamps: [0, 5, 10, 15, 20],
-      pages: [{ offset: 0, size: 12000, width: 1600, height: 180, cols: 5, rows: 1, count: 5 }],
-    })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(pack, { status: 206 }))
 
     const wrapper = mount(VideoDetail, {
       attachTo: document.body,
@@ -320,7 +330,13 @@ describe('VideoDetail UI & interactions', () => {
     })
     await flushPromises()
 
-    expect(manifestSpy).toHaveBeenCalledWith(42, hash)
+    expect(fetchSpy).toHaveBeenCalledWith(
+      spriteUrl,
+      expect.objectContaining({
+        credentials: 'omit',
+        headers: { Range: 'bytes=0-65535' },
+      }),
+    )
     expect(wrapper.find('[data-testid="video-timeline-scrubber"]').exists()).toBe(true)
 
     wrapper.unmount()

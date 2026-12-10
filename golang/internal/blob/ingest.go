@@ -3,45 +3,41 @@ package blob
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 )
 
-// IngestURL streams an external HTTP source straight into S3 with 8MB Range
-// windows and multipart upload while computing its SHA-256 digest in memory, so
-// media never lands on local disk (DESIGN_v2 §2.2, §3.3).
-func (c *Client) IngestURL(ctx context.Context, hc *http.Client, target string, headers map[string]string, key string, partSize int64) (string, int64, error) {
+// IngestURLNoHash streams an external HTTP source straight into S3 with 8MB Range
+// windows and multipart upload without computing any SHA-256 digest, so media
+// never lands on local disk and burns zero CPU hashing cycles (DESIGN_v2 §3.1, §3.3).
+func (c *Client) IngestURLNoHash(ctx context.Context, hc *http.Client, target string, headers map[string]string, key string, partSize int64) (int64, error) {
 	uploadID, err := c.CreateMultipart(ctx, key)
 	if err != nil {
-		return "", 0, err
+		return 0, err
 	}
-	h := sha256.New()
 	parts := int32(0)
 	total, err := copyURLRanges(ctx, hc, target, headers, partSize, func(n int32, data []byte) error {
 		if _, uerr := c.UploadPart(ctx, key, uploadID, n, bytes.NewReader(data)); uerr != nil {
 			return uerr
 		}
-		_, _ = h.Write(data)
 		parts = n
 		return nil
 	})
 	if err != nil {
 		c.abortDetached(ctx, key, uploadID)
-		return "", total, err
+		return total, err
 	}
 	if parts == 0 {
 		c.abortDetached(ctx, key, uploadID)
-		return "", 0, fmt.Errorf("empty object %s", target)
+		return 0, fmt.Errorf("empty object %s", target)
 	}
 	if err := c.CompleteMultipart(ctx, key, uploadID); err != nil {
 		c.abortDetached(ctx, key, uploadID)
-		return "", total, err
+		return total, err
 	}
-	return hex.EncodeToString(h.Sum(nil)), total, nil
+	return total, nil
 }
 
 // copyURLRanges pulls target in partSize windows, preferring Range requests and

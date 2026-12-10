@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func rangeServer(t *testing.T, body []byte, supportRange, supportHead bool) *httptest.Server {
@@ -97,8 +98,8 @@ func TestCopyURLRangesWithoutHead(t *testing.T) {
 	}
 }
 
-func TestCASKeyAndSHA256Validation(t *testing.T) {
-	h := SHA256Bytes([]byte("hello cas"))
+func TestDirectKeysSHA256AndOfflinePresigning(t *testing.T) {
+	h := SHA256Bytes([]byte("hello upload"))
 	if !IsValidSHA256Hex(h) {
 		t.Fatalf("SHA256Bytes invalid hex: %q", h)
 	}
@@ -106,10 +107,72 @@ func TestCASKeyAndSHA256Validation(t *testing.T) {
 	if !ok || norm != h {
 		t.Fatalf("NormalizeSHA256Hex = (%q, %v), want (%q, true)", norm, ok, h)
 	}
+	raw, err := DecodeSHA256Hex(norm)
+	if err != nil || EncodeSHA256Hex(raw) != norm {
+		t.Fatalf("DecodeSHA256Hex round-trip failed: err=%v", err)
+	}
 	if _, ok := NormalizeSHA256Hex("not-a-hash"); ok {
 		t.Fatal("accepted invalid hash")
 	}
-	if got := CASKey(h); got != "blobs/"+h[:2]+"/"+h {
-		t.Fatalf("CASKey = %q", got)
+
+	tok := NewToken()
+	if len(tok) != 12 {
+		t.Fatalf("NewToken len = %d, want 12", len(tok))
+	}
+	if got := UploadKey("550e8400", "../lecture.MP4"); got != "uploads/550e8400.mp4" {
+		t.Fatalf("UploadKey = %q", got)
+	}
+	if got := UploadKey("550e8400", "noext"); got != "uploads/550e8400.bin" {
+		t.Fatalf("UploadKey noext = %q", got)
+	}
+	if got := VideoAssetKey(42, "cover", "a1b2c3d4e5f6", "webp"); got != "videos/42/cover_a1b2c3d4e5f6.webp" {
+		t.Fatalf("VideoAssetKey = %q", got)
+	}
+	if got := AvatarKey(7, "a1b2c3d4e5f6"); got != "avatars/7/avatar_a1b2c3d4e5f6.webp" {
+		t.Fatalf("AvatarKey = %q", got)
+	}
+
+	cli, err := New("http://127.0.0.1:8333", "us-east-1", "upseek", "upseeksecret", "upseek")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	morning := time.Date(2026, 11, 25, 8, 15, 30, 0, time.UTC)
+	evening := time.Date(2026, 11, 25, 22, 45, 10, 0, time.UTC)
+	u1 := cli.PresignGet("videos/42/cover_a1b2c3d4e5f6.webp", morning)
+	u2 := cli.PresignGet("videos/42/cover_a1b2c3d4e5f6.webp", evening)
+	if !strings.HasPrefix(u1, "/upseek/videos/42/cover_a1b2c3d4e5f6.webp?") {
+		t.Fatalf("default same-origin PresignGet = %q", u1)
+	}
+	if u1 != u2 {
+		t.Fatalf("same UTC day produced different URLs:\n%s\n%s", u1, u2)
+	}
+	if !strings.Contains(u1, "X-Amz-Expires=172800") {
+		t.Fatalf("missing 48h X-Amz-Expires: %q", u1)
+	}
+
+	partURL := cli.PresignUploadPart("uploads/abc.mp4", "up_99", 3, 8<<20, morning, 2*time.Hour)
+	if !strings.HasPrefix(partURL, "/upseek/uploads/abc.mp4?") || !strings.Contains(partURL, "partNumber=3") || !strings.Contains(partURL, "uploadId=up_99") {
+		t.Fatalf("PresignUploadPart = %q", partURL)
+	}
+	if !strings.Contains(partURL, "X-Amz-SignedHeaders=content-length%3Bhost") {
+		t.Fatalf("PresignUploadPart must sign content-length: %q", partURL)
+	}
+
+	cli.WithPublicEndpoint("https://cdn.example.com:443")
+	pub := cli.PresignGet("videos/42/cover_a1b2c3d4e5f6.webp", morning)
+	if !strings.HasPrefix(pub, "https://cdn.example.com/upseek/videos/42/cover_a1b2c3d4e5f6.webp?") {
+		t.Fatalf("public endpoint PresignGet did not strip default :443 port: %q", pub)
+	}
+	if got := normalizePresignHost("http", "s3.local:80"); got != "s3.local" {
+		t.Fatalf("normalizePresignHost http:80 = %q", got)
+	}
+	if got := normalizePresignHost("https", "s3.local:8443"); got != "s3.local:8443" {
+		t.Fatalf("normalizePresignHost https:8443 = %q", got)
+	}
+	if got := TmpCancelKey(10, 2); got != "tmp/cancel/10/2" {
+		t.Fatalf("TmpCancelKey = %q", got)
+	}
+	if got := TmpAttemptPrefix(10, 2, 1); got != "tmp/10/2/1/" {
+		t.Fatalf("TmpAttemptPrefix = %q", got)
 	}
 }

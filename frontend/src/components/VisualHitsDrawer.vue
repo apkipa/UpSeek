@@ -14,7 +14,8 @@ import { ExternalLink, Gauge, ScanSearch, X } from "@lucide/vue"
 const props = withDefaults(defineProps<{
   open: boolean
   videoId?: number
-  coverHash?: string | null
+  coverUrl?: string | null
+  spriteUrl?: string
   title: string
   creatorName?: string
   durationSec: number
@@ -23,7 +24,8 @@ const props = withDefaults(defineProps<{
   showOpenVideo?: boolean
 }>(), {
   videoId: 0,
-  coverHash: "",
+  coverUrl: "",
+  spriteUrl: "",
   creatorName: "",
   showOpenVideo: true,
 })
@@ -65,13 +67,13 @@ function intervalTarget(hit: VisualHit, iv: { start_sec: number; end_sec: number
           :aria-label="'打开视频：' + title"
           @click="emit('openVideo')"
         >
-          <VideoCover :id="videoId" :hash="coverHash" :alt="title" icon-only />
+          <VideoCover :url="coverUrl" :alt="title" icon-only />
         </button>
         <span
           v-else-if="videoId"
           class="h-9 w-16 flex-none overflow-hidden rounded-[6px] border border-border bg-[color:var(--cover-bg)]"
         >
-          <VideoCover :id="videoId" :hash="coverHash" :alt="title" icon-only />
+          <VideoCover :url="coverUrl" :alt="title" icon-only />
         </span>
         <span v-else class="grid size-[30px] flex-none place-items-center rounded-[9px] bg-brand-soft text-brand">
           <ScanSearch :size="16" />
@@ -93,6 +95,8 @@ function intervalTarget(hit: VisualHit, iv: { start_sec: number; end_sec: number
       <div class="grid content-start gap-3 overflow-y-auto px-4 py-3.5 [scrollbar-gutter:stable]">
         <VisualTimelineBar
           v-if="hits.length"
+          :sprite-url="spriteUrl"
+          tooltip-placement="bottom"
           :hits="hits"
           :duration-sec="durationSec"
           :score-range="scoreRange"

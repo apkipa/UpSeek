@@ -10,7 +10,7 @@ const props = withDefaults(defineProps<{
   videoId: number
   title: string
   partTitle?: string
-  coverHash?: string | null
+  coverUrl?: string | null
   creatorId?: number
   creatorName?: string
   ingestMode?: string
@@ -23,7 +23,7 @@ const props = withDefaults(defineProps<{
   wholeRowClickable?: boolean
 }>(), {
   partTitle: "",
-  coverHash: "",
+  coverUrl: "",
   creatorId: 0,
   creatorName: "",
   ingestMode: "",
@@ -77,7 +77,7 @@ function onRowKeydown(event: KeyboardEvent) {
           ? 'h-[81px] w-[144px]'
           : 'h-[90px] w-[160px] max-[940px]:h-[68px] max-[940px]:w-[120px]'"
       >
-        <VideoCover :id="videoId" :hash="coverHash" :alt="title" :compact="compact" />
+        <VideoCover :url="coverUrl" :alt="title" :compact="compact" />
       </div>
       <button
         v-else
@@ -90,7 +90,7 @@ function onRowKeydown(event: KeyboardEvent) {
         :aria-label="'打开视频：' + title"
         @click="emit('open', videoId)"
       >
-        <VideoCover :id="videoId" :hash="coverHash" :alt="title" :compact="compact" />
+        <VideoCover :url="coverUrl" :alt="title" :compact="compact" />
       </button>
 
       <div class="grid min-w-0 flex-1 gap-1.5 self-center max-[560px]:self-start">

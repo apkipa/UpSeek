@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue"
-import { api, type Creator } from "../api"
+import type { Creator } from "../api"
 import { Badge } from "./ui/badge"
 import { ChevronRight, Film, Gauge, UserRound } from "@lucide/vue"
 
@@ -18,7 +18,7 @@ const avatarFailed = ref(false)
 const initial = computed(() => props.creator.name.trim().slice(0, 1).toUpperCase() || "?")
 
 watch(
-  () => props.creator.avatar_hash,
+  () => props.creator.avatar_url,
   () => {
     avatarFailed.value = false
   },
@@ -42,8 +42,8 @@ watch(
       aria-hidden="true"
     >
       <img
-        v-if="creator.avatar_hash && !avatarFailed"
-        :src="api.creatorAvatar(creator.id, creator.avatar_hash)"
+        v-if="creator.avatar_url && !avatarFailed"
+        :src="creator.avatar_url"
         alt=""
         class="size-full object-cover"
         @error="avatarFailed = true"

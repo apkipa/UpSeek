@@ -613,7 +613,7 @@ watch(
 )
 
 watch(
-  () => creator.value?.avatar_hash,
+  () => creator.value?.avatar_url,
   () => {
     avatarFailed.value = false
   },
@@ -644,8 +644,8 @@ watch(
           aria-hidden="true"
         >
           <img
-            v-if="creator.avatar_hash && !avatarFailed"
-            :src="api.creatorAvatar(creator.id, creator.avatar_hash)"
+            v-if="creator.avatar_url && !avatarFailed"
+            :src="creator.avatar_url"
             alt=""
             class="size-full object-cover"
             @error="avatarFailed = true"
@@ -1006,7 +1006,8 @@ watch(
     <VisualHitsDrawer
       :open="hitsDrawerOpen"
       :video-id="activeDrawerVideo?.video_item_id ?? 0"
-      :cover-hash="activeDrawerVideo?.cover_hash ?? ''"
+      :cover-url="activeDrawerVideo?.cover_url ?? ''"
+      :sprite-url="activeDrawerVideo?.sprite_url ?? ''"
       :title="activeDrawerVideo?.title ?? ''"
       :creator-name="creator?.name ?? ''"
       :duration-sec="activeDrawerVideo?.duration_sec ?? 0"

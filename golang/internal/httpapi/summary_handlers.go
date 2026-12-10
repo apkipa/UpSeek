@@ -11,7 +11,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"upseek/internal/blob"
-	"upseek/internal/cas"
 	"upseek/internal/db"
 	"upseek/internal/providers"
 	"upseek/internal/tasks"
@@ -92,15 +91,20 @@ type summaryChapter struct {
 	JumpURL  string  `json:"jump_url,omitempty"`
 }
 
-type summaryPayload struct {
+type storedSummaryDoc struct {
 	OverallSummary string           `json:"overall_summary"`
 	Chapters       []summaryChapter `json:"chapters"`
-	SrcASRHash     string           `json:"src_asr_hash"`
-	SrcCCHash      string           `json:"src_cc_hash"`
+	SrcASRKey      string           `json:"src_asr_key"`
+	SrcCCKey       string           `json:"src_cc_key"`
 }
 
-// getSummary returns the stored CAS summary JSON and whether its source
-// subtitle hashes differ from the video's current cc_hash / asr_hash.
+type summaryView struct {
+	OverallSummary string           `json:"overall_summary"`
+	Chapters       []summaryChapter `json:"chapters"`
+}
+
+// getSummary returns the stored S3 summary JSON and whether its source
+// subtitle keys differ from the video's current cc_key / asr_key.
 func (s *Server) getSummary(c *gin.Context) {
 	videoID, ok := s.videoIDParam(c)
 	if !ok {
@@ -110,16 +114,16 @@ func (s *Server) getSummary(c *gin.Context) {
 
 	var (
 		summaryStatus string
-		summaryHash   []byte
-		asrHash       []byte
-		ccHash        []byte
+		summaryKey    string
+		asrKey        string
+		ccKey         string
 		platform      string
 		sourceURL     string
 	)
 	if err := s.db.QueryRowContext(ctx,
-		"SELECT v.summary_status, v.summary_hash, v.asr_hash, v.cc_hash, c.platform, v.source_url"+
+		"SELECT v.summary_status, v.summary_key, v.asr_key, v.cc_key, c.platform, v.source_url"+
 			db.VideoJoin+" WHERE v.id = ?", videoID).
-		Scan(&summaryStatus, &summaryHash, &asrHash, &ccHash, &platform, &sourceURL); err != nil {
+		Scan(&summaryStatus, &summaryKey, &asrKey, &ccKey, &platform, &sourceURL); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			fail(c, http.StatusNotFound, "not_found")
 		} else {
@@ -127,12 +131,12 @@ func (s *Server) getSummary(c *gin.Context) {
 		}
 		return
 	}
-	if summaryStatus != tasks.TrackReady || len(summaryHash) != 32 {
+	if summaryStatus != tasks.TrackReady || summaryKey == "" {
 		c.JSON(http.StatusOK, gin.H{"available": false})
 		return
 	}
 
-	raw, err := s.blob.GetBytes(ctx, blob.CASKey(cas.EncodeHex(summaryHash)))
+	raw, err := s.blob.GetBytes(ctx, summaryKey)
 	if err != nil {
 		if blob.IsNotFound(err) {
 			c.JSON(http.StatusOK, gin.H{"available": false})
@@ -141,7 +145,7 @@ func (s *Server) getSummary(c *gin.Context) {
 		}
 		return
 	}
-	var doc summaryPayload
+	var doc storedSummaryDoc
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		fail(c, http.StatusInternalServerError, "decode_error")
 		return
@@ -153,10 +157,13 @@ func (s *Server) getSummary(c *gin.Context) {
 	for i := range doc.Chapters {
 		doc.Chapters[i].JumpURL = s.extractors.RenderURL(platform, sourceURL, int(doc.Chapters[i].StartSec))
 	}
-	stale := doc.SrcASRHash != cas.EncodeHex(asrHash) || doc.SrcCCHash != cas.EncodeHex(ccHash)
+	stale := doc.SrcASRKey != asrKey || doc.SrcCCKey != ccKey
 	c.JSON(http.StatusOK, gin.H{
 		"available": true,
-		"summary":   doc,
-		"stale":     stale,
+		"summary": summaryView{
+			OverallSummary: doc.OverallSummary,
+			Chapters:       doc.Chapters,
+		},
+		"stale": stale,
 	})
 }

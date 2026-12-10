@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"upseek/internal/blob"
 	"upseek/internal/infer"
 	"upseek/internal/media"
 	"upseek/internal/queue"
@@ -22,7 +21,7 @@ const (
 )
 
 func (r *Runner) runASR(ctx context.Context, wm queue.WorkMessage) (queue.DoneResult, error) {
-	if wm.AudioHash == "" {
+	if wm.AudioKey == "" {
 		r.emitProgress(ctx, wm, 95, "无音轨，按空字幕轨收尾")
 		r.emitLog(ctx, wm, "info", "视频无独立音轨，ASR 按空轨收尾")
 		return queue.DoneResult{}, nil
@@ -44,10 +43,10 @@ func (r *Runner) runASR(ctx context.Context, wm queue.WorkMessage) (queue.DoneRe
 
 	r.emitProgress(ctx, wm, 10, "下载音频流")
 	src := filepath.Join(dir, "audio.m4s")
-	if err := r.blob.DownloadTo(ctx, blob.CASKey(wm.AudioHash), src); err != nil {
-		return queue.DoneResult{}, fmt.Errorf("download audio blob: %w", err)
+	if err := r.blob.DownloadTo(ctx, wm.AudioKey, src); err != nil {
+		return queue.DoneResult{}, fmt.Errorf("download audio object: %w", err)
 	}
-	if r.isCancelled(ctx, wm.TaskID) {
+	if r.isCancelled(ctx, wm.TaskID, wm.DispatchGen) {
 		return queue.DoneResult{}, errTaskCancelled
 	}
 
@@ -72,6 +71,9 @@ func (r *Runner) runASR(ctx context.Context, wm queue.WorkMessage) (queue.DoneRe
 		r.emitLog(ctx, wm, "info", "未检测到有效语音，按空字幕轨收尾")
 		return queue.DoneResult{}, nil
 	}
+	if wm.Out.ASR == "" {
+		return queue.DoneResult{}, errors.New("ASR missing pre-allocated out.asr key")
+	}
 
 	r.emitProgress(ctx, wm, 90, fmt.Sprintf("转写完成：%d 条字幕", len(segments)))
 	r.emitLog(ctx, wm, "info", fmt.Sprintf("语音识别完成：%d 条字幕", len(segments)))
@@ -80,13 +82,11 @@ func (r *Runner) runASR(ctx context.Context, wm queue.WorkMessage) (queue.DoneRe
 	if err != nil {
 		return queue.DoneResult{}, err
 	}
-	tmpKey := blob.TmpAttemptPrefix(wm.TaskID, wm.Attempt) + "asr.json"
-	hashHex, size, err := r.blob.PutBytesHashed(ctx, tmpKey, raw, "application/json")
-	if err != nil {
-		return queue.DoneResult{}, fmt.Errorf("stage asr: %w", err)
+	if err := r.blob.PutBytes(ctx, wm.Out.ASR, raw, "application/json"); err != nil {
+		return queue.DoneResult{}, fmt.Errorf("write asr: %w", err)
 	}
 	return queue.DoneResult{
-		ASR: &queue.StagedBlob{TmpKey: tmpKey, SHA256: hashHex, Size: size},
+		ASRKey: wm.Out.ASR,
 	}, nil
 }
 
@@ -106,7 +106,7 @@ func (r *Runner) transcribeAudio(ctx context.Context, client *infer.ASRClient, s
 
 	var merged []subtitle.Segment
 	for k, start := int64(0), int64(0); start < durationMs; k, start = k+1, start+stride {
-		if r.isCancelled(ctx, wm.TaskID) {
+		if r.isCancelled(ctx, wm.TaskID, wm.DispatchGen) {
 			return nil, errTaskCancelled
 		}
 		end := start + segmentMs

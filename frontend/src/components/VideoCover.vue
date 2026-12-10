@@ -1,11 +1,9 @@
 <script setup lang="ts">
 import { ref, watch } from "vue"
 import { Film } from "@lucide/vue"
-import { api } from "../api"
 
 const props = withDefaults(defineProps<{
-  id: number
-  hash?: string | null
+  url?: string | null
   alt?: string
   compact?: boolean
   iconOnly?: boolean
@@ -18,7 +16,7 @@ const emit = defineEmits<{ error: [] }>()
 const failed = ref(false)
 
 watch(
-  () => [props.id, props.hash],
+  () => props.url,
   () => {
     failed.value = false
   },
@@ -32,9 +30,9 @@ function onError() {
 
 <template>
   <img
-    v-if="hash && !failed"
+    v-if="url && !failed"
     class="block h-full w-full bg-[color:var(--cover-bg-2)] object-cover"
-    :src="api.cover(id, hash)"
+    :src="url"
     :alt="alt ?? ''"
     loading="lazy"
     @error="onError"

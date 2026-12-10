@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"upseek/internal/cas"
 	"upseek/internal/db"
 )
 
@@ -23,10 +22,10 @@ func loadVideoRows(ctx context.Context, database *db.DB, ids []uint64, f *Filter
 		args = append(args, id)
 	}
 
-	sqlText := "SELECT v.id, v.creator_id, v.title, v.part_title, v.ingest_mode, v.cover_hash, " +
+	sqlText := "SELECT v.id, v.creator_id, v.title, v.part_title, v.ingest_mode, v.cover_key, " +
 		"COALESCE(c.name, ''), COALESCE(c.platform, 'other'), v.duration_sec, " +
 		"DATE_FORMAT(v.pub_time, '%Y-%m-%dT%H:%i:%sZ'), v.source_url, " +
-		"v.cc_status, v.cc_hash, v.asr_status, v.asr_hash, v.sprite_hash, v.media_status" +
+		"v.cc_status, v.cc_key, v.asr_status, v.asr_key, v.sprite_key, v.media_status" +
 		db.VideoJoin + " WHERE v.id IN (" + placeholders + ")"
 	if f != nil {
 		if f.CreatorID != nil {
@@ -55,22 +54,14 @@ func loadVideoRows(ctx context.Context, database *db.DB, ids []uint64, f *Filter
 
 	for rows.Next() {
 		var (
-			v          videoRow
-			coverHash  []byte
-			ccHash     []byte
-			asrHash    []byte
-			spriteHash []byte
-			pubTime    *string
+			v       videoRow
+			pubTime *string
 		)
-		if err := rows.Scan(&v.id, &v.creatorID, &v.title, &v.partTitle, &v.ingestMode, &coverHash,
+		if err := rows.Scan(&v.id, &v.creatorID, &v.title, &v.partTitle, &v.ingestMode, &v.coverKey,
 			&v.creator, &v.platform, &v.durationSec, &pubTime, &v.sourceURL,
-			&v.ccStatus, &ccHash, &v.asrStatus, &asrHash, &spriteHash, &v.mediaStatus); err != nil {
+			&v.ccStatus, &v.ccKey, &v.asrStatus, &v.asrKey, &v.spriteKey, &v.mediaStatus); err != nil {
 			return nil, fmt.Errorf("scan video row: %w", err)
 		}
-		v.coverHash = cas.EncodeHex(coverHash)
-		v.ccHash = cas.EncodeHex(ccHash)
-		v.asrHash = cas.EncodeHex(asrHash)
-		v.spriteHash = cas.EncodeHex(spriteHash)
 		if pubTime != nil && *pubTime != "" {
 			v.pubTime = pubTime
 		}

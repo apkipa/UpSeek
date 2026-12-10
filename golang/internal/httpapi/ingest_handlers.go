@@ -393,7 +393,7 @@ func (s *Server) lockVideoOrFail(c *gin.Context, tx *sql.Tx, videoID uint64) boo
 }
 
 func totalParts(total, partSize int64) int {
-	if partSize <= 0 {
+	if total <= 0 || partSize <= 0 {
 		return 0
 	}
 	n := int(total / partSize)
@@ -403,19 +403,82 @@ func totalParts(total, partSize int64) int {
 	return n
 }
 
+func partByteSize(total, partSize int64, partNumber int) int64 {
+	if total <= 0 || partSize <= 0 || partNumber < 1 {
+		return 0
+	}
+	offset := int64(partNumber-1) * partSize
+	if offset >= total {
+		return 0
+	}
+	rem := total - offset
+	if rem > partSize {
+		return partSize
+	}
+	return rem
+}
+
+// missingParts returns ascending 1-based part numbers that are absent or do not
+// match the exact expected byte length for their slot.
 func missingParts(total, partSize int64, have []types.Part) []int {
-	existing := make(map[int32]struct{}, len(have))
+	valid := make(map[int32]struct{}, len(have))
 	for _, p := range have {
-		if p.PartNumber != nil {
-			existing[*p.PartNumber] = struct{}{}
+		if p.PartNumber == nil || p.Size == nil {
+			continue
+		}
+		pn := int(*p.PartNumber)
+		want := partByteSize(total, partSize, pn)
+		if want > 0 && *p.Size == want {
+			valid[*p.PartNumber] = struct{}{}
 		}
 	}
-	missing := make([]int, 0, totalParts(total, partSize))
-	for i := 1; i <= totalParts(total, partSize); i++ {
-		if _, ok := existing[int32(i)]; !ok {
+	count := totalParts(total, partSize)
+	missing := make([]int, 0, count)
+	for i := 1; i <= count; i++ {
+		if _, ok := valid[int32(i)]; !ok {
 			missing = append(missing, i)
 		}
 	}
 	sort.Ints(missing)
 	return missing
+}
+
+// validateCompletedParts checks that every part 1..totalParts is present with
+// its exact expected byte size and a non-empty ETag, returning the pinned
+// CompletedPart slice for CompleteMultipartUpload.
+func validateCompletedParts(total, partSize int64, have []types.Part) ([]types.CompletedPart, int64, bool) {
+	count := totalParts(total, partSize)
+	if count <= 0 {
+		return nil, 0, false
+	}
+	byNum := make(map[int]types.Part, len(have))
+	for _, p := range have {
+		if p.PartNumber != nil {
+			byNum[int(*p.PartNumber)] = p
+		}
+	}
+	completed := make([]types.CompletedPart, 0, count)
+	var gotBytes int64
+	allOK := true
+	for i := 1; i <= count; i++ {
+		p, ok := byNum[i]
+		if !ok || p.Size == nil || p.ETag == nil || *p.ETag == "" {
+			allOK = false
+			continue
+		}
+		want := partByteSize(total, partSize, i)
+		gotBytes += *p.Size
+		if *p.Size != want {
+			allOK = false
+			continue
+		}
+		completed = append(completed, types.CompletedPart{
+			ETag:       p.ETag,
+			PartNumber: p.PartNumber,
+		})
+	}
+	if !allOK || len(completed) != count || gotBytes != total {
+		return nil, gotBytes, false
+	}
+	return completed, gotBytes, true
 }

@@ -27,7 +27,7 @@ function stubVideo(patch: Partial<Video> = {}): Video {
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
     source_url: '',
-    cover_hash: '',
+    cover_url: '',
     has_video: true,
     media_status: 'READY',
     cc_status: 'READY',

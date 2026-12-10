@@ -14,8 +14,42 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"upseek/internal/blob"
+	"upseek/internal/objgc"
+	"upseek/internal/queue"
 	"upseek/internal/tasks"
 )
+
+func extractPayloadMeta(raw []byte) (outKeys []string, dispatchGen int64) {
+	if len(raw) == 0 {
+		return nil, 0
+	}
+	var env struct {
+		OutKeys     queue.OutKeys `json:"out_keys"`
+		DispatchGen int64         `json:"dispatch_gen"`
+	}
+	_ = json.Unmarshal(raw, &env)
+	return env.OutKeys.All(), env.DispatchGen
+}
+
+// prepareRetryPayload advances dispatch_gen and strips prior out_keys inside
+// the retry transaction so any late TASK_DONE/event/DLQ from an older run is
+// fenced out immediately, even before BuildWorkMessage allocates new out_keys.
+func prepareRetryPayload(raw []byte) (string, []string, int64) {
+	oldKeys, curGen := extractPayloadMeta(raw)
+	nextGen := max(curGen, 1) + 1
+
+	m := map[string]any{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &m)
+	}
+	delete(m, "out_keys")
+	m["dispatch_gen"] = nextGen
+	cleaned, err := json.Marshal(m)
+	if err != nil {
+		return `{"dispatch_gen":` + strconv.FormatInt(nextGen, 10) + `}`, oldKeys, curGen
+	}
+	return string(cleaned), oldKeys, curGen
+}
 
 func (s *Server) groupIDParam(c *gin.Context) (uint64, bool) {
 	id, err := strconv.ParseUint(c.Param("group_id"), 10, 64)
@@ -169,6 +203,11 @@ func (s *Server) tryRetryGroup(ctx context.Context, groupID uint64) ([]uint64, u
 
 	reset := make([]uint64, 0, len(retryable))
 	resetPending := make([]groupMember, 0, len(retryable))
+	type oldGenStop struct {
+		id  uint64
+		gen int64
+	}
+	oldStops := make([]oldGenStop, 0, len(retryable))
 	for _, m := range retryable {
 		status := tasks.StatusPending
 		for _, in := range tasks.InputsOf(m.Type) {
@@ -191,12 +230,21 @@ func (s *Server) tryRetryGroup(ctx context.Context, groupID uint64) ([]uint64, u
 				break
 			}
 		}
+		cleanedPayload, oldOutKeys, oldGen := prepareRetryPayload(m.Payload)
+		if len(oldOutKeys) > 0 {
+			if err := objgc.ExpediteAfter(ctx, tx, objgc.CancelGrace, oldOutKeys...); err != nil {
+				return nil, 0, http.StatusInternalServerError, "db_error"
+			}
+		}
 		if _, err := tx.ExecContext(ctx,
-			"UPDATE video_task SET status = ?, error_msg = NULL, retry_count = 0, updated_at = NOW(3) WHERE id = ?",
-			status, m.ID); err != nil {
+			"UPDATE video_task SET status = ?, payload_json = ?, error_msg = NULL, retry_count = 0, updated_at = NOW(3) WHERE id = ?",
+			status, cleanedPayload, m.ID); err != nil {
 			return nil, 0, http.StatusInternalServerError, "db_error"
 		}
 		reset = append(reset, m.ID)
+		if oldGen > 0 {
+			oldStops = append(oldStops, oldGenStop{id: m.ID, gen: oldGen})
+		}
 		if status == tasks.StatusPending {
 			resetPending = append(resetPending, m)
 		}
@@ -208,8 +256,11 @@ func (s *Server) tryRetryGroup(ctx context.Context, groupID uint64) ([]uint64, u
 	postCtx := context.WithoutCancel(ctx)
 	s.live.ClearProgress(postCtx, reset...)
 	if s.blob != nil {
-		for _, id := range reset {
-			_ = s.blob.Delete(postCtx, blob.TmpCancelKey(id))
+		// Ensure any lingering worker from the previous generation sees its
+		// generation-scoped stop tombstone; the new generation has its own
+		// fresh key path so we never delete an active cancel tombstone.
+		for _, os := range oldStops {
+			_ = s.blob.PutBytes(postCtx, blob.TmpCancelKey(os.id, os.gen), []byte("1"), "text/plain")
 		}
 	}
 	for _, m := range resetPending {
@@ -278,6 +329,21 @@ func (s *Server) cancelTaskGroup(c *gin.Context) {
 		return
 	}
 	n, _ := res.RowsAffected()
+	type cancelTarget struct {
+		id  uint64
+		gen int64
+	}
+	cancelTargets := make([]cancelTarget, 0, len(nonTerminal))
+	for _, m := range nonTerminal {
+		stagedKeys, curGen := extractPayloadMeta(m.Payload)
+		if len(stagedKeys) > 0 {
+			if err := objgc.ExpediteAfter(ctx, tx, objgc.CancelGrace, stagedKeys...); err != nil {
+				fail(c, http.StatusInternalServerError, "db_error")
+				return
+			}
+		}
+		cancelTargets = append(cancelTargets, cancelTarget{id: m.ID, gen: curGen})
+	}
 	if err := tx.Commit(); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
@@ -285,10 +351,10 @@ func (s *Server) cancelTaskGroup(c *gin.Context) {
 
 	postCtx := context.WithoutCancel(ctx)
 	if s.blob != nil {
-		for _, m := range nonTerminal {
-			// Cooperative cancellation tombstone polled by stateless Workers.
-			if perr := s.blob.PutBytes(postCtx, blob.TmpCancelKey(m.ID), []byte("1"), "text/plain"); perr != nil {
-				slog.Warn("cancel group: write cancel tombstone", "task_id", m.ID, "err", perr)
+		for _, ct := range cancelTargets {
+			// Cooperative cancellation tombstone scoped to (task_id, dispatch_gen).
+			if perr := s.blob.PutBytes(postCtx, blob.TmpCancelKey(ct.id, ct.gen), []byte("1"), "text/plain"); perr != nil {
+				slog.Warn("cancel group: write cancel tombstone", "task_id", ct.id, "gen", ct.gen, "err", perr)
 			}
 		}
 	}

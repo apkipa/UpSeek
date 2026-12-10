@@ -76,14 +76,14 @@ func (s *Server) redoVideo(c *gin.Context) {
 		mediaStatus string
 		ccStatus    string
 		asrStatus   string
-		videoHash   []byte
+		videoKey    string
 		platform    string
 	)
 	err = tx.QueryRowContext(ctx,
 		"SELECT v.source_url, v.ingest_mode, "+
-			"v.media_status, v.cc_status, v.asr_status, v.video_hash, COALESCE(c.platform, 'other') "+
+			"v.media_status, v.cc_status, v.asr_status, v.video_key, COALESCE(c.platform, 'other') "+
 			"FROM video_item v LEFT JOIN creator c ON c.id = v.creator_id WHERE v.id = ? FOR UPDATE",
-		videoID).Scan(&sourceURL, &ingestMode, &mediaStatus, &ccStatus, &asrStatus, &videoHash, &platform)
+		videoID).Scan(&sourceURL, &ingestMode, &mediaStatus, &ccStatus, &asrStatus, &videoKey, &platform)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "video_not_found")
 		return
@@ -100,7 +100,7 @@ func (s *Server) redoVideo(c *gin.Context) {
 		slotCheck = []string{tasks.TypeFetch, tasks.TypeDemux, tasks.TypeASR, tasks.TypeSprite, tasks.TypeVisual, tasks.TypeSummary}
 		switch ingestMode {
 		case "FILE_UPLOAD":
-			if len(videoHash) != 32 {
+			if videoKey == "" {
 				fail(c, http.StatusConflict, "media_source_unavailable")
 				return
 			}
@@ -112,14 +112,18 @@ func (s *Server) redoVideo(c *gin.Context) {
 				videoID, tasks.TypeFetch).Scan(&prevPayload)
 			if len(prevPayload) > 0 {
 				var pm map[string]any
-				if json.Unmarshal(prevPayload, &pm) == nil && len(pm) > 0 {
-					if _, ok := pm["platform"]; !ok && platform != "" && platform != "other" {
-						pm["platform"] = platform
+				if json.Unmarshal(prevPayload, &pm) == nil {
+					delete(pm, "out_keys")
+					delete(pm, "dispatch_gen")
+					if len(pm) > 0 {
+						if _, ok := pm["platform"]; !ok && platform != "" && platform != "other" {
+							pm["platform"] = platform
+						}
+						if _, ok := pm["source_url"]; !ok && sourceURL != "" {
+							pm["source_url"] = sourceURL
+						}
+						fetchPayload = pm
 					}
-					if _, ok := pm["source_url"]; !ok && sourceURL != "" {
-						pm["source_url"] = sourceURL
-					}
-					fetchPayload = pm
 				}
 			}
 			if fetchPayload == nil {
@@ -151,13 +155,13 @@ func (s *Server) redoVideo(c *gin.Context) {
 		}
 		slotCheck = []string{tasks.TypeFetch, tasks.TypeDemux, tasks.TypeASR, tasks.TypeSummary}
 	case "visual":
-		if len(videoHash) != 32 {
+		if videoKey == "" {
 			fail(c, http.StatusConflict, "media_not_ready")
 			return
 		}
 		slotCheck = []string{tasks.TypeFetch, tasks.TypeDemux, tasks.TypeVisual}
 	case "sprite":
-		if len(videoHash) != 32 {
+		if videoKey == "" {
 			fail(c, http.StatusConflict, "media_not_ready")
 			return
 		}

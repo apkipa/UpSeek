@@ -28,6 +28,7 @@ redis:
 
 s3:
   endpoint: "http://127.0.0.1:8333"
+  public_endpoint: ""
   access_key: "upseek"
   secret_key: "upseeksecret"
   region: "us-east-1"

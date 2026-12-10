@@ -1,7 +1,8 @@
 // Package worker implements UpSeek's stateless compute plane (FETCH, DEMUX, ASR,
-// VISUAL, SUMMARY). It has zero dependencies on MySQL, Redis, Bleve, or Qdrant:
-// all inputs arrive in queue.WorkMessage + S3 blobs/, all outputs stage under
-// tmp/{task_id}/ and report via queue.DoneMessage (DESIGN_v2 §2.1, §3.4).
+// SPRITE, VISUAL, SUMMARY). It has zero dependencies on MySQL, Redis, Bleve, or
+// Qdrant: all inputs arrive in queue.WorkMessage + immutable S3 keys, and outputs
+// write directly to pre-allocated OutKeys (plus tmp/{task_id}/ for VISUAL) before
+// reporting via queue.DoneMessage (DESIGN_v2 §2.1, §3.1, §3.4).
 package worker
 
 import (
@@ -58,6 +59,7 @@ func (r *Runner) emitStart(ctx context.Context, wm queue.WorkMessage) {
 		VideoItemID: wm.VideoItemID,
 		GroupID:     wm.GroupID,
 		TaskID:      wm.TaskID,
+		DispatchGen: wm.DispatchGen,
 		TaskType:    wm.TaskType,
 		Kind:        "start",
 		Pct:         1,
@@ -72,6 +74,7 @@ func (r *Runner) emitProgress(ctx context.Context, wm queue.WorkMessage, pct int
 		VideoItemID: wm.VideoItemID,
 		GroupID:     wm.GroupID,
 		TaskID:      wm.TaskID,
+		DispatchGen: wm.DispatchGen,
 		TaskType:    wm.TaskType,
 		Kind:        "progress",
 		Pct:         pct,
@@ -84,6 +87,7 @@ func (r *Runner) emitLog(ctx context.Context, wm queue.WorkMessage, level, messa
 		VideoItemID: wm.VideoItemID,
 		GroupID:     wm.GroupID,
 		TaskID:      wm.TaskID,
+		DispatchGen: wm.DispatchGen,
 		TaskType:    wm.TaskType,
 		Kind:        "log",
 		Level:       level,
@@ -96,6 +100,7 @@ func (r *Runner) emitRetry(ctx context.Context, wm queue.WorkMessage, nextAttemp
 		VideoItemID: wm.VideoItemID,
 		GroupID:     wm.GroupID,
 		TaskID:      wm.TaskID,
+		DispatchGen: wm.DispatchGen,
 		TaskType:    wm.TaskType,
 		Kind:        "retry",
 		Attempt:     nextAttempt,
@@ -106,19 +111,19 @@ func (r *Runner) emitRetry(ctx context.Context, wm queue.WorkMessage, nextAttemp
 	})
 }
 
-// isCancelled checks whether Master placed a cooperative cancel tombstone at
-// tmp/cancel/{task_id} in S3.
-func (r *Runner) isCancelled(ctx context.Context, taskID uint64) bool {
+// isCancelled checks whether Master placed a cooperative stop/cancel tombstone
+// at tmp/cancel/{task_id}/{dispatch_gen} in S3.
+func (r *Runner) isCancelled(ctx context.Context, taskID uint64, dispatchGen int64) bool {
 	if r.blob == nil || taskID == 0 {
 		return false
 	}
 	hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
-	_, err := r.blob.Head(hctx, blob.TmpCancelKey(taskID))
+	_, err := r.blob.Head(hctx, blob.TmpCancelKey(taskID, dispatchGen))
 	return err == nil
 }
 
-func (r *Runner) watchCancel(ctx context.Context, taskID uint64) (context.Context, context.CancelFunc) {
+func (r *Runner) watchCancel(ctx context.Context, taskID uint64, dispatchGen int64) (context.Context, context.CancelFunc) {
 	taskCtx, cancel := context.WithCancel(ctx)
 	if r.blob == nil || taskID == 0 {
 		return taskCtx, cancel
@@ -131,7 +136,7 @@ func (r *Runner) watchCancel(ctx context.Context, taskID uint64) (context.Contex
 			case <-taskCtx.Done():
 				return
 			case <-t.C:
-				if r.isCancelled(ctx, taskID) {
+				if r.isCancelled(ctx, taskID, dispatchGen) {
 					cancel()
 					return
 				}
@@ -142,7 +147,7 @@ func (r *Runner) watchCancel(ctx context.Context, taskID uint64) (context.Contex
 }
 
 func (r *Runner) dispatchStage(ctx context.Context, wm queue.WorkMessage) (queue.DoneResult, error) {
-	if r.isCancelled(ctx, wm.TaskID) {
+	if r.isCancelled(ctx, wm.TaskID, wm.DispatchGen) {
 		return queue.DoneResult{}, errTaskCancelled
 	}
 	switch wm.TaskType {
@@ -170,12 +175,12 @@ func (r *Runner) Process(ctx context.Context, wm queue.WorkMessage) error {
 		slog.Error("worker discarded message without task_id")
 		return nil
 	}
-	if r.isCancelled(ctx, wm.TaskID) {
+	if r.isCancelled(ctx, wm.TaskID, wm.DispatchGen) {
 		return nil
 	}
 
 	r.emitStart(ctx, wm)
-	taskCtx, cancelTask := r.watchCancel(ctx, wm.TaskID)
+	taskCtx, cancelTask := r.watchCancel(ctx, wm.TaskID, wm.DispatchGen)
 	res, werr := r.dispatchStage(taskCtx, wm)
 	cancelTask()
 
@@ -185,16 +190,16 @@ func (r *Runner) Process(ctx context.Context, wm queue.WorkMessage) error {
 		return ctx.Err()
 	}
 
-	if werr != nil && (errors.Is(werr, errTaskCancelled) || r.isCancelled(ctx, wm.TaskID)) {
+	if werr != nil && (errors.Is(werr, errTaskCancelled) || r.isCancelled(ctx, wm.TaskID, wm.DispatchGen)) {
 		if r.blob != nil {
-			_ = r.blob.DeletePrefix(ctx, blob.TmpAttemptPrefix(wm.TaskID, wm.Attempt))
+			_ = r.blob.DeletePrefix(ctx, blob.TmpAttemptPrefix(wm.TaskID, wm.DispatchGen, wm.Attempt))
 		}
 		return nil
 	}
 
 	if werr != nil {
 		if r.blob != nil {
-			_ = r.blob.DeletePrefix(ctx, blob.TmpAttemptPrefix(wm.TaskID, wm.Attempt))
+			_ = r.blob.DeletePrefix(ctx, blob.TmpAttemptPrefix(wm.TaskID, wm.DispatchGen, wm.Attempt))
 		}
 		if delay, ok := retry.Delay(werr); ok && wm.Attempt < maxWorkAttempts {
 			next := wm.Attempt + 1
@@ -202,7 +207,7 @@ func (r *Runner) Process(ctx context.Context, wm queue.WorkMessage) error {
 			nextMsg.Attempt = next
 			if perr := r.pub.PublishWorkDelayed(ctx, nextMsg, delay); perr == nil {
 				r.emitRetry(ctx, wm, next, delay, werr)
-				slog.Warn("worker task requeued", "task_id", wm.TaskID, "type", wm.TaskType, "delay_ms", delay.Milliseconds(), "attempt", next, "err", werr, "trace_id", wm.TraceID)
+				slog.Warn("worker task requeued", "task_id", wm.TaskID, "gen", wm.DispatchGen, "type", wm.TaskType, "delay_ms", delay.Milliseconds(), "attempt", next, "err", werr, "trace_id", wm.TraceID)
 				return nil
 			} else {
 				slog.Error("worker delayed requeue failed", "task_id", wm.TaskID, "err", perr)
@@ -212,6 +217,7 @@ func (r *Runner) Process(ctx context.Context, wm queue.WorkMessage) error {
 		return r.pub.PublishDone(ctx, queue.DoneMessage{
 			VideoItemID: wm.VideoItemID,
 			TaskID:      wm.TaskID,
+			DispatchGen: wm.DispatchGen,
 			TaskType:    wm.TaskType,
 			Error:       werr.Error(),
 		})
@@ -221,6 +227,7 @@ func (r *Runner) Process(ctx context.Context, wm queue.WorkMessage) error {
 	return r.pub.PublishDone(ctx, queue.DoneMessage{
 		VideoItemID: wm.VideoItemID,
 		TaskID:      wm.TaskID,
+		DispatchGen: wm.DispatchGen,
 		TaskType:    wm.TaskType,
 		Result:      res,
 	})
@@ -379,6 +386,7 @@ func (r *Runner) renewWorkLease(ctx context.Context, c rmq.SimpleConsumer, mv *r
 						VideoItemID: wm.VideoItemID,
 						GroupID:     wm.GroupID,
 						TaskID:      wm.TaskID,
+						DispatchGen: wm.DispatchGen,
 						TaskType:    wm.TaskType,
 						Kind:        "heartbeat",
 					})

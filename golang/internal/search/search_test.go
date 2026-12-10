@@ -258,11 +258,11 @@ func TestSnippetWindowCJKAndLatinJoining(t *testing.T) {
 	}
 }
 
-func TestImmutableCASCachesAndKnobAwareQueryKeys(t *testing.T) {
-	if got, want := subseqCacheKey("deadbeef"), "upseek:subseq:v2:deadbeef"; got != want {
+func TestImmutableSubtitleCachesAndKnobAwareQueryKeys(t *testing.T) {
+	if got, want := subseqCacheKey("videos/42/cc_a1b2c3d4e5f6.json"), "upseek:subseq:v2:videos/42/cc_a1b2c3d4e5f6.json"; got != want {
 		t.Fatalf("subseqCacheKey = %q, want %q", got, want)
 	}
-	if got, want := subdocCacheKey("deadbeef"), "upseek:subdoc:v2:deadbeef"; got != want {
+	if got, want := subdocCacheKey("videos/42/cc_a1b2c3d4e5f6.json"), "upseek:subdoc:v2:videos/42/cc_a1b2c3d4e5f6.json"; got != want {
 		t.Fatalf("subdocCacheKey = %q, want %q", got, want)
 	}
 

@@ -11,13 +11,12 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"upseek/internal/blob"
-	"upseek/internal/cas"
 	"upseek/internal/subtitle"
 )
 
 // IndexSubtitles synchronizes one video's CC and ASR n-gram documents in Bleve
-// from its CAS hashes and stamps norm_version when at least one track has a
-// settled verdict (DESIGN_v2 §3.2, §4.2.3).
+// from its immutable S3 subtitle keys and stamps norm_version when at least one
+// track has a settled verdict (DESIGN_v2 §3.2, §4.2.3).
 func IndexSubtitles(
 	ctx context.Context,
 	idx bleve.Index,
@@ -35,17 +34,17 @@ func IndexSubtitles(
 		platform  string
 		pubTS     int64
 		ccStatus  string
-		ccHash    []byte
+		ccKey     string
 		asrStatus string
-		asrHash   []byte
+		asrKey    string
 	)
 	err := database.QueryRowContext(ctx,
 		`SELECT v.creator_id, COALESCE(c.platform, ''), COALESCE(UNIX_TIMESTAMP(v.pub_time), 0),
-		        v.cc_status, v.cc_hash, v.asr_status, v.asr_hash
+		        v.cc_status, v.cc_key, v.asr_status, v.asr_key
 		   FROM video_item v LEFT JOIN creator c ON c.id = v.creator_id
 		  WHERE v.id = ?`,
 		videoID,
-	).Scan(&creatorID, &platform, &pubTS, &ccStatus, &ccHash, &asrStatus, &asrHash)
+	).Scan(&creatorID, &platform, &pubTS, &ccStatus, &ccKey, &asrStatus, &asrKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -60,29 +59,28 @@ func IndexSubtitles(
 	for _, tr := range []struct {
 		name   string
 		status string
-		hash   []byte
+		key    string
 	}{
-		{"cc", ccStatus, ccHash},
-		{"asr", asrStatus, asrHash},
+		{"cc", ccStatus, ccKey},
+		{"asr", asrStatus, asrKey},
 	} {
-		hexHash := cas.EncodeHex(tr.hash)
-		if tr.status != "READY" || hexHash == "" {
+		if tr.status != "READY" || tr.key == "" {
 			removeTracks = append(removeTracks, tr.name)
 			continue
 		}
 		if bl == nil {
 			continue
 		}
-		raw, err := bl.GetBytes(ctx, blob.CASKey(hexHash))
+		raw, err := bl.GetBytes(ctx, tr.key)
 		if err != nil {
-			return fmt.Errorf("IndexSubtitles read %s (%s): %w", tr.name, hexHash, err)
+			return fmt.Errorf("IndexSubtitles read %s (%s): %w", tr.name, tr.key, err)
 		}
 		var segs []subtitle.Segment
 		if err := json.Unmarshal(raw, &segs); err != nil {
-			return fmt.Errorf("IndexSubtitles decode %s (%s): %w", tr.name, hexHash, err)
+			return fmt.Errorf("IndexSubtitles decode %s (%s): %w", tr.name, tr.key, err)
 		}
 		doc := BuildDoc(videoID, tr.name, segs)
-		doc.Hash = hexHash
+		doc.Key = tr.key
 		if doc.NormSeq == "" {
 			removeTracks = append(removeTracks, tr.name)
 			continue

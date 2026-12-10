@@ -127,6 +127,40 @@ type SummarySpriteSpec struct {
 	MaxSheets      int `json:"max_sheets"`
 }
 
+// OutKeys holds the immutable S3 destination paths pre-allocated and staged in
+// obj_gc_queue by Master before dispatching a WorkMessage (DESIGN_v2 §3.1).
+type OutKeys struct {
+	Video   string `json:"video,omitempty"`
+	Audio   string `json:"audio,omitempty"`
+	Cover   string `json:"cover,omitempty"`
+	Avatar  string `json:"avatar,omitempty"`
+	CC      string `json:"cc,omitempty"`
+	ASR     string `json:"asr,omitempty"`
+	Sprite  string `json:"sprite,omitempty"`
+	Summary string `json:"summary,omitempty"`
+}
+
+// All returns every non-empty key in o.
+func (o OutKeys) All() []string {
+	raw := []string{o.Video, o.Audio, o.Cover, o.Avatar, o.CC, o.ASR, o.Sprite, o.Summary}
+	out := make([]string, 0, len(raw))
+	for _, k := range raw {
+		if k != "" {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// Contains reports whether key is one of the pre-allocated output keys in o.
+func (o OutKeys) Contains(key string) bool {
+	if key == "" {
+		return false
+	}
+	return key == o.Video || key == o.Audio || key == o.Cover || key == o.Avatar ||
+		key == o.CC || key == o.ASR || key == o.Sprite || key == o.Summary
+}
+
 // WorkMessage is a self-contained compute assignment dispatched by Master to a
 // stateless Worker (DESIGN_v2 §2.1, §6.3).
 type WorkMessage struct {
@@ -135,6 +169,7 @@ type WorkMessage struct {
 	GroupID     uint64 `json:"group_id"`
 	TaskType    string `json:"task_type"`
 	TaskID      uint64 `json:"task_id"`
+	DispatchGen int64  `json:"dispatch_gen,omitempty"`
 	CreatorID   uint64 `json:"creator_id"`
 	Stage       string `json:"stage"`
 	Attempt     int    `json:"attempt"`
@@ -145,13 +180,16 @@ type WorkMessage struct {
 	FetchParams  map[string]any `json:"fetch_params,omitempty"`
 	BiliSessdata string         `json:"bili_sessdata,omitempty"`
 
-	// CAS hex digests resolved from video_item at dispatch time
-	VideoHash  string `json:"video_hash,omitempty"`
-	AudioHash  string `json:"audio_hash,omitempty"`
-	CoverHash  string `json:"cover_hash,omitempty"`
-	CCHash     string `json:"cc_hash,omitempty"`
-	ASRHash    string `json:"asr_hash,omitempty"`
-	SpriteHash string `json:"sprite_hash,omitempty"`
+	// Immutable S3 asset keys resolved from video_item at dispatch time
+	VideoKey  string `json:"video_key,omitempty"`
+	AudioKey  string `json:"audio_key,omitempty"`
+	CoverKey  string `json:"cover_key,omitempty"`
+	CCKey     string `json:"cc_key,omitempty"`
+	ASRKey    string `json:"asr_key,omitempty"`
+	SpriteKey string `json:"sprite_key,omitempty"`
+
+	// Pre-allocated destination keys for zero-CopyObject direct writes
+	Out OutKeys `json:"out,omitempty"`
 
 	// Item metadata needed by ASR hotwords, VISUAL clustering, or SUMMARY prompt
 	CreatorName string   `json:"creator_name,omitempty"`
@@ -181,21 +219,14 @@ type EventMessage struct {
 	VideoItemID uint64 `json:"video_item_id"`
 	GroupID     uint64 `json:"group_id"`
 	TaskID      uint64 `json:"task_id"`
+	DispatchGen int64  `json:"dispatch_gen,omitempty"`
 	TaskType    string `json:"task_type"`
-	Kind        string `json:"kind"` // "start" | "progress" | "log" | "retry"
+	Kind        string `json:"kind"` // "start" | "progress" | "log" | "retry" | "heartbeat"
 	Attempt     int    `json:"attempt,omitempty"`
 	Pct         int    `json:"pct,omitempty"`
 	Phase       string `json:"phase,omitempty"`
 	Level       string `json:"level,omitempty"`
 	Message     string `json:"message,omitempty"`
-}
-
-// StagedBlob describes one Worker output staged under tmp/{task_id}/ awaiting
-// Master CAS promotion into blobs/.
-type StagedBlob struct {
-	TmpKey string `json:"tmp_key"`
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
 }
 
 // VisualInterval is one [start_sec, end_sec] span inside a clustered visual point.
@@ -204,30 +235,31 @@ type VisualInterval struct {
 	EndSec   float64 `json:"end_sec"`
 }
 
-// VisualClusterPoint is serialized into tmp/{task_id}/visual.json by the VISUAL
-// Worker and committed to Qdrant by Master on settlement.
+// VisualClusterPoint is serialized into tmp/{task_id}/{attempt}/visual.bin in
+// UVIS v1 binary format by the VISUAL Worker and committed to Qdrant by Master.
 type VisualClusterPoint struct {
-	ID         string           `json:"id"`
+	ID         string           `json:"id,omitempty"`
 	Vector     []float32        `json:"vector"`
 	FrameCount int              `json:"frame_count"`
 	RepSec     float64          `json:"rep_sec"`
 	Intervals  []VisualInterval `json:"intervals"`
 }
 
-// DoneResult carries staged outputs and metadata reported by a stateless Worker.
+// DoneResult carries direct-written immutable S3 keys and metadata reported by
+// a stateless Worker (zero SHA-256 digests, zero CopyObject staging).
 type DoneResult struct {
 	DurationSec *float64 `json:"duration_sec,omitempty"`
 	OwnerSpace  string   `json:"owner_space,omitempty"`
 	CCState     string   `json:"cc_state,omitempty"` // "found" | "absent" | "unknown"
 
-	Video   *StagedBlob `json:"video,omitempty"`
-	Audio   *StagedBlob `json:"audio,omitempty"`
-	Cover   *StagedBlob `json:"cover,omitempty"`
-	Avatar  *StagedBlob `json:"avatar,omitempty"`
-	CC      *StagedBlob `json:"cc,omitempty"`
-	ASR     *StagedBlob `json:"asr,omitempty"`
-	Sprite  *StagedBlob `json:"sprite,omitempty"`
-	Summary *StagedBlob `json:"summary,omitempty"`
+	VideoKey   string `json:"video_key,omitempty"`
+	AudioKey   string `json:"audio_key,omitempty"`
+	CoverKey   string `json:"cover_key,omitempty"`
+	AvatarKey  string `json:"avatar_key,omitempty"`
+	CCKey      string `json:"cc_key,omitempty"`
+	ASRKey     string `json:"asr_key,omitempty"`
+	SpriteKey  string `json:"sprite_key,omitempty"`
+	SummaryKey string `json:"summary_key,omitempty"`
 
 	VisualSpace  string `json:"visual_space,omitempty"`
 	VisualDim    int    `json:"visual_dim,omitempty"`
@@ -235,9 +267,22 @@ type DoneResult struct {
 	VisualCount  int    `json:"visual_count,omitempty"`
 }
 
+// WrittenKeys returns every non-empty persisted asset key reported in r.
+func (r DoneResult) WrittenKeys() []string {
+	raw := []string{r.VideoKey, r.AudioKey, r.CoverKey, r.AvatarKey, r.CCKey, r.ASRKey, r.SpriteKey, r.SummaryKey}
+	out := make([]string, 0, len(raw))
+	for _, k := range raw {
+		if k != "" {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
 type DoneMessage struct {
 	VideoItemID uint64     `json:"video_item_id"`
 	TaskID      uint64     `json:"task_id"`
+	DispatchGen int64      `json:"dispatch_gen,omitempty"`
 	TaskType    string     `json:"task_type"`
 	Error       string     `json:"error,omitempty"`
 	Result      DoneResult `json:"result,omitempty"`

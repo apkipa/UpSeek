@@ -16,6 +16,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/singleflight"
 
+	"upseek/internal/blob"
 	"upseek/internal/db"
 	"upseek/internal/extractor"
 	"upseek/internal/infer"
@@ -89,8 +90,8 @@ type VisualVideo struct {
 	IngestMode  string      `json:"ingest_mode"`
 	CreatorName string      `json:"creator_name"`
 	Platform    string      `json:"platform"`
-	CoverHash   string      `json:"cover_hash"`
-	SpriteHash  string      `json:"sprite_hash,omitempty"`
+	CoverURL    string      `json:"cover_url"`
+	SpriteURL   string      `json:"sprite_url,omitempty"`
 	DurationSec uint32      `json:"duration_sec"`
 	PubTime     *string     `json:"pub_time,omitempty"`
 	SourceURL   string      `json:"source_url"`
@@ -111,6 +112,7 @@ type VisualResult struct {
 type VisualService struct {
 	vectors    *vector.Client
 	db         *db.DB
+	blob       *blob.Client
 	cache      *redis.Client
 	cfg        *db.SysConfig
 	extractors *extractor.Registry
@@ -123,6 +125,11 @@ func NewVisualService(v *vector.Client, database *db.DB, cache *redis.Client, cf
 		k = DefaultVisualK
 	}
 	return &VisualService{vectors: v, db: database, cache: cache, cfg: cfg, extractors: extractors, k: k}
+}
+
+func (s *VisualService) WithBlob(bl *blob.Client) *VisualService {
+	s.blob = bl
+	return s
 }
 
 // limit reads search.visual.k on each query so the knob is hot-configurable.
@@ -368,6 +375,7 @@ func (s *VisualService) groups(ctx context.Context, key, space string, vec []flo
 // attachMeta fills the page with video rows; videos deleted since the cached
 // list was written simply drop out.
 func (s *VisualService) attachMeta(ctx context.Context, groups []visualGroup) ([]VisualVideo, error) {
+	now := time.Now()
 	return attachVideoMeta(ctx, s.db, groups,
 		func(g visualGroup) uint64 { return g.VideoItemID },
 		func(g visualGroup, row videoRow) VisualVideo {
@@ -384,8 +392,8 @@ func (s *VisualService) attachMeta(ctx context.Context, groups []visualGroup) ([
 				IngestMode:  row.ingestMode,
 				CreatorName: row.creator,
 				Platform:    row.platform,
-				CoverHash:   row.coverHash,
-				SpriteHash:  row.spriteHash,
+				CoverURL:    s.blob.PresignGet(row.coverKey, now),
+				SpriteURL:   s.blob.PresignGet(row.spriteKey, now),
 				DurationSec: row.durationSec,
 				PubTime:     row.pubTime,
 				SourceURL:   row.sourceURL,

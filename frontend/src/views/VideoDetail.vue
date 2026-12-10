@@ -244,8 +244,8 @@ function applySnapshotToVideo(snap: Snapshot) {
   if (!v || v.id !== snap.video_item_id) return
   v.duration_sec = snap.duration_sec
   if (snap.has_video !== undefined) v.has_video = snap.has_video
-  v.cover_hash = snap.cover_hash
-  v.sprite_hash = snap.sprite_hash
+  v.cover_url = snap.cover_url
+  v.sprite_url = snap.sprite_url
   v.media_status = snap.media_status
   v.cc_status = snap.cc_status
   v.asr_status = snap.asr_status
@@ -973,7 +973,7 @@ function jump(url: string | undefined) {
             class="group relative aspect-video w-[248px] overflow-hidden rounded-[10px] border border-border bg-[color:var(--cover-bg)] shadow-[var(--row-shadow)] transition-colors hover:border-brand/45 max-[760px]:order-first max-[760px]:w-full"
             title="在新标签页打开原片"
           >
-            <VideoCover :id="video.id" :hash="video.cover_hash" :alt="video.title" />
+            <VideoCover :url="video.cover_url" :alt="video.title" />
             <span
               class="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-[6px] bg-black/68 px-2 py-0.5 text-[11px] font-medium text-white opacity-0 backdrop-blur-xs transition-opacity group-hover:opacity-100"
             >
@@ -984,15 +984,14 @@ function jump(url: string | undefined) {
             v-else
             class="aspect-video w-[248px] overflow-hidden rounded-[10px] border border-border bg-[color:var(--cover-bg)] shadow-[var(--row-shadow)] max-[760px]:order-first max-[760px]:w-full"
           >
-            <VideoCover :id="video.id" :hash="video.cover_hash" :alt="video.title" />
+            <VideoCover :url="video.cover_url" :alt="video.title" />
           </div>
         </div>
 
         <VideoTimelineScrubber
-          v-if="video.sprite_hash"
+          v-if="video.sprite_url"
           class="relative z-20 mt-3.5 border-t border-border/65 pt-3"
-          :video-id="video.id"
-          :sprite-hash="video.sprite_hash"
+          :sprite-url="video.sprite_url"
           :duration-sec="video.duration_sec"
           :platform="video.platform"
           :source-url="video.source_url"
@@ -1278,8 +1277,7 @@ function jump(url: string | undefined) {
 
         <div v-if="visualHits.length" class="grid gap-2.5 rounded-[10px] border border-border bg-surface-empty p-3">
           <VisualTimelineBar
-            :video-id="video.id"
-            :sprite-hash="video.sprite_hash"
+            :sprite-url="video.sprite_url"
             :hits="visualHits"
             :duration-sec="video.duration_sec"
             :score-range="inVideoScoreRange"
@@ -1317,7 +1315,8 @@ function jump(url: string | undefined) {
         <VisualHitsDrawer
           :open="visualDrawerOpen"
           :video-id="video.id"
-          :cover-hash="video.cover_hash ?? ''"
+          :cover-url="video.cover_url ?? ''"
+          :sprite-url="video.sprite_url ?? ''"
           :title="video.title"
           :creator-name="video.creator_name"
           :duration-sec="video.duration_sec"

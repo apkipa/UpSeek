@@ -417,7 +417,8 @@ class VisualEngine:
         n_tok = int(self.model.preprocess(texts)["attention_mask"].sum().item())
         emb = self.model.encode(texts, normalize_embeddings=True)
         emb = np.asarray(emb, dtype=np.float32)[:, :dim]
-        emb = emb / np.linalg.norm(emb, axis=1, keepdims=True)
+        norms = np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-12)
+        emb = emb / norms
         return emb, n_tok
 
     def embed(self, items, dim=256, batch_size=16, cancel=None):

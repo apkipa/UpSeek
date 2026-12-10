@@ -20,7 +20,9 @@ export interface SpritePageMeta {
 }
 
 export interface SpriteManifest {
-  sprite_hash: string
+  sprite_url: string
+  cache_key: string
+  data_base: number
   tile_w: number
   tile_h: number
   cols: number
@@ -34,7 +36,7 @@ export interface Creator {
   platform: string
   platform_uid: string
   name: string
-  avatar_hash: string
+  avatar_url: string
   space_url: string
   video_count: number
 }
@@ -86,8 +88,8 @@ export interface Video {
   part_title: string
   ingest_mode: string
   duration_sec: number
-  cover_hash: string
-  sprite_hash?: string
+  cover_url: string
+  sprite_url?: string
   has_video: boolean
   source_url: string
   description: string | null
@@ -126,7 +128,7 @@ export interface PreviewCreator {
   platform_uid?: string
   name: string
   space_url?: string
-  avatar_hash?: string
+  avatar_url?: string
 }
 
 export interface PreviewExtractResponse {
@@ -212,8 +214,8 @@ export interface Snapshot {
   video_item_id: number
   duration_sec: number
   has_video?: boolean
-  cover_hash: string
-  sprite_hash?: string
+  cover_url: string
+  sprite_url?: string
   media_status: TrackStatus
   cc_status: TrackStatus
   asr_status: TrackStatus
@@ -252,8 +254,7 @@ export interface SubtitleVideo {
   platform: string
   duration_sec: number
   pub_time?: string | null
-  cover_hash: string
-  sprite_hash?: string
+  cover_url: string
   source_url: string
   media_status: TrackStatus
   score: number
@@ -277,8 +278,8 @@ export interface VisualVideo {
   platform: string
   duration_sec: number
   pub_time?: string | null
-  cover_hash: string
-  sprite_hash?: string
+  cover_url: string
+  sprite_url?: string
   source_url: string
   media_status: TrackStatus
   score: number
@@ -299,7 +300,7 @@ export interface AllVideoItem {
   ingest_mode: string
   title: string
   part_title: string
-  cover_hash: string
+  cover_url: string
   duration_sec: number
   pub_time?: string | null
   source_url: string
@@ -477,6 +478,7 @@ export interface SysConfigPatch {
 export interface UploadInitPayload {
   creator_id: number
   source_url?: string
+  filename?: string
   file_sha256: string
   total_size: number
   resume_session_id?: string
@@ -484,12 +486,11 @@ export interface UploadInitPayload {
 
 export interface UploadInitResponse {
   session_id: string
-  instant: boolean
   part_size: number
   total_size: number
   total_parts: number
   missing_parts: number[]
-  existing_video?: ExistingVideoHint
+  part_urls: Record<string, string>
 }
 
 export interface UploadCompletePayload {
@@ -499,7 +500,6 @@ export interface UploadCompletePayload {
   description?: string
   tags?: string[]
   source_url?: string
-  force_duplicate?: boolean
 }
 
 export interface UploadCompleteResponse {
@@ -507,7 +507,53 @@ export interface UploadCompleteResponse {
   group_id: number
   tasks: Record<string, number>
   video_hash: string
-  duplicate?: boolean
+}
+
+export class S3PartUploadError extends Error {
+  status: number
+
+  constructor(status: number, message?: string) {
+    super(message || `storage_error: S3 part PUT HTTP ${status}`)
+    this.name = 'S3PartUploadError'
+    this.status = status
+  }
+}
+
+export async function uploadPartToUrl(
+  partUrl: string,
+  body: Blob,
+  signal?: AbortSignal,
+): Promise<{ etag: string }> {
+  const timeoutMs = 10 * 60_000
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+  const forwardAbort = () => controller.abort()
+  if (signal) {
+    if (signal.aborted) controller.abort()
+    else signal.addEventListener('abort', forwardAbort, { once: true })
+  }
+  try {
+    const resp = await fetch(partUrl, {
+      method: 'PUT',
+      body,
+      credentials: 'omit',
+      signal: controller.signal,
+    })
+    if (!resp.ok) {
+      throw new S3PartUploadError(resp.status)
+    }
+    return { etag: resp.headers.get('ETag') ?? '' }
+  } catch (e) {
+    if (timedOut) throw new Error('分片上传超时，请重试')
+    throw e
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', forwardAbort)
+  }
 }
 
 export const api = {
@@ -546,20 +592,8 @@ export const api = {
   creator: (id: number) => call<CreatorDetail>('/api/v1/creators/' + id),
   createCreator: (body: CreateCreatorPayload, signal?: AbortSignal) =>
     call<CreateCreatorResponse>('/api/v1/creators', { ...jsonInit(body), signal }, 60_000),
-  // ?h={avatar_hash} unlocks 1-year private immutable caching on CAS blobs.
-  creatorAvatar: (id: number, avatarHash = '') =>
-    '/api/v1/creators/' + id + '/avatar' + (avatarHash ? '?h=' + encodeURIComponent(avatarHash) : ''),
   video: (id: number) => call<Video>('/api/v1/videos/' + id),
   snapshot: (id: number) => call<Snapshot>('/api/v1/videos/' + id + '/snapshot'),
-  // ?h={cover_hash} unlocks 1-year private immutable caching on CAS blobs.
-  cover: (id: number, coverHash = '') =>
-    '/api/v1/videos/' + id + '/cover' + (coverHash ? '?h=' + encodeURIComponent(coverHash) : ''),
-  spriteManifest: (id: number, spriteHash = '') =>
-    call<SpriteManifest>(
-      '/api/v1/videos/' + id + '/sprite' + (spriteHash ? '?h=' + encodeURIComponent(spriteHash) : ''),
-    ),
-  spritePageUrl: (id: number, page: number, spriteHash = '') =>
-    '/api/v1/videos/' + id + '/sprite/' + page + (spriteHash ? '?h=' + encodeURIComponent(spriteHash) : ''),
   extractPreview: (url: string, limit = 20, signal?: AbortSignal) =>
     call<PreviewExtractResponse>(
       '/api/v1/extract/preview',
@@ -583,12 +617,12 @@ export const api = {
       '/api/v1/uploads/init',
       { ...jsonInit(body), signal },
     ),
-  uploadChunk: (sessionId: string, part: number, body: Blob, signal?: AbortSignal) =>
-    call<{ part_number: number; etag: string }>('/api/v1/uploads/' + encodeURIComponent(sessionId) + '/chunks/' + part, {
-      method: 'PUT',
-      body,
-      signal,
-    }),
+  uploadSignParts: (sessionId: string, parts?: number[], signal?: AbortSignal) =>
+    call<{ part_urls: Record<string, string> }>(
+      '/api/v1/uploads/' + encodeURIComponent(sessionId) + '/parts',
+      { ...jsonInit(parts && parts.length ? { parts } : {}), signal },
+    ),
+  uploadPartToUrl,
   uploadComplete: (sessionId: string, body: UploadCompletePayload, signal?: AbortSignal) =>
     call<UploadCompleteResponse>('/api/v1/uploads/' + encodeURIComponent(sessionId) + '/complete', {
       ...jsonInit(body),

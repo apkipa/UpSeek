@@ -14,8 +14,11 @@ import (
 )
 
 func (r *Runner) runSprite(ctx context.Context, wm queue.WorkMessage) (queue.DoneResult, error) {
-	if wm.VideoHash == "" {
-		return queue.DoneResult{}, errors.New("SPRITE missing video_hash")
+	if wm.VideoKey == "" {
+		return queue.DoneResult{}, errors.New("SPRITE missing video_key")
+	}
+	if wm.Out.Sprite == "" {
+		return queue.DoneResult{}, errors.New("SPRITE missing pre-allocated out.sprite key")
 	}
 
 	minInterval := sprite.DefaultMasterMinIntervalSec
@@ -40,10 +43,10 @@ func (r *Runner) runSprite(ctx context.Context, wm queue.WorkMessage) (queue.Don
 	defer func() { _ = os.RemoveAll(dir) }()
 
 	localVideo := filepath.Join(dir, "video.m4s")
-	if err := r.blob.DownloadTo(ctx, blob.CASKey(wm.VideoHash), localVideo); err != nil {
-		return queue.DoneResult{}, fmt.Errorf("download video blob: %w", err)
+	if err := r.blob.DownloadTo(ctx, wm.VideoKey, localVideo); err != nil {
+		return queue.DoneResult{}, fmt.Errorf("download video object: %w", err)
 	}
-	if r.isCancelled(ctx, wm.TaskID) {
+	if r.isCancelled(ctx, wm.TaskID, wm.DispatchGen) {
 		return queue.DoneResult{}, errTaskCancelled
 	}
 
@@ -94,17 +97,15 @@ func (r *Runner) runSprite(ctx context.Context, wm queue.WorkMessage) (queue.Don
 	if err != nil {
 		return queue.DoneResult{}, fmt.Errorf("pack sprite: %w", err)
 	}
-	if r.isCancelled(ctx, wm.TaskID) {
+	if r.isCancelled(ctx, wm.TaskID, wm.DispatchGen) {
 		return queue.DoneResult{}, errTaskCancelled
 	}
 
-	tmpKey := blob.TmpAttemptPrefix(wm.TaskID, wm.Attempt) + "sprite.pack"
-	hashHex, size, err := r.blob.PutBytesHashed(ctx, tmpKey, packBytes, "application/octet-stream")
-	if err != nil {
-		return queue.DoneResult{}, fmt.Errorf("stage sprite pack: %w", err)
+	if err := r.blob.PutBytesWithCache(ctx, wm.Out.Sprite, packBytes, "application/octet-stream", blob.CacheControlImmutable); err != nil {
+		return queue.DoneResult{}, fmt.Errorf("write sprite pack: %w", err)
 	}
 	r.emitProgress(ctx, wm, 95, fmt.Sprintf("雪碧图已打包（%d 帧 / %d 页）", len(frames), len(manifest.Pages)))
-	r.emitLog(ctx, wm, "info", fmt.Sprintf("母版雪碧图生成完成：%d 帧，共 %d 页（%.1f KB）", len(frames), len(manifest.Pages), float64(size)/1024.0))
+	r.emitLog(ctx, wm, "info", fmt.Sprintf("母版雪碧图生成完成：%d 帧，共 %d 页（%.1f KB）", len(frames), len(manifest.Pages), float64(len(packBytes))/1024.0))
 
 	var resolvedDur *float64
 	if wm.DurationSec == 0 && probedDur > 0 {
@@ -113,6 +114,6 @@ func (r *Runner) runSprite(ctx context.Context, wm queue.WorkMessage) (queue.Don
 	}
 	return queue.DoneResult{
 		DurationSec: resolvedDur,
-		Sprite:      &queue.StagedBlob{TmpKey: tmpKey, SHA256: hashHex, Size: size},
+		SpriteKey:   wm.Out.Sprite,
 	}, nil
 }

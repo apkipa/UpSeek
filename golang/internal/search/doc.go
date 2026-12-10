@@ -10,7 +10,7 @@ import (
 
 // CurrentNormVersion is the subtitle normalization & Bleve layout version;
 // bumping it switches to subtitles_v{CurrentNormVersion}.bleve and namespaces
-// immutable CAS Redis subtitle caches.
+// immutable direct-key Redis subtitle caches.
 const CurrentNormVersion = 2
 
 // silenceBreakMs is the pause threshold (2.0s) above which adjacent cues are
@@ -32,7 +32,7 @@ type Anchor struct {
 type Doc struct {
 	VideoItemID uint64             `json:"video_item_id"`
 	Track       string             `json:"track"`
-	Hash        string             `json:"hash,omitempty"`
+	Key         string             `json:"key,omitempty"`
 	NormSeq     string             `json:"norm_seq"`
 	Anchors     []Anchor           `json:"anchors"`
 	Segments    []subtitle.Segment `json:"segments"`

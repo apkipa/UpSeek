@@ -66,7 +66,7 @@ type VideoResult struct {
 	IngestMode  string    `json:"ingest_mode"`
 	CreatorName string    `json:"creator_name"`
 	Platform    string    `json:"platform"`
-	CoverHash   string    `json:"cover_hash"`
+	CoverURL    string    `json:"cover_url"`
 	DurationSec uint32    `json:"duration_sec"`
 	PubTime     *string   `json:"pub_time,omitempty"`
 	SourceURL   string    `json:"source_url"`
@@ -126,18 +126,25 @@ type videoRow struct {
 	title       string
 	partTitle   string
 	ingestMode  string
-	coverHash   string
+	coverKey    string
 	creator     string
 	platform    string
 	durationSec uint32
 	pubTime     *string
 	sourceURL   string
 	ccStatus    string
-	ccHash      string
+	ccKey       string
 	asrStatus   string
-	asrHash     string
-	spriteHash  string
+	asrKey      string
+	spriteKey   string
 	mediaStatus string
+}
+
+func (s *Service) presignGet(key string, now time.Time) string {
+	if s.blob == nil || key == "" {
+		return ""
+	}
+	return s.blob.PresignGet(key, now)
 }
 
 const (
@@ -202,6 +209,7 @@ func (s *Service) groups(ctx context.Context, terms []string, f Filters) ([]subt
 // attachMeta fills one page with video rows; videos deleted since the list was
 // cached drop out.
 func (s *Service) attachMeta(ctx context.Context, groups []subtitleGroup) ([]VideoResult, error) {
+	now := time.Now()
 	return attachVideoMeta(ctx, s.db, groups,
 		func(g subtitleGroup) uint64 { return g.VideoItemID },
 		func(g subtitleGroup, v videoRow) VideoResult {
@@ -218,7 +226,7 @@ func (s *Service) attachMeta(ctx context.Context, groups []subtitleGroup) ([]Vid
 				IngestMode:  v.ingestMode,
 				CreatorName: v.creator,
 				Platform:    v.platform,
-				CoverHash:   v.coverHash,
+				CoverURL:    s.presignGet(v.coverKey, now),
 				DurationSec: v.durationSec,
 				PubTime:     v.pubTime,
 				SourceURL:   v.sourceURL,
@@ -357,22 +365,22 @@ func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]sub
 	idf := s.idfFunc(ctx, reader)
 
 	// §5.1 scores lightweight NormSeq strings first via a single Redis MGet on
-	// immutable CAS keys, keeps only Top-M hits, and lazily loads Anchors+Segments
-	// for surviving tracks.
+	// immutable S3 subtitle keys, keeps only Top-M hits, and lazily loads
+	// Anchors+Segments for surviving tracks.
 	ready := make([]readyTrack, 0, len(refs))
 	for _, ref := range refs {
 		v, ok := videos[ref.videoID]
 		if !ok {
 			continue
 		}
-		status, hashHex := v.ccStatus, v.ccHash
+		status, subKey := v.ccStatus, v.ccKey
 		if ref.track == "asr" {
-			status, hashHex = v.asrStatus, v.asrHash
+			status, subKey = v.asrStatus, v.asrKey
 		}
-		if status != "READY" || hashHex == "" {
+		if status != "READY" || subKey == "" {
 			continue
 		}
-		ready = append(ready, readyTrack{videoID: ref.videoID, track: ref.track, hashHex: hashHex})
+		ready = append(ready, readyTrack{videoID: ref.videoID, track: ref.track, subKey: subKey})
 	}
 	if len(ready) == 0 {
 		return []subtitleGroup{}, nil
@@ -382,7 +390,7 @@ func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]sub
 
 	var pending []pendingHit
 	for _, rt := range ready {
-		normSeq, ok := seqs[rt.hashHex]
+		normSeq, ok := seqs[rt.subKey]
 		if !ok || normSeq == "" {
 			continue
 		}
@@ -391,7 +399,7 @@ func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]sub
 			pending = append(pending, pendingHit{
 				videoID: rt.videoID,
 				track:   rt.track,
-				hashHex: rt.hashHex,
+				subKey:  rt.subKey,
 				hit:     h,
 			})
 		}
@@ -408,7 +416,7 @@ func (s *Service) compute(ctx context.Context, terms []string, f Filters) ([]sub
 
 	byVideo := make(map[uint64]*subtitleGroup)
 	for _, ph := range pending {
-		doc, ok := survivingDocs[ph.hashHex]
+		doc, ok := survivingDocs[ph.subKey]
 		if !ok {
 			continue
 		}
@@ -812,39 +820,39 @@ func (s *Service) idfFunc(ctx context.Context, reader index.IndexReader) IDFFunc
 type readyTrack struct {
 	videoID uint64
 	track   string
-	hashHex string
+	subKey  string
 }
 
 type pendingHit struct {
 	videoID uint64
 	track   string
-	hashHex string
+	subKey  string
 	hit     Hit
 }
 
-func subseqCacheKey(hashHex string) string {
-	return fmt.Sprintf("upseek:subseq:v%d:%s", CurrentNormVersion, hashHex)
+func subseqCacheKey(subKey string) string {
+	return fmt.Sprintf("upseek:subseq:v%d:%s", CurrentNormVersion, subKey)
 }
 
-func subdocCacheKey(hashHex string) string {
-	return fmt.Sprintf("upseek:subdoc:v%d:%s", CurrentNormVersion, hashHex)
+func subdocCacheKey(subKey string) string {
+	return fmt.Sprintf("upseek:subdoc:v%d:%s", CurrentNormVersion, subKey)
 }
 
 // TODO: 若后续高并发检索场景下需进一步消除本地 Redis MGet 的单次网络往返，可引入
 // github.com/maypok86/otter 按字节权重（cost = len(normSeq)，如 32 MiB 上限）挂一层只读
-// 进程内 L1 缓存；直接复用不可变键 (CurrentNormVersion, hashHex)，天然免主动失效，切勿手写锁链表 LRU。
+// 进程内 L1 缓存；直接复用不可变键 (CurrentNormVersion, subKey)，天然免主动失效，切勿手写锁链表 LRU。
 //
 // loadNormSeqs resolves pure UTF-8 NormSeq strings for candidate scoring via a
-// single Redis MGet on immutable CAS keys (upseek:subseq:v{ver}:{sha256}),
+// single Redis MGet on immutable S3 keys (upseek:subseq:v{ver}:{sub_key}),
 // falling back to loadDoc on cold misses.
 func (s *Service) loadNormSeqs(ctx context.Context, ready []readyTrack) (map[string]string, map[string]Doc) {
 	unique := make([]readyTrack, 0, len(ready))
 	seen := make(map[string]struct{}, len(ready))
 	for _, rt := range ready {
-		if _, dup := seen[rt.hashHex]; dup {
+		if _, dup := seen[rt.subKey]; dup {
 			continue
 		}
-		seen[rt.hashHex] = struct{}{}
+		seen[rt.subKey] = struct{}{}
 		unique = append(unique, rt)
 	}
 
@@ -854,7 +862,7 @@ func (s *Service) loadNormSeqs(ctx context.Context, ready []readyTrack) (map[str
 	if s.cache != nil && len(unique) > 0 {
 		keys := make([]string, len(unique))
 		for i, rt := range unique {
-			keys[i] = subseqCacheKey(rt.hashHex)
+			keys[i] = subseqCacheKey(rt.subKey)
 		}
 		if vals, err := s.cache.MGet(ctx, keys...).Result(); err == nil && len(vals) == len(unique) {
 			for i, rt := range unique {
@@ -863,7 +871,7 @@ func (s *Service) loadNormSeqs(ctx context.Context, ready []readyTrack) (map[str
 					cold = append(cold, rt)
 					continue
 				}
-				seqs[rt.hashHex] = raw
+				seqs[rt.subKey] = raw
 			}
 		} else {
 			cold = unique
@@ -873,32 +881,32 @@ func (s *Service) loadNormSeqs(ctx context.Context, ready []readyTrack) (map[str
 	}
 
 	for _, rt := range cold {
-		doc, err := s.loadDoc(ctx, rt.videoID, rt.track, rt.hashHex)
+		doc, err := s.loadDoc(ctx, rt.videoID, rt.track, rt.subKey)
 		if err != nil {
 			continue
 		}
-		seqs[rt.hashHex] = doc.NormSeq
-		docs[rt.hashHex] = doc
+		seqs[rt.subKey] = doc.NormSeq
+		docs[rt.subKey] = doc
 	}
 	return seqs, docs
 }
 
 func (s *Service) loadSurvivingDocs(ctx context.Context, pending []pendingHit, preloaded map[string]Doc) map[string]Doc {
 	out := make(map[string]Doc, len(preloaded)+16)
-	for h, d := range preloaded {
-		out[h] = d
+	for k, d := range preloaded {
+		out[k] = d
 	}
 	var misses []readyTrack
 	seen := make(map[string]struct{}, len(pending))
 	for _, ph := range pending {
-		if _, ok := out[ph.hashHex]; ok {
+		if _, ok := out[ph.subKey]; ok {
 			continue
 		}
-		if _, ok := seen[ph.hashHex]; ok {
+		if _, ok := seen[ph.subKey]; ok {
 			continue
 		}
-		seen[ph.hashHex] = struct{}{}
-		misses = append(misses, readyTrack{videoID: ph.videoID, track: ph.track, hashHex: ph.hashHex})
+		seen[ph.subKey] = struct{}{}
+		misses = append(misses, readyTrack{videoID: ph.videoID, track: ph.track, subKey: ph.subKey})
 	}
 	if len(misses) == 0 {
 		return out
@@ -908,7 +916,7 @@ func (s *Service) loadSurvivingDocs(ctx context.Context, pending []pendingHit, p
 	if s.cache != nil {
 		keys := make([]string, len(misses))
 		for i, rt := range misses {
-			keys[i] = subdocCacheKey(rt.hashHex)
+			keys[i] = subdocCacheKey(rt.subKey)
 		}
 		if vals, err := s.cache.MGet(ctx, keys...).Result(); err == nil && len(vals) == len(misses) {
 			for i, rt := range misses {
@@ -922,7 +930,7 @@ func (s *Service) loadSurvivingDocs(ctx context.Context, pending []pendingHit, p
 					cold = append(cold, rt)
 					continue
 				}
-				out[rt.hashHex] = d
+				out[rt.subKey] = d
 			}
 		} else {
 			cold = misses
@@ -932,18 +940,18 @@ func (s *Service) loadSurvivingDocs(ctx context.Context, pending []pendingHit, p
 	}
 
 	for _, rt := range cold {
-		if d, err := s.loadDoc(ctx, rt.videoID, rt.track, rt.hashHex); err == nil {
-			out[rt.hashHex] = d
+		if d, err := s.loadDoc(ctx, rt.videoID, rt.track, rt.subKey); err == nil {
+			out[rt.subKey] = d
 		}
 	}
 	return out
 }
 
-// loadDoc reads the CAS subtitle object and caches both the raw UTF-8 NormSeq
-// string and full Doc under immutable (NormVersion, SHA-256) keys in redis-cache.
-func (s *Service) loadDoc(ctx context.Context, videoID uint64, track, hashHex string) (Doc, error) {
-	docKey := subdocCacheKey(hashHex)
-	seqKey := subseqCacheKey(hashHex)
+// loadDoc reads the S3 subtitle object and caches both the raw UTF-8 NormSeq
+// string and full Doc under immutable (NormVersion, subKey) keys in redis-cache.
+func (s *Service) loadDoc(ctx context.Context, videoID uint64, track, subKey string) (Doc, error) {
+	docKey := subdocCacheKey(subKey)
+	seqKey := subseqCacheKey(subKey)
 	if s.cache != nil {
 		if raw, err := s.cache.Get(ctx, docKey).Bytes(); err == nil {
 			var d Doc
@@ -953,7 +961,7 @@ func (s *Service) loadDoc(ctx context.Context, videoID uint64, track, hashHex st
 			}
 		}
 	}
-	raw, err := s.blob.GetBytes(ctx, blob.CASKey(hashHex))
+	raw, err := s.blob.GetBytes(ctx, subKey)
 	if err != nil {
 		return Doc{}, err
 	}
@@ -962,7 +970,7 @@ func (s *Service) loadDoc(ctx context.Context, videoID uint64, track, hashHex st
 		return Doc{}, err
 	}
 	d := BuildDoc(videoID, track, segs)
-	d.Hash = hashHex
+	d.Key = subKey
 	if s.cache != nil {
 		_ = s.cache.Set(ctx, seqKey, d.NormSeq, 24*time.Hour).Err()
 		if enc, err := json.Marshal(d); err == nil {

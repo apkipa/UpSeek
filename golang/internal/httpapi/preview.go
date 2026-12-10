@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -31,7 +32,7 @@ type previewCreatorView struct {
 	PlatformUID string `json:"platform_uid,omitempty"`
 	Name        string `json:"name"`
 	SpaceURL    string `json:"space_url,omitempty"`
-	AvatarHash  string `json:"avatar_hash,omitempty"`
+	AvatarURL   string `json:"avatar_url,omitempty"`
 }
 
 // previewExtract resolves a pasted video or creator-page link into selectable
@@ -106,17 +107,17 @@ func (s *Server) lookupPreviewCreator(ctx context.Context, platform string, item
 	}
 	if s.db != nil && uid != "" {
 		var (
-			id         uint64
-			dbName     string
-			dbSpace    string
-			avatarHash string
+			id        uint64
+			dbName    string
+			dbSpace   string
+			avatarKey string
 		)
 		err := s.db.QueryRowContext(ctx,
-			"SELECT id, name, space_url, COALESCE(LOWER(HEX(avatar_hash)), '') FROM creator WHERE platform = ? AND platform_uid = ? LIMIT 1",
-			platform, uid).Scan(&id, &dbName, &dbSpace, &avatarHash)
+			"SELECT id, name, space_url, avatar_key FROM creator WHERE platform = ? AND platform_uid = ? LIMIT 1",
+			platform, uid).Scan(&id, &dbName, &dbSpace, &avatarKey)
 		if err == nil && id > 0 {
 			out.ID = id
-			out.AvatarHash = avatarHash
+			out.AvatarURL = s.presignGet(avatarKey, time.Now())
 			if out.Name == "" {
 				out.Name = dbName
 			}

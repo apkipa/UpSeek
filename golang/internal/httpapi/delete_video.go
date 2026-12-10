@@ -4,16 +4,18 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
-	"upseek/internal/cas"
+	"upseek/internal/blob"
+	"upseek/internal/objgc"
 	"upseek/internal/tasks"
 )
 
 // deleteVideo removes a video item from Bleve, Qdrant, and MySQL, enqueueing
-// its 7 CAS hashes onto cas_gc_queue so Online GC reaps unshared S3 blobs
-// asynchronously without risking shared deduplicated objects (DESIGN_v2 §3.1).
+// videos/{video_id}/ (and any FILE_UPLOAD uploads/{uuid}.{ext} key) onto
+// obj_gc_queue for lock-free asynchronous S3 deletion (DESIGN_v2 §3.1).
 func (s *Server) deleteVideo(c *gin.Context) {
 	videoID, ok := s.videoIDParam(c)
 	if !ok {
@@ -44,20 +46,26 @@ func (s *Server) deleteVideo(c *gin.Context) {
 	}
 
 	var (
-		videoHash, audioHash, coverHash, ccHash, asrHash, spriteHash, summaryHash []byte
-		visualModel                                                               string
+		videoKey    string
+		visualModel string
 	)
 	if err := tx.QueryRowContext(ctx,
-		"SELECT video_hash, audio_hash, cover_hash, cc_hash, asr_hash, sprite_hash, summary_hash, visual_model FROM video_item WHERE id = ?",
-		videoID).Scan(&videoHash, &audioHash, &coverHash, &ccHash, &asrHash, &spriteHash, &summaryHash, &visualModel); err != nil {
+		"SELECT video_key, visual_model FROM video_item WHERE id = ?",
+		videoID).Scan(&videoKey, &visualModel); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
 
-	if err := cas.EnqueueGC(ctx, tx, cas.DefaultReplaceGrace,
-		videoHash, audioHash, coverHash, ccHash, asrHash, spriteHash, summaryHash); err != nil {
+	vidPrefix := blob.VideoPrefix(videoID)
+	if err := objgc.EnqueuePrefix(ctx, tx, objgc.RetireGrace, vidPrefix); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
+	}
+	if videoKey != "" && !strings.HasPrefix(videoKey, vidPrefix) {
+		if err := objgc.RetireReplaced(ctx, tx, objgc.RetireGrace, videoKey, ""); err != nil {
+			fail(c, http.StatusInternalServerError, "db_error")
+			return
+		}
 	}
 
 	groupTasks := make(map[uint64][]uint64)

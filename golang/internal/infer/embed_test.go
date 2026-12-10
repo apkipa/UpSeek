@@ -2,10 +2,14 @@ package infer
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 )
 
@@ -21,7 +25,7 @@ func captureEmbedderDriver(t *testing.T, out *map[string]any, driver string) *HT
 		_, _ = io.WriteString(w, `{"data":[{"index":0,"embedding":[1,2,3]}]}`)
 	}))
 	t.Cleanup(srv.Close)
-	return NewHTTPEmbedder(srv.URL, "test-model", 2048, "", driver)
+	return NewHTTPEmbedder(srv.URL, "test-model", 3, "", driver)
 }
 
 func firstInput(t *testing.T, body map[string]any) map[string]any {
@@ -113,6 +117,89 @@ func TestLocalDriverOmitsFusion(t *testing.T) {
 	}
 	if _, ok := body["enable_fusion"]; ok {
 		t.Fatalf("local_python must not send enable_fusion")
+	}
+	if body["encoding_format"] != "base64" {
+		t.Fatalf("local_python encoding_format = %v, want base64", body["encoding_format"])
+	}
+}
+
+func TestEmbedDecodesBase64LittleEndianFloat32(t *testing.T) {
+	want := []float32{0.25, -0.5, 1.125, 0.0}
+	buf := make([]byte, len(want)*4)
+	for i, v := range want {
+		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
+	}
+	b64 := base64.StdEncoding.EncodeToString(buf)
+
+	var gotFmt any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotFmt = body["encoding_format"]
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"index":0,"embedding":"`+b64+`"}]}`)
+	}))
+	defer srv.Close()
+
+	e := NewHTTPEmbedder(srv.URL, "wemm", 4, "", "local_python")
+	got, err := e.EmbedText(context.Background(), "query")
+	if err != nil {
+		t.Fatalf("EmbedText base64: %v", err)
+	}
+	if gotFmt != "base64" {
+		t.Fatalf("encoding_format = %v, want base64", gotFmt)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("decoded vec = %v, want %v", got, want)
+	}
+}
+
+func TestEmbedOpenAICompatDowngradesBase64ToFloatAndRejectsBadVectors(t *testing.T) {
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		fmtVal, _ := body["encoding_format"].(string)
+		seen = append(seen, fmtVal)
+		if fmtVal == "base64" {
+			http.Error(w, `{"error":"encoding_format base64 unsupported"}`, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"index":0,"embedding":[0.25,-0.5]}]}`)
+	}))
+	defer srv.Close()
+
+	e := NewHTTPEmbedder(srv.URL, "thirdparty", 2, "", "openai_compat")
+	got, err := e.EmbedText(context.Background(), "hello")
+	if err != nil {
+		t.Fatalf("EmbedText downgrade: %v", err)
+	}
+	if !reflect.DeepEqual(seen, []string{"base64", "float"}) || !reflect.DeepEqual(got, []float32{0.25, -0.5}) {
+		t.Fatalf("seen=%v got=%v", seen, got)
+	}
+
+	// Reject NaN in base64, null/empty in JSON, and dimension mismatch.
+	nanBytes := make([]byte, 8)
+	binary.LittleEndian.PutUint32(nanBytes[0:4], math.Float32bits(float32(math.NaN())))
+	binary.LittleEndian.PutUint32(nanBytes[4:8], math.Float32bits(0.5))
+	nanB64 := base64.StdEncoding.EncodeToString(nanBytes)
+	for _, payload := range []string{
+		`{"data":[{"index":0,"embedding":"` + nanB64 + `"}]}`,
+		`{"data":[{"index":0,"embedding":null}]}`,
+		`{"data":[{"index":0,"embedding":[]}]}`,
+		`{"data":[{"index":0,"embedding":[0.1,0.2,0.3]}]}`,
+	} {
+		badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, payload)
+		}))
+		be := NewHTTPEmbedder(badSrv.URL, "m", 2, "", "local_python")
+		if _, err := be.EmbedText(context.Background(), "q"); err == nil {
+			badSrv.Close()
+			t.Fatalf("expected rejection for payload %s", payload)
+		}
+		badSrv.Close()
 	}
 }
 

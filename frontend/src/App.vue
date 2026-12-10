@@ -18,6 +18,7 @@ import { Button } from "./components/ui/button"
 import { api, type Me } from "./api"
 import { toast } from "./toast"
 import { cancelAllUploads, onUploadCompleted } from "./uploadQueue"
+import { clearSpriteManifestCache } from "./spritePreview"
 import { themeMode, cycleTheme, themeLabel } from "./theme"
 import {
   Archive, LibraryBig, ListTodo, Settings2, Plus, LogOut,
@@ -189,6 +190,8 @@ async function refresh() {
 }
 
 async function logout() {
+  cancelAllUploads()
+  clearSpriteManifestCache()
   try {
     await api.logout()
   } finally {
@@ -202,6 +205,7 @@ function onUnauthorized() {
   me.value = null
   if (creating.value) void router.replace({ name: "tab", params: { tab: "library" } })
   cancelAllUploads()
+  clearSpriteManifestCache()
   sessionNotice.value = "登录已过期，请重新登录。"
   toast("登录已过期，请重新登录。", "error")
   void router.replace({ name: "tab", params: { tab: "library" } })

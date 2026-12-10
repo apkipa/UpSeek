@@ -30,26 +30,50 @@ func TestIsSettleableAcceptsPendingAndRunningOnly(t *testing.T) {
 	}
 }
 
-func TestPayloadString(t *testing.T) {
+func TestPayloadStringAndOutKeys(t *testing.T) {
 	if got := payloadString([]byte(`{"space":"wemm_2b_2048d"}`), "space"); got != "wemm_2b_2048d" {
 		t.Fatalf("payloadString = %q", got)
 	}
 	if got := payloadString(nil, "space"); got != "" {
 		t.Fatalf("empty payload got %q", got)
 	}
+
+	out := allocateOutKeys(tasks.TypeFetch, 42, 7)
+	if !strings.HasPrefix(out.Video, "videos/42/video_") || !strings.HasPrefix(out.Avatar, "avatars/7/avatar_") {
+		t.Fatalf("unexpected allocated outKeys: %+v", out)
+	}
+	raw, err := json.Marshal(map[string]any{"out_keys": out})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	parsed := extractOutKeys(raw)
+	if !reflect.DeepEqual(parsed, out) {
+		t.Fatalf("extractOutKeys = %+v, want %+v", parsed, out)
+	}
+
+	stale := unpinnedWrittenKeys(out, []string{out.Video, "videos/42/video_stale.m4s"})
+	if !reflect.DeepEqual(stale, []string{"videos/42/video_stale.m4s"}) {
+		t.Fatalf("unpinnedWrittenKeys = %v", stale)
+	}
+
+	rowGen2 := &tasks.Row{ID: 9, Payload: []byte(`{"dispatch_gen":2}`)}
+	if !isStaleGen(rowGen2, 1) || !isStaleGen(rowGen2, 0) {
+		t.Fatal("expected gen 1 and gen 0 to be rejected against row dispatch_gen=2")
+	}
+	if isStaleGen(rowGen2, 2) {
+		t.Fatal("expected matching dispatch_gen=2 to pass fencing")
+	}
 }
 
-func TestDecodeVisualPointsStreamRoundTrip(t *testing.T) {
+func TestVisualPointsBinaryStreamRoundTripAndOversize(t *testing.T) {
 	want := []queue.VisualClusterPoint{
 		{
-			ID:         "p1",
 			Vector:     []float32{0.1, -0.25, 0.5},
 			FrameCount: 3,
 			RepSec:     12.5,
 			Intervals:  []queue.VisualInterval{{StartSec: 12.0, EndSec: 14.0}},
 		},
 		{
-			ID:         "p2",
 			Vector:     []float32{-0.3, 0.4, 0.0},
 			FrameCount: 1,
 			RepSec:     25.0,
@@ -59,41 +83,22 @@ func TestDecodeVisualPointsStreamRoundTrip(t *testing.T) {
 			},
 		},
 	}
-	raw, err := json.Marshal(want)
+	var buf bytes.Buffer
+	if err := queue.WriteVisualPoints(&buf, want, 3); err != nil {
+		t.Fatalf("WriteVisualPoints: %v", err)
+	}
+	raw := buf.Bytes()
+
+	got, dim, err := queue.ReadVisualPoints(bytes.NewReader(raw), 1<<20)
 	if err != nil {
-		t.Fatalf("marshal: %v", err)
+		t.Fatalf("ReadVisualPoints: %v", err)
+	}
+	if dim != 3 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("decoded points mismatch (dim=%d):\ngot:  %#v\nwant: %#v", dim, got, want)
 	}
 
-	got, err := decodeVisualPointsStream(bytes.NewReader(raw), 1<<20, len(want))
-	if err != nil {
-		t.Fatalf("decodeVisualPointsStream: %v", err)
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("decoded points mismatch:\ngot:  %#v\nwant: %#v", got, want)
-	}
-
-	emptyGot, err := decodeVisualPointsStream(strings.NewReader("[]"), 1024, 0)
-	if err != nil || len(emptyGot) != 0 {
-		t.Fatalf("empty array: got (%#v, %v)", emptyGot, err)
-	}
-
-	nullGot, err := decodeVisualPointsStream(strings.NewReader("null"), 1024, -1)
-	if err != nil || nullGot != nil {
-		t.Fatalf("null json: got (%#v, %v)", nullGot, err)
-	}
-}
-
-func TestDecodeVisualPointsStreamRejectsOversized(t *testing.T) {
-	pt := queue.VisualClusterPoint{
-		ID:     "oversized",
-		Vector: make([]float32, 256),
-	}
-	raw, err := json.Marshal([]queue.VisualClusterPoint{pt, pt})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
 	limit := int64(len(raw) / 2)
-	if _, err := decodeVisualPointsStream(bytes.NewReader(raw), limit, 2); err == nil {
+	if _, _, err := queue.ReadVisualPoints(bytes.NewReader(raw), limit); err == nil {
 		t.Fatalf("expected error for stream larger than %d bytes", limit)
 	} else if !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("expected 'exceeds' in error, got: %v", err)

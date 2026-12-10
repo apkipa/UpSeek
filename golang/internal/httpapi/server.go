@@ -153,17 +153,13 @@ func (s *Server) Router() *gin.Engine {
 	authed.GET("/creators", s.requireRole("VIEWER"), s.listCreators)
 	authed.POST("/creators", s.requireRole("MEMBER"), s.createCreator)
 	authed.GET("/creators/:id", s.requireRole("VIEWER"), s.getCreator)
-	authed.GET("/creators/:id/avatar", s.requireRole("VIEWER"), s.getCreatorAvatar)
 	authed.GET("/videos", s.requireRole("VIEWER"), s.listVideos)
 	authed.GET("/videos/:id", s.requireRole("VIEWER"), s.getVideo)
-	authed.GET("/videos/:id/cover", s.requireRole("VIEWER"), s.getCover)
-	authed.GET("/videos/:id/sprite", s.requireRole("VIEWER"), s.getSpriteManifest)
-	authed.GET("/videos/:id/sprite/:page", s.requireRole("VIEWER"), s.getSpritePage)
 	authed.POST("/videos", s.requireRole("MEMBER"), s.rateLimit("ingest"), s.createVideo)
 	authed.DELETE("/videos/:id", s.requireRole("ADMIN"), s.deleteVideo)
 
 	authed.POST("/uploads/init", s.requireRole("MEMBER"), s.rateLimit("ingest"), s.uploadInit)
-	authed.PUT("/uploads/:session_id/chunks/:idx", s.requireRole("MEMBER"), s.uploadChunk)
+	authed.POST("/uploads/:session_id/parts", s.requireRole("MEMBER"), s.uploadSignParts)
 	authed.POST("/uploads/:session_id/complete", s.requireRole("MEMBER"), s.uploadComplete)
 	authed.DELETE("/uploads/:session_id", s.requireRole("MEMBER"), s.uploadAbort)
 
@@ -256,4 +252,11 @@ func currentSession(c *gin.Context) auth.Session {
 
 func fail(c *gin.Context, status int, code string) {
 	c.JSON(status, gin.H{"error": code})
+}
+
+func (s *Server) presignGet(key string, now time.Time) string {
+	if s.blob == nil || key == "" {
+		return ""
+	}
+	return s.blob.PresignGet(key, now)
 }

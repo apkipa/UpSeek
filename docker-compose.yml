@@ -127,7 +127,7 @@ services:
     command: worker -admin=seaweedfs-admin:23646 -jobType=all
     restart: "no"
 
-  # 一次性初始化：建单一私有内网桶 upseek + 挂 Lifecycle 规则（1d 未完成分片中止 + 3d tmp/ 过期）
+  # 一次性初始化：建单一私有内网桶 upseek + 挂 Lifecycle 规则（1d 未完成分片中止 + 3d tmp/ 过期）+ CORS 规则
   s3-init:
     image: amazon/aws-cli:2.38.5
     depends_on:
@@ -140,6 +140,9 @@ services:
         aws s3api put-bucket-lifecycle-configuration --bucket upseek
         --lifecycle-configuration file:///etc/seaweedfs/lifecycle.json
         --endpoint-url http://seaweedfs:8333 &&
+        aws s3api put-bucket-cors --bucket upseek
+        --cors-configuration file:///etc/seaweedfs/cors.json
+        --endpoint-url http://seaweedfs:8333 &&
         aws s3api get-bucket-lifecycle-configuration --bucket upseek
         --endpoint-url http://seaweedfs:8333
     environment:
@@ -147,6 +150,7 @@ services:
       AWS_SECRET_ACCESS_KEY: upseeksecret
     volumes:
       - ./deploy/seaweedfs/lifecycle.json:/etc/seaweedfs/lifecycle.json:ro
+      - ./deploy/seaweedfs/cors.json:/etc/seaweedfs/cors.json:ro
     restart: "no"
 
   rmqnamesrv:

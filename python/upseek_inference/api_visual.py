@@ -191,7 +191,7 @@ async def embeddings(req: EmbedRequest, request: Request):
             data.append({
                 "object": "embedding",
                 "index": i,
-                "embedding": base64.b64encode(v.astype(np.float32).tobytes()).decode("ascii"),
+                "embedding": base64.b64encode(np.asarray(v, dtype="<f4").tobytes()).decode("ascii"),
             })
     else:
         for i, v in enumerate(vecs):

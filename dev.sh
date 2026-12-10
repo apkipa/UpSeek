@@ -371,7 +371,7 @@ if ((INFRA)); then
     seaweedfs seaweedfs-admin seaweedfs-worker
     rmqnamesrv rmqbroker rmqproxy
   )
-  if ! init_up_to_date s3-init seaweedfs "$ROOT/deploy/seaweedfs/lifecycle.json"; then
+  if ! init_up_to_date s3-init seaweedfs "$ROOT/deploy/seaweedfs/lifecycle.json" "$ROOT/deploy/seaweedfs/cors.json"; then
     UP_SVCS+=(s3-init)
   fi
   if ! init_up_to_date rocketmq-init rmqbroker \
@@ -387,7 +387,7 @@ if ((INFRA)); then
   wait_port 6333 qdrant || die "qdrant 未就绪"
   wait_healthy seaweedfs || die "seaweedfs 未就绪"
   wait_port 8333 seaweedfs || die "seaweedfs 端口未就绪"
-  ensure_init s3-init seaweedfs 180 "$ROOT/deploy/seaweedfs/lifecycle.json" || die "s3-init 失败"
+  ensure_init s3-init seaweedfs 180 "$ROOT/deploy/seaweedfs/lifecycle.json" "$ROOT/deploy/seaweedfs/cors.json" || die "s3-init 失败"
   wait_healthy rmqbroker || die "rmqbroker 路由注册未就绪"
   wait_healthy rmqproxy || die "rmqproxy 未就绪"
   wait_port 8081 rocketmq || die "rocketmq 未就绪"

@@ -13,8 +13,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"upseek/internal/blob"
-	"upseek/internal/cas"
 	"upseek/internal/db"
 	"upseek/internal/orchestrator"
 	"upseek/internal/providers"
@@ -26,7 +24,7 @@ type creatorView struct {
 	Platform    string `json:"platform"`
 	PlatformUID string `json:"platform_uid"`
 	Name        string `json:"name"`
-	AvatarHash  string `json:"avatar_hash"`
+	AvatarURL   string `json:"avatar_url"`
 	SpaceURL    string `json:"space_url"`
 	VideoCount  int    `json:"video_count"`
 }
@@ -64,8 +62,8 @@ type videoView struct {
 	Tags        []string `json:"tags,omitempty"`
 	DurationSec uint32   `json:"duration_sec"`
 	PubTime     *string  `json:"pub_time"`
-	CoverHash   string   `json:"cover_hash"`
-	SpriteHash  string   `json:"sprite_hash"`
+	CoverURL    string   `json:"cover_url"`
+	SpriteURL   string   `json:"sprite_url"`
 	HasVideo    bool     `json:"has_video"`
 	SourceURL   string   `json:"source_url"`
 
@@ -88,7 +86,7 @@ type videoView struct {
 
 const videoColumns = `v.id, v.creator_id, COALESCE(c.name, ''), COALESCE(c.platform, 'other'), COALESCE(c.space_url, ''), v.ingest_mode,
 	v.title, v.part_title, v.description, v.duration_sec, v.pub_time,
-	v.cover_hash, v.sprite_hash, v.video_hash IS NOT NULL, v.source_url,
+	v.cover_key, v.sprite_key, v.video_key <> '', v.source_url,
 	v.media_status, v.cc_status, v.asr_status, v.sprite_status, v.visual_status, v.summary_status,
 	v.norm_version, v.visual_model, v.created_at, v.updated_at,
 	` + db.LatestTaskStatusExpr
@@ -156,7 +154,7 @@ func (s *Server) listCreators(c *gin.Context) {
 				Platform:    m.Platform,
 				PlatformUID: m.PlatformUID,
 				Name:        m.Name,
-				AvatarHash:  m.AvatarHash,
+				AvatarURL:   m.AvatarURL,
 				SpaceURL:    m.SpaceURL,
 				VideoCount:  m.VideoCount,
 			})
@@ -199,7 +197,7 @@ func (s *Server) listCreators(c *gin.Context) {
 	offset := (page - 1) * size
 
 	rows, err := s.db.QueryContext(ctx,
-		"SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_hash, c.space_url "+
+		"SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_key, c.space_url "+
 			"FROM creator c"+where+" ORDER BY c.id DESC LIMIT ? OFFSET ?",
 		append(args, size, offset)...)
 	if err != nil {
@@ -208,17 +206,18 @@ func (s *Server) listCreators(c *gin.Context) {
 	}
 	defer func() { _ = rows.Close() }()
 
+	now := time.Now()
 	items := make([]creatorView, 0, size)
 	for rows.Next() {
 		var (
-			v          creatorView
-			avatarHash []byte
+			v         creatorView
+			avatarKey string
 		)
-		if err := rows.Scan(&v.ID, &v.Platform, &v.PlatformUID, &v.Name, &avatarHash, &v.SpaceURL); err != nil {
+		if err := rows.Scan(&v.ID, &v.Platform, &v.PlatformUID, &v.Name, &avatarKey, &v.SpaceURL); err != nil {
 			fail(c, http.StatusInternalServerError, "db_error")
 			return
 		}
-		v.AvatarHash = cas.EncodeHex(avatarHash)
+		v.AvatarURL = s.presignGet(avatarKey, now)
 		items = append(items, v)
 	}
 	if err := rows.Err(); err != nil {
@@ -282,13 +281,13 @@ func (s *Server) getCreator(c *gin.Context) {
 
 	var (
 		v            creatorDetailView
-		avatarHash   []byte
+		avatarKey    string
 		createdAt    time.Time
 		updatedAt    time.Time
 		lastArchived sql.NullString
 	)
 	if err := s.db.QueryRowContext(ctx, `
-		SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_hash, c.space_url,
+		SELECT c.id, c.platform, c.platform_uid, c.name, c.avatar_key, c.space_url,
 		       c.created_at, c.updated_at,
 		       COUNT(v.id),
 		       COALESCE(SUM(v.duration_sec), 0),
@@ -304,7 +303,7 @@ func (s *Server) getCreator(c *gin.Context) {
 		GROUP BY c.id`,
 		orchestrator.CurrentNormVersion, activeSpace, activeSpace, id,
 	).Scan(
-		&v.ID, &v.Platform, &v.PlatformUID, &v.Name, &avatarHash, &v.SpaceURL,
+		&v.ID, &v.Platform, &v.PlatformUID, &v.Name, &avatarKey, &v.SpaceURL,
 		&createdAt, &updatedAt, &v.VideoCount, &v.Stats.DurationSec,
 		&v.Stats.CCReady, &v.Stats.ASRReady, &v.Stats.IndexReady,
 		&v.Stats.VisualReady, &v.Stats.SummaryReady, &lastArchived,
@@ -316,7 +315,7 @@ func (s *Server) getCreator(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
-	v.AvatarHash = cas.EncodeHex(avatarHash)
+	v.AvatarURL = s.presignGet(avatarKey, time.Now())
 	v.CreatedAt = createdAt.UTC().Format(time.RFC3339)
 	v.UpdatedAt = updatedAt.UTC().Format(time.RFC3339)
 	if lastArchived.Valid && lastArchived.String != "" {
@@ -459,9 +458,10 @@ func (s *Server) listVideos(c *gin.Context) {
 	defer func() { _ = rows.Close() }()
 
 	active, aerr := providers.LoadVisual(ctx, s.cfg)
+	now := time.Now()
 	items := make([]videoView, 0, size)
 	for rows.Next() {
-		v, err := scanVideo(rows)
+		v, err := s.scanVideo(rows, now)
 		if err != nil {
 			fail(c, http.StatusInternalServerError, "db_error")
 			return
@@ -542,9 +542,10 @@ func (s *Server) listVideosByRelevance(
 	defer func() { _ = rows.Close() }()
 
 	active, aerr := providers.LoadVisual(ctx, s.cfg)
+	now := time.Now()
 	byID := make(map[uint64]videoView, len(pageIDs))
 	for rows.Next() {
-		v, err := scanVideo(rows)
+		v, err := s.scanVideo(rows, now)
 		if err != nil {
 			fail(c, http.StatusInternalServerError, "db_error")
 			return
@@ -566,78 +567,6 @@ func (s *Server) listVideosByRelevance(
 	c.JSON(http.StatusOK, gin.H{"items": items, "total": total, "page": page, "size": size})
 }
 
-// getCover streams the archived CAS cover through the cookie-authenticated API.
-// When ?h={cover_hash} matches the stored SHA-256 digest, the response carries
-// Cache-Control: private, max-age=31536000, immutable (DESIGN_v2 §3.2).
-func (s *Server) getCover(c *gin.Context) {
-	id, ok := s.videoIDParam(c)
-	if !ok {
-		return
-	}
-	ctx := c.Request.Context()
-	var coverHash []byte
-	if err := s.db.QueryRowContext(ctx, "SELECT cover_hash FROM video_item WHERE id = ?", id).Scan(&coverHash); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			fail(c, http.StatusNotFound, "not_found")
-		} else {
-			fail(c, http.StatusInternalServerError, "db_error")
-		}
-		return
-	}
-	hashHex := cas.EncodeHex(coverHash)
-	if hashHex == "" {
-		fail(c, http.StatusNotFound, "not_found")
-		return
-	}
-	s.streamCASImage(c, hashHex)
-}
-
-// getCreatorAvatar streams the archived CAS creator avatar with the same
-// content-addressed immutable caching policy as covers.
-func (s *Server) getCreatorAvatar(c *gin.Context) {
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
-	if err != nil || id == 0 {
-		fail(c, http.StatusBadRequest, "bad_creator_id")
-		return
-	}
-	ctx := c.Request.Context()
-	var avatarHash []byte
-	if err := s.db.QueryRowContext(ctx, "SELECT avatar_hash FROM creator WHERE id = ?", id).Scan(&avatarHash); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			fail(c, http.StatusNotFound, "creator_not_found")
-		} else {
-			fail(c, http.StatusInternalServerError, "db_error")
-		}
-		return
-	}
-	hashHex := cas.EncodeHex(avatarHash)
-	if hashHex == "" {
-		fail(c, http.StatusNotFound, "not_found")
-		return
-	}
-	s.streamCASImage(c, hashHex)
-}
-
-func (s *Server) streamCASImage(c *gin.Context, hashHex string) {
-	rc, length, err := s.blob.GetStream(c.Request.Context(), blob.CASKey(hashHex))
-	if err != nil {
-		if blob.IsNotFound(err) {
-			fail(c, http.StatusNotFound, "not_found")
-		} else {
-			fail(c, http.StatusBadGateway, "storage_error")
-		}
-		return
-	}
-	defer func() { _ = rc.Close() }()
-
-	if qh, ok := blob.NormalizeSHA256Hex(c.Query("h")); ok && qh == hashHex {
-		c.Header("Cache-Control", "private, max-age=31536000, immutable")
-	} else {
-		c.Header("Cache-Control", "private, no-cache")
-	}
-	c.DataFromReader(http.StatusOK, length, "image/webp", rc, nil)
-}
-
 func (s *Server) getVideo(c *gin.Context) {
 	id, ok := s.videoIDParam(c)
 	if !ok {
@@ -647,7 +576,7 @@ func (s *Server) getVideo(c *gin.Context) {
 
 	row := s.db.QueryRowContext(ctx,
 		"SELECT "+videoColumns+db.VideoJoinLeft+" WHERE v.id = ?", id)
-	v, err := scanVideo(row)
+	v, err := s.scanVideo(row, time.Now())
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "not_found")
 		return
@@ -690,21 +619,21 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanVideo(sc rowScanner) (videoView, error) {
+func (s *Server) scanVideo(sc rowScanner, now time.Time) (videoView, error) {
 	var (
-		v          videoView
-		desc       sql.NullString
-		pub        sql.NullTime
-		coverHash  []byte
-		spriteHash []byte
-		created    time.Time
-		updated    time.Time
+		v         videoView
+		desc      sql.NullString
+		pub       sql.NullTime
+		coverKey  string
+		spriteKey string
+		created   time.Time
+		updated   time.Time
 	)
 	if err := sc.Scan(
 		&v.ID, &v.CreatorID, &v.CreatorName, &v.Platform, &v.CreatorSpaceURL,
 		&v.IngestMode,
 		&v.Title, &v.PartTitle, &desc, &v.DurationSec, &pub,
-		&coverHash, &spriteHash, &v.HasVideo, &v.SourceURL,
+		&coverKey, &spriteKey, &v.HasVideo, &v.SourceURL,
 		&v.MediaStatus, &v.CCStatus, &v.ASRStatus, &v.SpriteStatus, &v.VisualStatus, &v.SummaryStatus,
 		&v.NormVersion, &v.VisualModel, &created, &updated, &v.TaskStatus,
 	); err != nil {
@@ -714,11 +643,11 @@ func scanVideo(sc rowScanner) (videoView, error) {
 		v.Description = &desc.String
 	}
 	if pub.Valid {
-		s := pub.Time.Format("2006-01-02T15:04:05Z07:00")
-		v.PubTime = &s
+		str := pub.Time.Format("2006-01-02T15:04:05Z07:00")
+		v.PubTime = &str
 	}
-	v.CoverHash = cas.EncodeHex(coverHash)
-	v.SpriteHash = cas.EncodeHex(spriteHash)
+	v.CoverURL = s.presignGet(coverKey, now)
+	v.SpriteURL = s.presignGet(spriteKey, now)
 	v.CreatedAt = created.Format(time.RFC3339)
 	v.UpdatedAt = updated.Format(time.RFC3339)
 	return v, nil

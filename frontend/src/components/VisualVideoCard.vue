@@ -36,7 +36,7 @@ function jumpTo(url: string | undefined) {
     :video-id="video.video_item_id"
     :title="video.title"
     :part-title="video.part_title"
-    :cover-hash="video.cover_hash"
+    :cover-url="video.cover_url"
     :creator-id="video.creator_id"
     :creator-name="video.creator_name"
     :ingest-mode="video.ingest_mode"
@@ -51,8 +51,7 @@ function jumpTo(url: string | undefined) {
   >
     <div class="mt-0.5 grid gap-2">
       <VisualTimelineBar
-        :video-id="video.video_item_id"
-        :sprite-hash="video.sprite_hash"
+        :sprite-url="video.sprite_url"
         :hits="video.hits"
         :duration-sec="video.duration_sec"
         :score-range="scoreRange"

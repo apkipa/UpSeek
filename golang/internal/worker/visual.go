@@ -1,18 +1,14 @@
 package worker
 
 import (
-	"bufio"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"time"
-
-	"github.com/google/uuid"
 
 	"upseek/internal/blob"
 	"upseek/internal/cluster"
@@ -38,8 +34,8 @@ type foldResult struct {
 // decode backpressures naturally on GPU embedding without writing intermediate
 // frames to S3 or unbounded RAM (DESIGN_v2 §3.3, §4.1).
 func (r *Runner) runVisual(ctx context.Context, wm queue.WorkMessage) (queue.DoneResult, error) {
-	if wm.VideoHash == "" {
-		return queue.DoneResult{}, errors.New("VISUAL missing video_hash")
+	if wm.VideoKey == "" {
+		return queue.DoneResult{}, errors.New("VISUAL missing video_key")
 	}
 	if wm.ModelSpec == nil {
 		return queue.DoneResult{}, errors.New("VISUAL missing model_spec")
@@ -63,10 +59,10 @@ func (r *Runner) runVisual(ctx context.Context, wm queue.WorkMessage) (queue.Don
 	defer func() { _ = os.RemoveAll(dir) }()
 
 	localVideo := filepath.Join(dir, "video.m4s")
-	if err := r.blob.DownloadTo(ctx, blob.CASKey(wm.VideoHash), localVideo); err != nil {
-		return queue.DoneResult{}, fmt.Errorf("download video blob: %w", err)
+	if err := r.blob.DownloadTo(ctx, wm.VideoKey, localVideo); err != nil {
+		return queue.DoneResult{}, fmt.Errorf("download video object: %w", err)
 	}
-	if r.isCancelled(ctx, wm.TaskID) {
+	if r.isCancelled(ctx, wm.TaskID, wm.DispatchGen) {
 		return queue.DoneResult{}, errTaskCancelled
 	}
 
@@ -101,7 +97,7 @@ func (r *Runner) runVisual(ctx context.Context, wm queue.WorkMessage) (queue.Don
 				return foldCtx.Err()
 			default:
 			}
-			if seq > 0 && seq%64 == 0 && r.isCancelled(foldCtx, wm.TaskID) {
+			if seq > 0 && seq%64 == 0 && r.isCancelled(foldCtx, wm.TaskID, wm.DispatchGen) {
 				return errTaskCancelled
 			}
 			w, h := fitLongSide(info.Width, info.Height, 640)
@@ -134,7 +130,7 @@ func (r *Runner) runVisual(ctx context.Context, wm queue.WorkMessage) (queue.Don
 		if len(batchURIs) == 0 {
 			return nil
 		}
-		if r.isCancelled(foldCtx, wm.TaskID) {
+		if r.isCancelled(foldCtx, wm.TaskID, wm.DispatchGen) {
 			return errTaskCancelled
 		}
 		out, berr := emb.EmbedImages(foldCtx, batchURIs)
@@ -206,7 +202,6 @@ func (r *Runner) runVisual(ctx context.Context, wm queue.WorkMessage) (queue.Don
 	points := make([]queue.VisualClusterPoint, 0, len(clusters))
 	for _, c := range clusters {
 		points = append(points, queue.VisualClusterPoint{
-			ID:         uuid.NewString(),
 			Vector:     vecs[c.Medoid],
 			FrameCount: len(c.Members),
 			RepSec:     frames[c.Medoid].StartSec,
@@ -214,12 +209,12 @@ func (r *Runner) runVisual(ctx context.Context, wm queue.WorkMessage) (queue.Don
 		})
 	}
 
-	localVisual := filepath.Join(dir, "visual.json")
-	if err := writeVisualPointsJSON(localVisual, points); err != nil {
+	localVisual := filepath.Join(dir, "visual.bin")
+	if err := queue.WriteVisualPointsFile(localVisual, points, dim); err != nil {
 		return queue.DoneResult{}, fmt.Errorf("write visual points: %w", err)
 	}
-	tmpKey := blob.TmpAttemptPrefix(wm.TaskID, wm.Attempt) + "visual.json"
-	if _, _, err := r.blob.UploadFileMultipart(ctx, tmpKey, localVisual, 8<<20); err != nil {
+	tmpKey := blob.TmpAttemptPrefix(wm.TaskID, wm.DispatchGen, wm.Attempt) + "visual.bin"
+	if _, err := r.blob.UploadFileMultipartNoHash(ctx, tmpKey, localVisual, 8<<20); err != nil {
 		return queue.DoneResult{}, fmt.Errorf("stage visual points: %w", err)
 	}
 
@@ -253,44 +248,6 @@ func mergeVisualIntervals(members []int, frames []media.Frame) []queue.VisualInt
 		out = append(out, s)
 	}
 	return out
-}
-
-func writeVisualPointsJSON(path string, points []queue.VisualClusterPoint) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	bw := bufio.NewWriterSize(f, 256<<10)
-	if err := bw.WriteByte('['); err != nil {
-		_ = f.Close()
-		return err
-	}
-	for i := range points {
-		if i > 0 {
-			if err := bw.WriteByte(','); err != nil {
-				_ = f.Close()
-				return err
-			}
-		}
-		item, err := json.Marshal(&points[i])
-		if err != nil {
-			_ = f.Close()
-			return err
-		}
-		if _, err := bw.Write(item); err != nil {
-			_ = f.Close()
-			return err
-		}
-	}
-	if err := bw.WriteByte(']'); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := bw.Flush(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	return f.Close()
 }
 
 func formatStage1FoldLog(decoded, anchors int) string {

@@ -3,11 +3,10 @@ import { computed, ref, watch } from 'vue'
 import { ExternalLink } from '@lucide/vue'
 import { fmtSeconds, type SpriteManifest } from '../api'
 import { isHttpUrl } from '../lib/utils'
-import { buildSourceJumpUrl, loadSpriteManifest, resolveSpriteTile } from '../spritePreview'
+import { buildSourceJumpUrl, loadSpriteManifest, resolveSpriteTile, spriteCacheKey } from '../spritePreview'
 
 const props = defineProps<{
-  videoId: number
-  spriteHash: string
+  spriteUrl: string
   durationSec: number
   platform?: string
   sourceUrl?: string
@@ -26,15 +25,17 @@ const hoverBarWidth = ref(0)
 
 let loadSeq = 0
 watch(
-  () => [props.videoId, props.spriteHash] as const,
-  async ([vid, hash]) => {
+  () => props.spriteUrl,
+  async (url, oldUrl) => {
     const seq = ++loadSeq
-    hoverRatio.value = null
-    if (!vid || !hash) {
+    if (spriteCacheKey(url) !== spriteCacheKey(oldUrl ?? '')) {
+      hoverRatio.value = null
+    }
+    if (!url) {
       manifest.value = null
       return
     }
-    const m = await loadSpriteManifest(vid, hash)
+    const m = await loadSpriteManifest(url)
     if (seq === loadSeq) {
       manifest.value = m
     }
@@ -56,7 +57,7 @@ const hoverSec = computed<number | null>(() => {
 
 const activeTile = computed(() => {
   if (hoverSec.value === null || !manifest.value) return null
-  return resolveSpriteTile(manifest.value, props.videoId, hoverSec.value, PREVIEW_W, PREVIEW_H)
+  return resolveSpriteTile(manifest.value, hoverSec.value, PREVIEW_W, PREVIEW_H)
 })
 
 const activeChapter = computed(() => {
