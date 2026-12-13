@@ -175,7 +175,9 @@ func (r *Runner) Process(ctx context.Context, wm queue.WorkMessage) error {
 		slog.Error("worker discarded message without task_id")
 		return nil
 	}
+	start := time.Now()
 	if r.isCancelled(ctx, wm.TaskID, wm.DispatchGen) {
+		slog.Info("worker task skipped (cancelled)", "task_id", wm.TaskID, "gen", wm.DispatchGen, "type", wm.TaskType, "trace_id", wm.TraceID)
 		return nil
 	}
 
@@ -190,10 +192,12 @@ func (r *Runner) Process(ctx context.Context, wm queue.WorkMessage) error {
 		return ctx.Err()
 	}
 
+	durMs := time.Since(start).Milliseconds()
 	if werr != nil && (errors.Is(werr, errTaskCancelled) || r.isCancelled(ctx, wm.TaskID, wm.DispatchGen)) {
 		if r.blob != nil {
 			_ = r.blob.DeletePrefix(ctx, blob.TmpAttemptPrefix(wm.TaskID, wm.DispatchGen, wm.Attempt))
 		}
+		slog.Info("worker task cancelled", "task_id", wm.TaskID, "gen", wm.DispatchGen, "type", wm.TaskType, "attempt", wm.Attempt, "dur_ms", durMs, "trace_id", wm.TraceID)
 		return nil
 	}
 
@@ -207,13 +211,14 @@ func (r *Runner) Process(ctx context.Context, wm queue.WorkMessage) error {
 			nextMsg.Attempt = next
 			if perr := r.pub.PublishWorkDelayed(ctx, nextMsg, delay); perr == nil {
 				r.emitRetry(ctx, wm, next, delay, werr)
-				slog.Warn("worker task requeued", "task_id", wm.TaskID, "gen", wm.DispatchGen, "type", wm.TaskType, "delay_ms", delay.Milliseconds(), "attempt", next, "err", werr, "trace_id", wm.TraceID)
+				slog.Warn("worker task requeued", "task_id", wm.TaskID, "gen", wm.DispatchGen, "type", wm.TaskType, "delay_ms", delay.Milliseconds(), "attempt", next, "dur_ms", durMs, "err", werr, "trace_id", wm.TraceID)
 				return nil
 			} else {
-				slog.Error("worker delayed requeue failed", "task_id", wm.TaskID, "err", perr)
+				slog.Error("worker delayed requeue failed", "task_id", wm.TaskID, "gen", wm.DispatchGen, "type", wm.TaskType, "err", perr, "trace_id", wm.TraceID)
 				werr = fmt.Errorf("%w (requeue failed: %v)", werr, perr)
 			}
 		}
+		slog.Error("worker task failed", "task_id", wm.TaskID, "gen", wm.DispatchGen, "type", wm.TaskType, "attempt", wm.Attempt, "dur_ms", durMs, "err", werr, "trace_id", wm.TraceID)
 		return r.pub.PublishDone(ctx, queue.DoneMessage{
 			VideoItemID: wm.VideoItemID,
 			TaskID:      wm.TaskID,
@@ -224,13 +229,17 @@ func (r *Runner) Process(ctx context.Context, wm queue.WorkMessage) error {
 	}
 
 	r.emitProgress(ctx, wm, 99, "提交阶段产物")
-	return r.pub.PublishDone(ctx, queue.DoneMessage{
+	if err := r.pub.PublishDone(ctx, queue.DoneMessage{
 		VideoItemID: wm.VideoItemID,
 		TaskID:      wm.TaskID,
 		DispatchGen: wm.DispatchGen,
 		TaskType:    wm.TaskType,
 		Result:      res,
-	})
+	}); err != nil {
+		return err
+	}
+	slog.Info("worker task done", "task_id", wm.TaskID, "gen", wm.DispatchGen, "type", wm.TaskType, "attempt", wm.Attempt, "dur_ms", durMs, "trace_id", wm.TraceID)
+	return nil
 }
 
 // RunMemory starts per-stage worker goroutines reading from an in-process

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.upseek.core.ApiException;
 import com.upseek.core.ErrorCodes;
+import com.upseek.core.HttpBodies;
 import com.upseek.pipeline.task.TaskLiveStore.LogEntry;
 import com.upseek.pipeline.task.TaskService.CleanupResult;
 import com.upseek.pipeline.task.TaskService.RetryFailedResult;
@@ -11,10 +12,6 @@ import com.upseek.pipeline.task.TaskService.RetryResult;
 import com.upseek.pipeline.task.TaskService.TaskListResponse;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -91,7 +88,7 @@ public class TaskController {
             List<LogEntry> entries = live.logs(groupId, safeLimit);
             return Map.of("group_id", groupId, "items", entries);
         } catch (Exception e) {
-            throw new ApiException(500, "redis_error");
+            throw new ApiException(500, "redis_error", e);
         }
     }
 
@@ -155,37 +152,6 @@ public class TaskController {
     }
 
     private JsonNode readStrictJson(HttpServletRequest request, boolean allowEmpty, Set<String> allowedKeys) {
-        byte[] buf;
-        try (InputStream in = request.getInputStream()) {
-            buf = in.readNBytes(MAX_SMALL_JSON_BODY + 1);
-        } catch (IOException e) {
-            throw new ApiException(400, ErrorCodes.INVALID_REQUEST);
-        }
-        if (buf.length > MAX_SMALL_JSON_BODY) {
-            throw new ApiException(400, ErrorCodes.INVALID_REQUEST);
-        }
-        String text = new String(buf, StandardCharsets.UTF_8).trim();
-        if (text.isEmpty()) {
-            if (allowEmpty) {
-                return null;
-            }
-            throw new ApiException(400, ErrorCodes.INVALID_REQUEST);
-        }
-        JsonNode root;
-        try {
-            root = mapper.readTree(text);
-        } catch (Exception e) {
-            throw new ApiException(400, ErrorCodes.INVALID_REQUEST);
-        }
-        if (root == null || !root.isObject()) {
-            throw new ApiException(400, ErrorCodes.INVALID_REQUEST);
-        }
-        Iterator<String> it = root.fieldNames();
-        while (it.hasNext()) {
-            if (!allowedKeys.contains(it.next())) {
-                throw new ApiException(400, ErrorCodes.INVALID_REQUEST);
-            }
-        }
-        return root;
+        return HttpBodies.readStrictJsonObject(request, MAX_SMALL_JSON_BODY, mapper, allowEmpty, allowedKeys);
     }
 }

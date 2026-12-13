@@ -82,7 +82,7 @@ public class AuthController {
         try {
             sid = sessionStore.create(user.getId(), user.getUsername(), user.getRole());
         } catch (Exception e) {
-            throw new ApiException(500, "session_error");
+            throw new ApiException(500, "session_error", e);
         }
 
         ResponseCookie cookie = ResponseCookie.from(RedisSessionStore.SESSION_COOKIE, sid)
@@ -169,7 +169,7 @@ public class AuthController {
         try {
             revoked = sessionStore.deleteUserExcept(principal.userId(), principal.sessionId());
         } catch (Exception e) {
-            throw new ApiException(500, "session_revoke_failed");
+            throw new ApiException(500, "session_revoke_failed", e);
         }
         userMapper.update(
                 null,
@@ -187,7 +187,7 @@ public class AuthController {
         try {
             revoked = sessionStore.deleteUserExcept(principal.userId(), principal.sessionId());
         } catch (Exception e) {
-            throw new ApiException(500, "session_revoke_failed");
+            throw new ApiException(500, "session_revoke_failed", e);
         }
         return Map.of("ok", true, "revoked_sessions", revoked);
     }

@@ -44,6 +44,10 @@ class StorageTest {
                 .startsWith("https://cdn.example.com/upseek/videos/5/cover_abc.webp?")
                 .doesNotContain(":443")
                 .contains("X-Amz-Date=20261210T000000Z");
+
+        // S3StorageService forwards explicit signing timestamp to AwsV4Presigner
+        S3StorageService svc = new S3StorageService(null, props, pub);
+        assertThat(svc.presignGet("videos/5/cover_abc.webp", now)).isEqualTo(absUrl);
     }
 
     @Test

@@ -3,13 +3,17 @@ package com.upseek.core;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.upseek.pipeline.task.TaskConstants;
 import com.upseek.system.auth.UserRole;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockHttpServletRequest;
 
 class CoreTest {
 
@@ -33,6 +37,15 @@ class CoreTest {
         ApiException ex = new ApiException(409, ErrorCodes.ALREADY_EXISTS, Map.of("existing_video_id", 7L));
         assertThat(ex.getHttpStatus()).isEqualTo(409);
         assertThat(ex.toBody()).containsEntry("error", "already_exists").containsEntry("existing_video_id", 7L);
+
+        RuntimeException root = new IllegalStateException("s3 timeout");
+        ApiException wrapped = new ApiException(502, ErrorCodes.STORAGE_ERROR, root);
+        assertThat(wrapped.getCause()).isSameAs(root);
+        MockHttpServletRequest req = new MockHttpServletRequest("POST", "/api/v1/uploads/init");
+        var resp = new GlobalExceptionHandler().handleApi(wrapped, req);
+        assertThat(resp.getStatusCode().value()).isEqualTo(502);
+        assertThat(resp.getBody()).containsEntry("error", ErrorCodes.STORAGE_ERROR);
+        assertThat(req.getAttribute(RequestIdFilter.ATTR_ERROR_CODE)).isEqualTo(ErrorCodes.STORAGE_ERROR);
 
         assertThat(UserRole.ADMIN.atLeast(UserRole.MEMBER)).isTrue();
         assertThat(UserRole.VIEWER.atLeast(UserRole.MEMBER)).isFalse();
@@ -104,5 +117,36 @@ class CoreTest {
         assertThat(reg.find("http.server.requests").tag("uri", "/api/v1/tasks/events").timer()).isNull();
         assertThat(reg.find("http.server.requests").tag("uri", "/api/v1/videos/{id}/events").timer()).isNull();
         assertThat(reg.find("http.server.requests").tag("uri", "/api/v1/videos/{id}").timer()).isNotNull();
+    }
+
+    @Test
+    void httpBodiesEnforcesSizeLimitsAndStrictKeys() {
+        ObjectMapper mapper = JsonCodec.newObjectMapper();
+
+        MockHttpServletRequest tooLarge = new MockHttpServletRequest();
+        tooLarge.setContent("123456".getBytes(StandardCharsets.UTF_8));
+        assertThatThrownBy(() -> HttpBodies.readNonEmptyUtf8(tooLarge, 4, 413, "config_too_large"))
+                .isInstanceOf(ApiException.class)
+                .satisfies(e -> {
+                    ApiException ae = (ApiException) e;
+                    assertThat(ae.getHttpStatus()).isEqualTo(413);
+                    assertThat(ae.getErrorCode()).isEqualTo("config_too_large");
+                });
+
+        MockHttpServletRequest empty = new MockHttpServletRequest();
+        empty.setContent("   ".getBytes(StandardCharsets.UTF_8));
+        assertThat(HttpBodies.readStrictJsonObject(empty, 64, mapper, true, Set.of("parts"))).isNull();
+        assertThatThrownBy(() -> HttpBodies.readStrictJsonObject(empty, 64, mapper, false, Set.of("parts")))
+                .isInstanceOf(ApiException.class);
+
+        MockHttpServletRequest extraKey = new MockHttpServletRequest();
+        extraKey.setContent("{\"parts\":[1],\"evil\":true}".getBytes(StandardCharsets.UTF_8));
+        assertThatThrownBy(() -> HttpBodies.readStrictJsonObject(extraKey, 64, mapper, true, Set.of("parts")))
+                .isInstanceOf(ApiException.class);
+
+        MockHttpServletRequest valid = new MockHttpServletRequest();
+        valid.setContent("{\"parts\":[1,2]}".getBytes(StandardCharsets.UTF_8));
+        JsonNode parsed = HttpBodies.readStrictJsonObject(valid, 64, mapper, true, Set.of("parts"));
+        assertThat(parsed.path("parts")).hasSize(2);
     }
 }

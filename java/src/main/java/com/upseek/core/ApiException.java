@@ -15,11 +15,19 @@ public class ApiException extends RuntimeException {
     private final Map<String, Object> extra;
 
     public ApiException(int httpStatus, String errorCode) {
-        this(httpStatus, errorCode, null);
+        this(httpStatus, errorCode, null, null);
+    }
+
+    public ApiException(int httpStatus, String errorCode, Throwable cause) {
+        this(httpStatus, errorCode, null, cause);
     }
 
     public ApiException(int httpStatus, String errorCode, Map<String, Object> extra) {
-        super(errorCode);
+        this(httpStatus, errorCode, extra, null);
+    }
+
+    public ApiException(int httpStatus, String errorCode, Map<String, Object> extra, Throwable cause) {
+        super(errorCode, cause);
         this.httpStatus = httpStatus;
         this.errorCode = errorCode;
         this.extra = extra == null || extra.isEmpty()

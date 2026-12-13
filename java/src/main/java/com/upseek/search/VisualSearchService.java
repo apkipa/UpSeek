@@ -4,13 +4,13 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.upseek.core.UrlRules;
+import com.upseek.dal.repo.VideoRepository.SearchVideoRow;
 import com.upseek.search.QdrantGateway.ScoredFrame;
 import com.upseek.search.SearchModels.Filters;
 import com.upseek.search.SearchModels.VisualHit;
 import com.upseek.search.SearchModels.VisualRequest;
 import com.upseek.search.SearchModels.VisualResult;
 import com.upseek.search.SearchModels.VisualVideo;
-import com.upseek.search.SearchService.VideoRow;
 import com.upseek.storage.S3StorageService;
 import com.upseek.system.config.AiProviderService;
 import com.upseek.system.config.AiProviderService.ResolvedModel;
@@ -281,11 +281,11 @@ public class VisualSearchService {
             return List.of();
         }
         List<Long> ids = groups.stream().map(VisualGroup::videoItemId).toList();
-        Map<Long, VideoRow> rows = searchService.loadVideoRows(ids, null);
+        Map<Long, SearchVideoRow> rows = searchService.loadVideoRows(ids, null);
         Instant now = Instant.now();
         List<VisualVideo> out = new ArrayList<>(groups.size());
         for (VisualGroup g : groups) {
-            VideoRow row = rows.get(g.videoItemId());
+            SearchVideoRow row = rows.get(g.videoItemId());
             if (row == null) {
                 continue;
             }
@@ -313,7 +313,7 @@ public class VisualSearchService {
     }
 
     private String presign(String key, Instant now) {
-        return (storage == null || key == null || key.isEmpty()) ? "" : storage.presignGet(key);
+        return (storage == null || key == null || key.isEmpty()) ? "" : storage.presignGet(key, now);
     }
 
     private float[] readEmbedding(String key, int expectedDim) {

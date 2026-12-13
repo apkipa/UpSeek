@@ -23,6 +23,9 @@ import org.springframework.web.filter.OncePerRequestFilter;
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class RequestIdFilter extends OncePerRequestFilter {
 
+    public static final String ATTR_USER_ID = "upseek.user_id";
+    public static final String ATTR_ERROR_CODE = "upseek.error_code";
+
     private static final Logger log = LoggerFactory.getLogger(RequestIdFilter.class);
     private static final SecureRandom RNG = new SecureRandom();
     private static final HexFormat HEX = HexFormat.of();
@@ -40,13 +43,45 @@ public class RequestIdFilter extends OncePerRequestFilter {
             chain.doFilter(req, resp);
         } finally {
             long durMs = (System.nanoTime() - startNs) / 1_000_000L;
-            log.info(
-                    "http request request_id={} method={} path={} status={} dur_ms={}",
-                    reqId,
-                    req.getMethod(),
-                    req.getRequestURI(),
-                    resp.getStatus(),
-                    durMs);
+            Object uid = req.getAttribute(ATTR_USER_ID);
+            Object errCode = req.getAttribute(ATTR_ERROR_CODE);
+            if (uid != null && errCode != null) {
+                log.info(
+                        "http request request_id={} user_id={} method={} path={} status={} error={} dur_ms={}",
+                        reqId,
+                        uid,
+                        req.getMethod(),
+                        req.getRequestURI(),
+                        resp.getStatus(),
+                        errCode,
+                        durMs);
+            } else if (uid != null) {
+                log.info(
+                        "http request request_id={} user_id={} method={} path={} status={} dur_ms={}",
+                        reqId,
+                        uid,
+                        req.getMethod(),
+                        req.getRequestURI(),
+                        resp.getStatus(),
+                        durMs);
+            } else if (errCode != null) {
+                log.info(
+                        "http request request_id={} method={} path={} status={} error={} dur_ms={}",
+                        reqId,
+                        req.getMethod(),
+                        req.getRequestURI(),
+                        resp.getStatus(),
+                        errCode,
+                        durMs);
+            } else {
+                log.info(
+                        "http request request_id={} method={} path={} status={} dur_ms={}",
+                        reqId,
+                        req.getMethod(),
+                        req.getRequestURI(),
+                        resp.getStatus(),
+                        durMs);
+            }
             MDC.remove("request_id");
         }
     }

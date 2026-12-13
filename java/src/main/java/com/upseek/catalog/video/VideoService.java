@@ -338,7 +338,7 @@ public class VideoService {
             acquired = lock.tryLock(0, 30, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new ApiException(500, ErrorCodes.DB_ERROR);
+            throw new ApiException(500, ErrorCodes.DB_ERROR, e);
         }
         if (!acquired) {
             throw new ApiException(409, "ingest_in_progress");
@@ -351,7 +351,7 @@ public class VideoService {
             try {
                 tagsJson = mapper.writeValueAsString(normalizedTags);
             } catch (Exception e) {
-                throw new ApiException(500, ErrorCodes.DB_ERROR);
+                throw new ApiException(500, ErrorCodes.DB_ERROR, e);
             }
         }
         final String finalTagsJson = tagsJson;
@@ -531,8 +531,7 @@ public class VideoService {
         try {
             esIndex.indexSubtitles(videoId, SubtitleNorm.CURRENT_NORM_VERSION);
         } catch (Exception e) {
-            log.warn("redoSubtitleIndex failed video={} err={}", videoId, e.getMessage());
-            throw new ApiException(502, "index_error");
+            throw new ApiException(502, "index_error", e);
         }
         sseBus.publish(videoId);
         return Map.of("reindexed", videoId, "norm_version", SubtitleNorm.CURRENT_NORM_VERSION);
@@ -708,13 +707,13 @@ public class VideoService {
             if (S3StorageService.isNotFound(e)) {
                 return Map.of("available", false);
             }
-            throw new ApiException(502, ErrorCodes.STORAGE_ERROR);
+            throw new ApiException(502, ErrorCodes.STORAGE_ERROR, e);
         }
         StoredSummaryDoc doc;
         try {
             doc = mapper.readValue(raw, StoredSummaryDoc.class);
         } catch (Exception e) {
-            throw new ApiException(500, "decode_error");
+            throw new ApiException(500, "decode_error", e);
         }
         String platform = r.platform();
         String sourceUrl = r.sourceUrl();

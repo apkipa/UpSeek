@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -83,8 +84,10 @@ func (s *RPCServer) handlePreview(w http.ResponseWriter, r *http.Request) {
 		writeRPCJSON(w, http.StatusBadRequest, map[string]any{"error": "unsupported_platform"})
 		return
 	}
+	start := time.Now()
 	items, err := ext.Preview(r.Context(), raw, limit)
 	if err != nil {
+		slog.Warn("extractor rpc failed", "op", "preview", "platform", ext.Platform(), "request_id", r.Header.Get("X-Request-Id"), "dur_ms", time.Since(start).Milliseconds(), "err", err)
 		writeRPCJSON(w, http.StatusBadGateway, map[string]any{"error": "extractor_error", "detail": err.Error()})
 		return
 	}
@@ -139,8 +142,10 @@ func (s *RPCServer) handleMeta(w http.ResponseWriter, r *http.Request) {
 		writeRPCJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_url"})
 		return
 	}
+	start := time.Now()
 	meta, err := ext.Meta(r.Context(), ids)
 	if err != nil {
+		slog.Warn("extractor rpc failed", "op", "meta", "platform", ext.Platform(), "request_id", r.Header.Get("X-Request-Id"), "dur_ms", time.Since(start).Milliseconds(), "err", err)
 		writeRPCJSON(w, http.StatusBadGateway, map[string]any{"error": "extractor_error", "detail": err.Error()})
 		return
 	}
@@ -202,8 +207,10 @@ func (s *RPCServer) handleResolveCreator(w http.ResponseWriter, r *http.Request)
 		writeRPCJSON(w, http.StatusBadRequest, map[string]any{"error": "unsupported_platform"})
 		return
 	}
+	start := time.Now()
 	uid, name, spaceURL, avatarURL, err := resolveCreator(r.Context(), ext, raw, strings.TrimSpace(req.FallbackName))
 	if err != nil {
+		slog.Warn("extractor rpc failed", "op", "resolve_creator", "platform", ext.Platform(), "request_id", r.Header.Get("X-Request-Id"), "dur_ms", time.Since(start).Milliseconds(), "err", err)
 		writeRPCJSON(w, http.StatusBadGateway, map[string]any{"error": "extractor_error", "detail": err.Error()})
 		return
 	}

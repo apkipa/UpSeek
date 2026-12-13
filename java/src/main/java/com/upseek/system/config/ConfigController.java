@@ -7,11 +7,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.NullNode;
 import com.upseek.core.ApiException;
 import com.upseek.core.ErrorCodes;
+import com.upseek.core.HttpBodies;
 import com.upseek.dal.entity.SysConfigEntity;
 import jakarta.servlet.http.HttpServletRequest;
-import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -348,7 +346,7 @@ public class ConfigController {
                 String masked = aiProviders.mask(raw.get());
                 configs.put(shortName, mapper.readTree(masked));
             } catch (Exception e) {
-                throw new ApiException(500, "config_error");
+                throw new ApiException(500, "config_error", e);
             }
         }
         return Map.of("configs", configs);
@@ -416,23 +414,12 @@ public class ConfigController {
         try {
             return mapper.readTree(aiProviders.mask(rawJson));
         } catch (Exception e) {
-            throw new ApiException(500, "config_error");
+            throw new ApiException(500, "config_error", e);
         }
     }
 
     private String readBoundedBody(HttpServletRequest request) {
-        try (InputStream in = request.getInputStream()) {
-            byte[] buf = in.readNBytes(MAX_CONFIG_BYTES + 1);
-            if (buf.length > MAX_CONFIG_BYTES) {
-                throw new ApiException(413, "config_too_large");
-            }
-            if (buf.length == 0) {
-                throw new ApiException(400, ErrorCodes.INVALID_REQUEST);
-            }
-            return new String(buf, StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            throw new ApiException(400, ErrorCodes.INVALID_REQUEST);
-        }
+        return HttpBodies.readNonEmptyUtf8(request, MAX_CONFIG_BYTES, 413, "config_too_large");
     }
 
     private List<SysConfigItem> buildSysItems(Map<String, SysConfigEntity> rows) {

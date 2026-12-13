@@ -78,25 +78,6 @@ public class SearchService {
 
     record RankedCreator(CreatorItem item, double raw, double score) {}
 
-    record VideoRow(
-            long id,
-            long creatorId,
-            String title,
-            String partTitle,
-            String ingestMode,
-            String coverKey,
-            String creatorName,
-            String platform,
-            int durationSec,
-            String pubTime,
-            String sourceUrl,
-            String ccStatus,
-            String ccKey,
-            String asrStatus,
-            String asrKey,
-            String spriteKey,
-            String mediaStatus) {}
-
     record ReadyTrack(long videoId, String track, String subKey) {}
 
     record PendingHit(long videoId, String track, String subKey, ScoredHit hit) {}
@@ -277,10 +258,10 @@ public class SearchService {
             return List.of();
         }
 
-        Map<Long, VideoRow> videos = loadVideoRows(vids, f);
+        Map<Long, SearchVideoRow> videos = loadVideoRows(vids, f);
         List<ReadyTrack> ready = new ArrayList<>(refs.size());
         for (DocRef ref : refs) {
-            VideoRow v = videos.get(ref.videoId());
+            SearchVideoRow v = videos.get(ref.videoId());
             if (v == null) {
                 continue;
             }
@@ -597,11 +578,11 @@ public class SearchService {
             return List.of();
         }
         List<Long> ids = groups.stream().map(SubtitleGroup::videoItemId).toList();
-        Map<Long, VideoRow> rows = loadVideoRows(ids, null);
+        Map<Long, SearchVideoRow> rows = loadVideoRows(ids, null);
         Instant now = Instant.now();
         List<VideoResult> out = new ArrayList<>(groups.size());
         for (SubtitleGroup g : groups) {
-            VideoRow v = rows.get(g.videoItemId());
+            SearchVideoRow v = rows.get(g.videoItemId());
             if (v == null) {
                 continue;
             }
@@ -743,36 +724,11 @@ public class SearchService {
         return out;
     }
 
-    Map<Long, VideoRow> loadVideoRows(Collection<Long> ids, Filters f) {
-        Map<Long, VideoRow> out = new HashMap<>();
+    Map<Long, SearchVideoRow> loadVideoRows(Collection<Long> ids, Filters f) {
         if (ids == null || ids.isEmpty()) {
-            return out;
+            return Map.of();
         }
-        SearchFilterCriteria criteria = toSearchCriteria(f);
-        Map<Long, SearchVideoRow> rows = videoRepo.findSearchVideoRows(ids, criteria);
-        for (SearchVideoRow r : rows.values()) {
-            out.put(
-                    r.id(),
-                    new VideoRow(
-                            r.id(),
-                            r.creatorId(),
-                            r.title(),
-                            r.partTitle(),
-                            r.ingestMode(),
-                            r.coverKey(),
-                            r.creatorName(),
-                            r.platform(),
-                            r.durationSec(),
-                            r.pubTime(),
-                            r.sourceUrl(),
-                            r.ccStatus(),
-                            r.ccKey(),
-                            r.asrStatus(),
-                            r.asrKey(),
-                            r.spriteKey(),
-                            r.mediaStatus()));
-        }
-        return out;
+        return videoRepo.findSearchVideoRows(ids, toSearchCriteria(f));
     }
 
     private Map<Long, MetaCandidate> loadMetaScoringRows(Collection<Long> ids, Filters f) {
@@ -959,7 +915,7 @@ public class SearchService {
         if (storage == null || key == null || key.isEmpty()) {
             return "";
         }
-        return storage.presignGet(key);
+        return storage.presignGet(key, now);
     }
 
     private String safeJson(Object o) {

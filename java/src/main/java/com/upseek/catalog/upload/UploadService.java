@@ -290,7 +290,7 @@ public class UploadService {
             s3UploadId = storage.createMultipart(objectKey, "application/octet-stream");
         } catch (Exception e) {
             objGc.expedite(objectKey);
-            throw new ApiException(502, ErrorCodes.STORAGE_ERROR);
+            throw new ApiException(502, ErrorCodes.STORAGE_ERROR, e);
         }
 
         UploadSession us = new UploadSession(
@@ -317,7 +317,7 @@ public class UploadService {
                 // best effort
             }
             objGc.expedite(objectKey);
-            throw new ApiException(500, ErrorCodes.DB_ERROR);
+            throw new ApiException(500, ErrorCodes.DB_ERROR, e);
         }
 
         List<Integer> missing = missingParts(us.totalSize(), us.partSize(), List.of());
@@ -366,7 +366,7 @@ public class UploadService {
                 List<Part> parts = storage.listParts(us.objectKey(), us.s3UploadId());
                 targetParts = missingParts(us.totalSize(), partLimit, parts);
             } catch (Exception e) {
-                throw new ApiException(502, ErrorCodes.STORAGE_ERROR);
+                throw new ApiException(502, ErrorCodes.STORAGE_ERROR, e);
             }
         } else {
             Set<Integer> unique = new LinkedHashSet<>();
@@ -477,7 +477,7 @@ public class UploadService {
                     try {
                         storage.completeMultipartWithParts(us.objectKey(), us.s3UploadId(), pc.completedParts());
                     } catch (Exception e) {
-                        throw new ApiException(502, ErrorCodes.STORAGE_ERROR);
+                        throw new ApiException(502, ErrorCodes.STORAGE_ERROR, e);
                     }
                     us = us.withCreatorAndSource(us.creatorId(), us.sourceUrl(), "");
                     saveSession(us, UPLOAD_SESSION_TTL);
@@ -491,7 +491,7 @@ public class UploadService {
                 if (S3StorageService.isNotFound(e)) {
                     throw new ApiException(409, ErrorCodes.UPLOAD_SESSION_LOST);
                 }
-                throw new ApiException(502, ErrorCodes.STORAGE_ERROR);
+                throw new ApiException(502, ErrorCodes.STORAGE_ERROR, e);
             }
             if (digest.sizeBytes() != us.totalSize() || !digest.sha256Hex().equals(us.fileSha256())) {
                 objGc.expedite(us.objectKey());

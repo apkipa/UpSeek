@@ -1,5 +1,6 @@
 package com.upseek.system.auth;
 
+import com.upseek.core.RequestIdFilter;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.Cookie;
@@ -34,6 +35,7 @@ public class SessionAuthFilter extends OncePerRequestFilter {
             throws ServletException, IOException {
         SessionPrincipal principal = resolvePrincipal(req);
         if (principal != null) {
+            req.setAttribute(RequestIdFilter.ATTR_USER_ID, principal.userId());
             UsernamePasswordAuthenticationToken auth = new UsernamePasswordAuthenticationToken(
                     principal, null, authoritiesFor(principal.role()));
             SecurityContextHolder.getContext().setAuthentication(auth);

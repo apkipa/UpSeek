@@ -47,7 +47,7 @@
     </dependencyManagement>
 
     <dependencies>
-        <!-- Spring Boot Web, Security, Validation, Actuator/Prometheus -->
+        <!-- Spring Boot Web, Security, Actuator/Prometheus -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-web</artifactId>
@@ -55,10 +55,6 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-security</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-validation</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>

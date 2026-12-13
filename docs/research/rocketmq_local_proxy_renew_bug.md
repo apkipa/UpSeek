@@ -2,7 +2,7 @@
 
 > 记录日期：2026-11-15
 > 影响版本：`apache/rocketmq` `5.0.0` ~ `5.5.x` 及当前上游 `develop` 主干（引入于 2022-05-23 commit `41e5cdafe862e94429f39984b37cf92f407d2b3e`，`[ISSUE #3949] Complete LocalMessageService`）
-> 当前状态：UpSeek 已将 Compose 部署切换为官方主干 Cluster Mode（独立 `rmqbroker` + `rmqproxy`），移除了客户端私有句柄修补逻辑；是否向上游 `apache/rocketmq` 提 Issue/PR 待后续视情况决定。
+> 当前状态：UpSeek 已将 Compose 部署切换为官方主干 Cluster Mode（独立 `rmqbroker` + `rmqproxy`），移除了客户端私有句柄修补逻辑；上游已提交 Issue [`apache/rocketmq#11694`](https://github.com/apache/rocketmq/issues/11694) 与修复 PR [`apache/rocketmq#11695`](https://github.com/apache/rocketmq/pull/11695)。
 
 ---
 
@@ -81,26 +81,44 @@
 
 ---
 
-## 3. 若后续向上游 `apache/rocketmq` 提 PR 的改法参考
+## 3. 上游 `apache/rocketmq` 修复方案（Issue `#11694` / PR `#11695`）
+
+进一步核查 `LocalMessageService#changeInvisibleTime` 与调用方 `ConsumerProcessor#changeInvisibleTime` 时，确认同一处实现还伴随另外两项同源偏差：
+1. **续租后 `commitLogOffset` 永久归零（10 段句柄污染）**：`ConsumerProcessor#changeInvisibleTime` 约定底层 `MessageService` 按 Cluster Mode 返回 **8 段** `extraInfo`，随后通过 `createHandle(ackResult.getExtraInfo(), commitLogOffset)` 拼接第 9 段 `commitLogOffset`；但 `LocalMessageService` 调用 `ReceiptHandle.builder()...build().encode()` 已自带默认第 9 段 `0`，二次拼接后变为 10 段，导致 `ReceiptHandle.decode` 固定读索引 8 永远得到 `0L`（影响后续 `ForwardMessageToDeadLetterQueue`）。
+2. **非 `SUCCESS` 响应仍填充无效 `extraInfo`**：与 `MQClientAPIImpl` 只在 `ResponseCode.SUCCESS` 时设置 `popTime` 和 `extraInfo` 的契约不符。
+
+### 最终修复（对齐 `MQClientAPIImpl#changeInvisibleTimeAsync`）
 
 修改文件：`proxy/src/main/java/org/apache/rocketmq/proxy/service/message/LocalMessageService.java`
 
-将第 `403` 行的：
+仅在 `ResponseCode.SUCCESS == r.getCode()` 时读取 `ChangeInvisibleTimeResponseHeader` 并用 `ExtraInfoUtil.buildExtraInfo(...)` 构造 8 段 `extraInfo`（`ckQueueOffset` 与 `msgQueueOffset` 均取 `requestHeader.getOffset()`），否则仅置 `AckStatus.NO_EXIST`：
+
 ```java
-.startOffset(handle.getStartOffset())
-```
-改为与 `MQClientAPIImpl.java:1026` 一致的：
-```java
-.startOffset(handle.getOffset())
+if (ResponseCode.SUCCESS == r.getCode()) {
+    ChangeInvisibleTimeResponseHeader responseHeader = (ChangeInvisibleTimeResponseHeader) r.readCustomHeader();
+    ackResult.setStatus(AckStatus.OK);
+    ackResult.setPopTime(responseHeader.getPopTime());
+    ackResult.setExtraInfo(ExtraInfoUtil.buildExtraInfo(
+        requestHeader.getOffset(),
+        responseHeader.getPopTime(),
+        responseHeader.getInvisibleTime(),
+        responseHeader.getReviveQid(),
+        requestHeader.getTopic(),
+        handle.getBrokerName(),
+        requestHeader.getQueueId(),
+        requestHeader.getOffset()));
+} else {
+    ackResult.setStatus(AckStatus.NO_EXIST);
+}
 ```
 
-### 边界兼容性核验（Broker 全部 4 条消费分支）
-1. **默认非顺序 Pop（`popConsumerKVServiceEnable = false`, 非 Order）**：`ChangeInvisibleTimeProcessor:316` 写 `ck.setStartOffset(offset)`，`handle.getOffset()` 精确匹配。
+### 边界兼容性核验（Broker 全部消费分支）
+1. **默认非顺序 Pop（`popConsumerKVServiceEnable = false`, 非 Order）**：`ChangeInvisibleTimeProcessor:316` 写 `ck.setStartOffset(offset)`，`requestHeader.getOffset()` 精确匹配。
 2. **顺序消费 Orderly Pop（`reviveQid == KeyBuilder.POP_ORDER_REVIVE_QUEUE == 999`）**：
    - 续租（`ChangeInvisibleTimeProcessor:184/227`）与单条 Ack（`AckMessageProcessor:216`）均只读取 `requestHeader.getOffset()`，不读 `extraInfo[0]`；
-   - 批量 Ack（`LocalMessageService:463,471` + `AckMessageProcessor:251,256`）计算 `offset = startOffset + (queueOffset - startOffset) = queueOffset`，当 `startOffset = queueOffset` 时 `bitSet` 置第 `0` 位，还原出的 `offset` 仍精确等于 `queueOffset`。
-3. **RocksDB KV Pop（`popConsumerKVServiceEnable = true`）**：续租与单条/批量 Ack 同样只按真实 `offset` 定位 KV 记录，`startOffset = handle.getOffset()` 完全兼容。
-4. **单元测试补充点**：在 `proxy/src/test/java/org/apache/rocketmq/proxy/service/message/LocalMessageServiceTest.java` 的 `testChangeInvisibleTime` 中构造 `startOffset = 0L, offset = 12L` 的 `ReceiptHandle`，断言返回的 `ReceiptHandle.decode(ackResult.getExtraInfo()).getStartOffset() == 12L`（旧单测只测了默认同值场景因此漏检）。
+   - 批量 Ack（`LocalMessageService:468,476` + `AckMessageProcessor:251,256`）计算 `offset = startOffset + (queueOffset - startOffset) = queueOffset`，当 `startOffset = queueOffset` 时 `bitSet` 置第 `0` 位，还原出的 `offset` 仍精确等于 `queueOffset`。
+3. **RocksDB KV Pop（`popConsumerKVServiceEnable = true`）与 Lite Topic Pop**：续租与 Ack 同样按真实 `offset` 定位记录，`startOffset = offset` 完全兼容。
+4. **单元测试**（`proxy/src/test/java/org/apache/rocketmq/proxy/service/message/LocalMessageServiceTest.java`）：更新 `testChangeInvisibleTime` 并新增 `testChangeInvisibleTimeUpdatesStartOffsetToOffset`（`startOffset = 10L, offset = 12L`，含拼第 9 段 `commitLogOffset` 后的反向解码校验）与 `testChangeInvisibleTimeNotSuccess`（`ResponseCode.NO_MESSAGE`）。
 
 ---
 

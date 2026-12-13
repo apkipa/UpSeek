@@ -66,6 +66,10 @@ public class S3StorageService {
         return presigner.presignGet(key);
     }
 
+    public String presignGet(String key, java.time.Instant now) {
+        return now == null ? presigner.presignGet(key) : presigner.presignGet(key, now);
+    }
+
     public String presignUploadPart(
             String key, String uploadId, int partNumber, long contentLength, java.time.Instant now, java.time.Duration expires) {
         return presigner.presignUploadPart(key, uploadId, partNumber, contentLength, now, expires);

@@ -1,6 +1,6 @@
 package com.upseek.core;
 
-import jakarta.validation.ConstraintViolationException;
+import jakarta.servlet.http.HttpServletRequest;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -24,13 +24,49 @@ public class GlobalExceptionHandler {
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
     @ExceptionHandler(ApiException.class)
-    public ResponseEntity<Map<String, Object>> handleApi(ApiException ex) {
-        return ResponseEntity.status(ex.getHttpStatus()).body(ex.toBody());
+    public ResponseEntity<Map<String, Object>> handleApi(ApiException ex, HttpServletRequest request) {
+        if (request != null) {
+            request.setAttribute(RequestIdFilter.ATTR_ERROR_CODE, ex.getErrorCode());
+        }
+        int status = ex.getHttpStatus();
+        if (status >= 500) {
+            String method = request != null ? request.getMethod() : "";
+            String path = request != null ? request.getRequestURI() : "";
+            Throwable cause = ex.getCause();
+            if (status == 502 || status == 503 || status == 504) {
+                if (cause != null) {
+                    log.warn(
+                            "api upstream error method={} path={} status={} code={} err={}",
+                            method,
+                            path,
+                            status,
+                            ex.getErrorCode(),
+                            cause.getMessage(),
+                            cause);
+                } else {
+                    log.warn(
+                            "api upstream error method={} path={} status={} code={} extra={}",
+                            method,
+                            path,
+                            status,
+                            ex.getErrorCode(),
+                            ex.getExtra());
+                }
+            } else {
+                log.error(
+                        "api internal error method={} path={} status={} code={}",
+                        method,
+                        path,
+                        status,
+                        ex.getErrorCode(),
+                        cause != null ? cause : ex);
+            }
+        }
+        return ResponseEntity.status(status).body(ex.toBody());
     }
 
     @ExceptionHandler({
         MethodArgumentNotValidException.class,
-        ConstraintViolationException.class,
         HttpMessageNotReadableException.class,
         MethodArgumentTypeMismatchException.class,
         MissingServletRequestParameterException.class

@@ -18,6 +18,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import org.slf4j.MDC;
 import org.springframework.stereotype.Service;
 
 /**
@@ -151,12 +152,15 @@ public class ExtractorRpcClient {
     private JsonNode post(String path, Map<String, Object> body) {
         try {
             String json = mapper.writeValueAsString(body);
-            HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + path))
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(baseUrl + path))
                     .timeout(RPC_TIMEOUT)
                     .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
-                    .build();
-            HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+                    .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8));
+            String reqId = MDC.get("request_id");
+            if (reqId != null && !reqId.isBlank()) {
+                reqBuilder.header("X-Request-Id", reqId);
+            }
+            HttpResponse<String> resp = httpClient.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofString());
             JsonNode node = null;
             if (resp.body() != null && !resp.body().isBlank()) {
                 try {
@@ -179,7 +183,7 @@ public class ExtractorRpcClient {
             throw e;
         } catch (Exception e) {
             throw new ApiException(
-                    502, "extractor_error", Map.of("detail", friendlyExtractorDetail(e.getMessage())));
+                    502, "extractor_error", Map.of("detail", friendlyExtractorDetail(e.getMessage())), e);
         }
     }
 
