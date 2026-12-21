@@ -30,6 +30,16 @@ var (
 	ErrTruncated = errors.New("output truncated at max_tokens")
 )
 
+// JSONExtractError reports that the model completed normally (HTTP 200) but its
+// response text did not contain an extractable JSON object.
+type JSONExtractError struct {
+	Raw string
+	Err error
+}
+
+func (e *JSONExtractError) Error() string { return e.Err.Error() }
+func (e *JSONExtractError) Unwrap() error { return e.Err }
+
 // StreamProgress reports cumulative characters received during an SSE chat stream.
 type StreamProgress struct {
 	ReasoningChars int
@@ -178,7 +188,7 @@ func (c *HTTPLLM) doStreamAttempt(
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		if ctx.Err() == nil && errors.Is(context.Cause(reqCtx), ErrStreamIdle) {
-			return nil, false, fmt.Errorf("llm: %w", ErrStreamIdle)
+			return nil, false, retry.After(fmt.Errorf("llm: %w", ErrStreamIdle), 0)
 		}
 		return nil, false, fmt.Errorf("llm: %w", err)
 	}
@@ -188,8 +198,15 @@ func (c *HTTPLLM) doStreamAttempt(
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		snippet := strings.TrimSpace(string(rawErr[:min(len(rawErr), 300)]))
-		if resp.StatusCode == http.StatusTooManyRequests {
-			return nil, false, retry.After(fmt.Errorf("llm: 429 %s", snippet), retry.HeaderAfter(resp))
+		switch resp.StatusCode {
+		case http.StatusTooManyRequests,
+			http.StatusBadGateway,
+			http.StatusServiceUnavailable,
+			http.StatusGatewayTimeout:
+			return nil, false, retry.After(
+				fmt.Errorf("llm: %d %s: %s", resp.StatusCode, http.StatusText(resp.StatusCode), snippet),
+				retry.HeaderAfter(resp),
+			)
 		}
 		if useJSONObject && resp.StatusCode == http.StatusBadRequest && mentionsResponseFormat(snippet) {
 			return nil, true, fmt.Errorf("llm: 400 %s", snippet)
@@ -208,13 +225,16 @@ func (c *HTTPLLM) doStreamAttempt(
 	}
 	if err != nil {
 		if ctx.Err() == nil && errors.Is(context.Cause(reqCtx), ErrStreamIdle) {
-			return nil, false, fmt.Errorf("llm: %w", ErrStreamIdle)
+			return nil, false, retry.After(fmt.Errorf("llm: %w", ErrStreamIdle), 0)
 		}
 		return nil, false, err
 	}
 
 	cleaned, err := ExtractJSONObject(content)
 	if err != nil {
+		if strings.TrimSpace(content) != "" {
+			return nil, false, &JSONExtractError{Raw: content, Err: err}
+		}
 		return nil, false, err
 	}
 	return cleaned, false, nil

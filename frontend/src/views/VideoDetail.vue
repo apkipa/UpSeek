@@ -544,6 +544,12 @@ async function copyLink() {
 // The two retrieval tracks open independently once their own artifacts settle.
 const subtitleReady = computed(() => Boolean(snapshot.value?.tracks?.subtitle))
 const visualReady = computed(() => Boolean(snapshot.value?.tracks?.visual))
+const summaryMaterialReady = computed(
+  () =>
+    snapshot.value?.cc_status === 'READY' ||
+    snapshot.value?.asr_status === 'READY' ||
+    snapshot.value?.sprite_status === 'READY',
+)
 const canSearchInVideo = computed(() => subtitleReady.value || visualReady.value)
 
 const effectiveSearchMode = computed<'subtitle' | 'visual'>(() => {
@@ -1019,8 +1025,8 @@ function jump(url: string | undefined) {
             type="button"
             :variant="summary || summaryInFlight ? 'outline' : 'default'"
             size="sm"
-            :disabled="busy || summaryInFlight || !subtitleReady"
-            :title="!subtitleReady ? '待字幕或语音识别就绪后可生成导读' : ''"
+            :disabled="busy || summaryInFlight || !summaryMaterialReady"
+            :title="!summaryMaterialReady ? '待字幕、语音识别或雪碧图就绪后可生成导读' : ''"
             @click="regenerate"
           >
             <LoaderCircle v-if="summaryInFlight" class="animate-spin" :size="14" />
@@ -1030,7 +1036,7 @@ function jump(url: string | undefined) {
           </Button>
         </header>
 
-        <AlertBanner v-if="stale" tone="warn">字幕已更新，可重新生成导读。</AlertBanner>
+        <AlertBanner v-if="stale" tone="warn">字幕或雪碧图素材已更新，可重新生成导读。</AlertBanner>
 
         <!-- Existing summary available (optionally regenerating a fresh revision in background) -->
         <template v-if="summary">
@@ -1115,7 +1121,7 @@ function jump(url: string | undefined) {
 
         <!-- Idle empty state -->
         <p v-else class="m-0 text-[13px] text-muted-foreground">
-          {{ subtitleReady ? '尚未生成导读，可点击右上角基于本视频字幕生成全文摘要与章节时间轴。' : '待字幕提取或语音识别完成后，可生成全文摘要与章节时间轴。' }}
+          {{ summaryMaterialReady ? '尚未生成导读，可点击右上角基于当前字幕或画面雪碧图生成全文摘要与章节时间轴。' : '待字幕提取、语音识别或雪碧图完成后，可生成全文摘要与章节时间轴。' }}
         </p>
       </Card>
 

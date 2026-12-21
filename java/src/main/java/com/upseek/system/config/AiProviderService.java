@@ -369,6 +369,15 @@ public class AiProviderService {
         return resolveLlm().map(ResolvedModel::vision).orElse(false);
     }
 
+    /**
+     * Reports whether the active LLM supports vision input and summary contact-sheet
+     * resampling is enabled ({@code summary.sprite.max_sheets > 0}), allowing vision-only
+     * summaries when a video has no subtitles.
+     */
+    public boolean isLlmVisionSpriteEnabled() {
+        return isLlmVision() && sysConfig.getInt("summary.sprite", "max_sheets", 18) > 0;
+    }
+
     public String llmName() {
         return resolveLlm().map(ResolvedModel::model).orElse("");
     }

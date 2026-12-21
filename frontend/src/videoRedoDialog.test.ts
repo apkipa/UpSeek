@@ -84,10 +84,10 @@ describe('VideoRedoDialog', () => {
     const spriteRadio = radios.find((el) => el.textContent?.includes('时间轴雪碧图'))
     expect(spriteRadio?.disabled).toBe(false)
 
-    // Summary must be disabled when neither CC nor ASR track is READY
+    // Summary must be disabled when CC, ASR, and sprite tracks are all non-READY
     const summaryRadio = radios.find((el) => el.textContent?.includes('AI 章节导读'))
     expect(summaryRadio?.disabled).toBe(true)
-    expect(summaryRadio?.textContent).toContain('尚无可用字幕轨')
+    expect(summaryRadio?.textContent).toContain('尚无可用字幕或雪碧图')
 
     // Visual is pre-selected because visual_state === 'OUTDATED'
     const visualRadio = radios.find((el) => el.textContent?.includes('画面索引'))
@@ -102,6 +102,34 @@ describe('VideoRedoDialog', () => {
     await flushPromises()
 
     expect(wrapper.emitted('submit')).toEqual([['asr']])
+    wrapper.unmount()
+  })
+
+  it('enables summary redo on silent videos when sprite_status is READY', async () => {
+    const video = makeVideo({ cc_status: 'EMPTY', asr_status: 'EMPTY', sprite_status: 'READY' })
+    const snapshot = makeSnapshot({ cc_status: 'EMPTY', asr_status: 'EMPTY', sprite_status: 'READY' })
+
+    const wrapper = mount(VideoRedoDialog, {
+      attachTo: document.body,
+      props: {
+        open: true,
+        video,
+        snapshot,
+        initialTarget: 'summary',
+      },
+    })
+    await flushPromises()
+
+    const dialog = document.querySelector('[role="dialog"]')
+    const radios = Array.from(dialog!.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
+    const summaryRadio = radios.find((el) => el.textContent?.includes('AI 章节导读'))
+    expect(summaryRadio?.disabled).toBe(false)
+    expect(summaryRadio?.getAttribute('aria-checked')).toBe('true')
+
+    dialog!.querySelector<HTMLButtonElement>('button[type="submit"]')!.click()
+    await flushPromises()
+
+    expect(wrapper.emitted('submit')).toEqual([['summary']])
     wrapper.unmount()
   })
 })

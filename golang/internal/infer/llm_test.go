@@ -182,6 +182,9 @@ func TestHTTPLLMPerChunkIdleTimeoutResetsWhileStreaming(t *testing.T) {
 	if !errors.Is(err, ErrStreamIdle) {
 		t.Fatalf("expected ErrStreamIdle, got %v", err)
 	}
+	if d, ok := retry.Delay(err); !ok || d != 30*time.Second {
+		t.Fatalf("expected retryable 30s delay for ErrStreamIdle, got delay=%v ok=%v", d, ok)
+	}
 }
 
 func TestHTTPLLMRetryAfter(t *testing.T) {
@@ -200,5 +203,43 @@ func TestHTTPLLMRetryAfter(t *testing.T) {
 	d, ok := retry.Delay(err)
 	if !ok || d != 7*time.Second {
 		t.Fatalf("delay = %v (retryable=%v), err = %v", d, ok, err)
+	}
+}
+
+func TestHTTPLLMTransient5xxAreRetryableAndNonJSONWrapsExtractError(t *testing.T) {
+	for _, code := range []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte("upstream temporarily unavailable"))
+		}))
+		c := NewHTTPLLM(srv.URL, "", "test-model")
+		_, err := c.CompleteJSON(context.Background(), "sys", "hello", nil)
+		srv.Close()
+		if err == nil {
+			t.Fatalf("status %d: expected error", code)
+		}
+		if d, ok := retry.Delay(err); !ok || d != 30*time.Second {
+			t.Fatalf("status %d: delay=%v retryable=%v err=%v", code, d, ok, err)
+		}
+	}
+
+	// Non-JSON 200 completion wraps JSONExtractError so callers can run bounded repair.
+	proseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"这是一段没有JSON对象的自然语言回答\"}}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer proseSrv.Close()
+
+	c := NewHTTPLLM(proseSrv.URL, "", "test-model")
+	_, err := c.CompleteJSON(context.Background(), "sys", "hello", nil)
+	var extractErr *JSONExtractError
+	if !errors.As(err, &extractErr) {
+		t.Fatalf("expected *JSONExtractError, got %T: %v", err, err)
+	}
+	if !strings.Contains(extractErr.Raw, "自然语言回答") {
+		t.Fatalf("extractErr.Raw = %q", extractErr.Raw)
+	}
+	if _, ok := retry.Delay(err); ok {
+		t.Fatalf("JSONExtractError should not be retry.Delay-retryable")
 	}
 }

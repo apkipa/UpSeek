@@ -29,10 +29,14 @@ import com.upseek.dal.mapper.VideoItemMapper;
 import com.upseek.dal.repo.CreatorRepository;
 import com.upseek.dal.repo.TaskRepository;
 import com.upseek.dal.repo.VideoRepository;
+import com.upseek.dal.repo.VideoRepository.RedoVideoRow;
+import com.upseek.dal.repo.VideoRepository.SubtitleStatusRow;
 import com.upseek.dal.repo.VideoRepository.SummaryMetaRow;
 import com.upseek.pipeline.orchestrator.OrchestratorService;
 import com.upseek.pipeline.task.SseEventBus;
+import com.upseek.pipeline.task.TaskConstants;
 import com.upseek.pipeline.task.TaskDag;
+import com.upseek.pipeline.task.TaskDag.CreatedGroup;
 import com.upseek.pipeline.task.TaskLiveStore;
 import com.upseek.search.EsIndexService;
 import com.upseek.search.SearchService;
@@ -60,6 +64,7 @@ import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 import software.amazon.awssdk.services.s3.model.Part;
 
@@ -191,6 +196,7 @@ class CatalogTest {
                 "videos/42/summary_1.json",
                 "videos/42/asr_new.json",
                 "",
+                "videos/42/sprite_1.pack",
                 "bilibili",
                 "https://www.bilibili.com/video/BV1xx411c7mD")));
         String storedJson = """
@@ -201,7 +207,8 @@ class CatalogTest {
                     {"start_sec": 10, "end_sec": 60, "title": "Part 1", "summary": "First"}
                   ],
                   "src_asr_key": "videos/42/asr_old.json",
-                  "src_cc_key": ""
+                  "src_cc_key": "",
+                  "src_sprite_key": "videos/42/sprite_1.pack"
                 }""";
         when(storage.getBytes("videos/42/summary_1.json")).thenReturn(storedJson.getBytes(StandardCharsets.UTF_8));
 
@@ -211,9 +218,118 @@ class CatalogTest {
         assertThat(json.path("stale").asBoolean()).isTrue();
         assertThat(json.path("summary").has("src_asr_key")).isFalse();
         assertThat(json.path("summary").has("src_cc_key")).isFalse();
+        assertThat(json.path("summary").has("src_sprite_key")).isFalse();
         assertThat(json.path("summary").path("chapters").get(0).path("title").asText()).isEqualTo("Part 1");
         assertThat(json.path("summary").path("chapters").get(0).path("jump_url").asText())
                 .isEqualTo("https://www.bilibili.com/video/BV1xx411c7mD?p=1&t=10");
+
+        // Vision-only summary (empty asr/cc keys) becomes stale when sprite_key changes, and fresh when unchanged
+        when(videoRepo.findSummaryMeta(43L)).thenReturn(Optional.of(new SummaryMetaRow(
+                "READY",
+                "videos/43/summary_1.json",
+                "",
+                "",
+                "videos/43/sprite_v1.pack",
+                "bilibili",
+                "https://www.bilibili.com/video/BV1xx411c7mD")));
+        String visionOnlyJson = """
+                {
+                  "overall_summary": "Silent animation",
+                  "chapters": [{"start_sec": 0, "end_sec": 60, "title": "Intro", "summary": "Scene 1"}],
+                  "src_asr_key": "",
+                  "src_cc_key": "",
+                  "src_sprite_key": "videos/43/sprite_v1.pack"
+                }""";
+        when(storage.getBytes("videos/43/summary_1.json")).thenReturn(visionOnlyJson.getBytes(StandardCharsets.UTF_8));
+        assertThat(svc.getSummary(43L).get("stale")).isEqualTo(false);
+
+        when(videoRepo.findSummaryMeta(43L)).thenReturn(Optional.of(new SummaryMetaRow(
+                "READY",
+                "videos/43/summary_1.json",
+                "",
+                "",
+                "videos/43/sprite_v2.pack",
+                "bilibili",
+                "https://www.bilibili.com/video/BV1xx411c7mD")));
+        assertThat(svc.getSummary(43L).get("stale")).isEqualTo(true);
+    }
+
+    @Test
+    void summaryGateAllowsVisionSpriteOnlyAndBlocksWithoutVisionOrSprite() {
+        VideoRepository videoRepo = mock(VideoRepository.class);
+        TransactionTemplate tx = mock(TransactionTemplate.class);
+        when(tx.execute(any())).thenAnswer(inv -> {
+            TransactionCallback<?> cb = inv.getArgument(0);
+            return cb.doInTransaction(null);
+        });
+        TaskDag taskDag = mock(TaskDag.class);
+        OrchestratorService orch = mock(OrchestratorService.class);
+        SseEventBus sseBus = mock(SseEventBus.class);
+        AiProviderService aiProviders = mock(AiProviderService.class);
+
+        VideoService svc = new VideoService(
+                mock(VideoItemMapper.class),
+                mock(CreatorRepository.class),
+                videoRepo,
+                mock(TaskRepository.class),
+                tx,
+                mock(RedissonClient.class),
+                mock(ExtractorRpcClient.class),
+                mock(EsIndexService.class),
+                mock(SearchService.class),
+                mock(VisualSearchService.class),
+                taskDag,
+                orch,
+                mock(TaskLiveStore.class),
+                sseBus,
+                mock(S3StorageService.class),
+                mock(ObjGcService.class),
+                aiProviders,
+                mapper);
+
+        when(aiProviders.isLlmConfigured()).thenReturn(true);
+        when(taskDag.createGroup(eq(21L), any()))
+                .thenReturn(new CreatedGroup(99L, Map.of(TaskConstants.TYPE_SUMMARY, 1001L)));
+
+        // Silent video with READY sprite: blocked when LLM vision+sprite is disabled
+        when(videoRepo.findSubtitleStatuses(21L))
+                .thenReturn(new SubtitleStatusRow("EMPTY", "EMPTY", "READY"));
+        when(aiProviders.isLlmVisionSpriteEnabled()).thenReturn(false);
+        assertThatThrownBy(() -> svc.createSummary(21L))
+                .isInstanceOf(ApiException.class)
+                .hasMessage("no_subtitles");
+
+        // Same silent video succeeds once LLM vision + summary.sprite.max_sheets > 0 is enabled
+        when(aiProviders.isLlmVisionSpriteEnabled()).thenReturn(true);
+        Map<String, Object> created = svc.createSummary(21L);
+        assertThat(created).containsEntry("group_id", 99L).containsEntry("task_id", 1001L);
+        verify(orch).dispatchGroup(99L);
+
+        // Redo summary follows the exact same gate
+        when(videoRepo.findForRedoForUpdate(21L)).thenReturn(Optional.of(new RedoVideoRow(
+                "https://www.bilibili.com/video/BV1ph4y1g75E",
+                "URL_FETCH",
+                "READY",
+                "EMPTY",
+                "EMPTY",
+                "READY",
+                "videos/21/video.m4s",
+                "bilibili")));
+        when(aiProviders.isLlmVisionSpriteEnabled()).thenReturn(false);
+        assertThatThrownBy(() -> svc.redoVideo(21L, "summary"))
+                .isInstanceOf(ApiException.class)
+                .hasMessage("no_subtitles");
+
+        when(aiProviders.isLlmVisionSpriteEnabled()).thenReturn(true);
+        CreatedGroup redo = svc.redoVideo(21L, "summary");
+        assertThat(redo.groupId()).isEqualTo(99L);
+
+        // Silent video with EMPTY sprite is still blocked even when LLM vision is enabled
+        when(videoRepo.findSubtitleStatuses(21L))
+                .thenReturn(new SubtitleStatusRow("EMPTY", "EMPTY", "EMPTY"));
+        assertThatThrownBy(() -> svc.createSummary(21L))
+                .isInstanceOf(ApiException.class)
+                .hasMessage("no_subtitles");
     }
 
     @Test

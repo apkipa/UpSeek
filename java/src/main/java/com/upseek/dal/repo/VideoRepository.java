@@ -93,16 +93,18 @@ public class VideoRepository {
             String mediaStatus,
             String ccStatus,
             String asrStatus,
+            String spriteStatus,
             String videoKey,
             String platform) {}
 
-    public record SubtitleStatusRow(String asrStatus, String ccStatus) {}
+    public record SubtitleStatusRow(String asrStatus, String ccStatus, String spriteStatus) {}
 
     public record SummaryMetaRow(
             String summaryStatus,
             String summaryKey,
             String asrKey,
             String ccKey,
+            String spriteKey,
             String platform,
             String sourceUrl) {}
 
@@ -297,7 +299,7 @@ public class VideoRepository {
 
     public Optional<RedoVideoRow> findForRedoForUpdate(long videoId) {
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT v.source_url, v.ingest_mode, v.media_status, v.cc_status, v.asr_status, "
+                "SELECT v.source_url, v.ingest_mode, v.media_status, v.cc_status, v.asr_status, v.sprite_status, "
                         + "v.video_key, COALESCE(c.platform, 'other') AS platform "
                         + "FROM video_item v LEFT JOIN creator c ON c.id = v.creator_id "
                         + "WHERE v.id = ? FOR UPDATE OF v",
@@ -312,19 +314,22 @@ public class VideoRepository {
                 asStr(v.get("media_status")),
                 asStr(v.get("cc_status")),
                 asStr(v.get("asr_status")),
+                asStr(v.get("sprite_status")),
                 asStr(v.get("video_key")),
                 asStr(v.get("platform"))));
     }
 
     public SubtitleStatusRow findSubtitleStatuses(long videoId) {
         Map<String, Object> cur = jdbc.queryForMap(
-                "SELECT asr_status, cc_status FROM video_item WHERE id = ?", videoId);
-        return new SubtitleStatusRow(asStr(cur.get("asr_status")), asStr(cur.get("cc_status")));
+                "SELECT asr_status, cc_status, sprite_status FROM video_item WHERE id = ?", videoId);
+        return new SubtitleStatusRow(
+                asStr(cur.get("asr_status")), asStr(cur.get("cc_status")), asStr(cur.get("sprite_status")));
     }
 
     public Optional<SummaryMetaRow> findSummaryMeta(long videoId) {
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT v.summary_status, v.summary_key, v.asr_key, v.cc_key, COALESCE(c.platform, 'other') AS platform, v.source_url "
+                "SELECT v.summary_status, v.summary_key, v.asr_key, v.cc_key, v.sprite_key, "
+                        + "COALESCE(c.platform, 'other') AS platform, v.source_url "
                         + "FROM video_item v LEFT JOIN creator c ON c.id = v.creator_id WHERE v.id = ?",
                 videoId);
         if (rows.isEmpty()) {
@@ -336,6 +341,7 @@ public class VideoRepository {
                 asStr(r.get("summary_key")),
                 asStr(r.get("asr_key")),
                 asStr(r.get("cc_key")),
+                asStr(r.get("sprite_key")),
                 asStr(r.get("platform")),
                 asStr(r.get("source_url"))));
     }

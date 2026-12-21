@@ -14,6 +14,7 @@ import (
 	"upseek/internal/db"
 	"upseek/internal/infer"
 	"upseek/internal/queue"
+	"upseek/internal/sprite"
 	"upseek/internal/tasks"
 )
 
@@ -241,8 +242,21 @@ func LoadLLM(ctx context.Context, store *db.SysConfig) (infer.LLMClient, error) 
 // LLMVision reports whether the active LLM entry accepts an image alongside
 // the text prompt (§4.3).
 func LLMVision(ctx context.Context, store *db.SysConfig) bool {
+	if store == nil {
+		return false
+	}
 	_, entry, err := loadActive(ctx, store, KeyLLM)
 	return err == nil && entry.Vision
+}
+
+// LLMVisionSpriteEnabled reports whether the active LLM accepts images and
+// summary contact-sheet resampling is enabled (summary.sprite.max_sheets > 0),
+// which allows vision-only summaries when a video has no subtitles (§4.3).
+func LLMVisionSpriteEnabled(ctx context.Context, store *db.SysConfig) bool {
+	if !LLMVision(ctx, store) {
+		return false
+	}
+	return store.Int(ctx, "summary.sprite", "max_sheets", sprite.DefaultSummaryMaxSheets) > 0
 }
 
 // LLMName returns the configured model name for task payloads; an unresolvable

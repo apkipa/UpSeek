@@ -104,14 +104,14 @@ const options = computed<RedoOption[]>(() => {
     {
       target: 'summary',
       title: 'AI 章节导读',
-      desc: '基于当前可用字幕轨重新调用导读模型生成摘要与章节。',
+      desc: '基于当前可用字幕与雪碧图画面重新调用导读模型生成摘要与章节。',
       icon: Sparkles,
       disabledReason: hasActiveSlot(['SUMMARY'])
         ? '导读生成中'
         : hasActiveSlot(['FETCH', 'DEMUX', 'ASR', 'SPRITE'])
           ? '相关任务运行中'
-          : v.cc_status !== 'READY' && v.asr_status !== 'READY'
-            ? '尚无可用字幕轨'
+          : v.cc_status !== 'READY' && v.asr_status !== 'READY' && v.sprite_status !== 'READY'
+            ? '尚无可用字幕或雪碧图'
             : undefined,
     },
   ]

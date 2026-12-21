@@ -71,19 +71,20 @@ func (s *Server) redoVideo(c *gin.Context) {
 	defer func() { _ = tx.Rollback() }()
 
 	var (
-		sourceURL   string
-		ingestMode  string
-		mediaStatus string
-		ccStatus    string
-		asrStatus   string
-		videoKey    string
-		platform    string
+		sourceURL    string
+		ingestMode   string
+		mediaStatus  string
+		ccStatus     string
+		asrStatus    string
+		spriteStatus string
+		videoKey     string
+		platform     string
 	)
 	err = tx.QueryRowContext(ctx,
 		"SELECT v.source_url, v.ingest_mode, "+
-			"v.media_status, v.cc_status, v.asr_status, v.video_key, COALESCE(c.platform, 'other') "+
+			"v.media_status, v.cc_status, v.asr_status, v.sprite_status, v.video_key, COALESCE(c.platform, 'other') "+
 			"FROM video_item v LEFT JOIN creator c ON c.id = v.creator_id WHERE v.id = ? FOR UPDATE",
-		videoID).Scan(&sourceURL, &ingestMode, &mediaStatus, &ccStatus, &asrStatus, &videoKey, &platform)
+		videoID).Scan(&sourceURL, &ingestMode, &mediaStatus, &ccStatus, &asrStatus, &spriteStatus, &videoKey, &platform)
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(c, http.StatusNotFound, "video_not_found")
 		return
@@ -171,7 +172,9 @@ func (s *Server) redoVideo(c *gin.Context) {
 			fail(c, http.StatusConflict, "llm_not_configured")
 			return
 		}
-		if ccStatus != tasks.TrackReady && asrStatus != tasks.TrackReady {
+		hasSubtitles := ccStatus == tasks.TrackReady || asrStatus == tasks.TrackReady
+		canVisionSprite := spriteStatus == tasks.TrackReady && s.cfg != nil && providers.LLMVisionSpriteEnabled(ctx, s.cfg)
+		if !hasSubtitles && !canVisionSprite {
 			fail(c, http.StatusConflict, "no_subtitles")
 			return
 		}

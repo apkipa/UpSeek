@@ -21,11 +21,16 @@ import (
 	"upseek/internal/subtitle"
 )
 
-const maxSubtitlePromptRunes = 64_000
+const (
+	maxSubtitlePromptRunes       = 64_000
+	maxSummaryRepairRounds       = 1
+	maxChapterBoundaryOverlapSec = 10.0
+	maxRepairRawRunes            = 16_000
+)
 
 const summarySystemPrompt = `你是资深中文视频内容编辑，负责为归档视频撰写高信息密度的「全文导读」与「章节目录（时间轴导航）」，帮助读者快速把握全片脉络并点击跳转到任意关键段落。
 
-请综合视频标题、创作者、简介、总时长、带时间码的字幕轨，以及（若提供）按时序排列的视频关键帧宫格图进行理解，并严格只输出一个合法 JSON 对象（禁止输出 Markdown 代码块或任何额外解释）：
+请综合视频标题、创作者、简介、总时长、（若提供）带时间码的字幕轨，以及（若提供）按时序排列的视频关键帧宫格图进行理解，并严格只输出一个合法 JSON 对象（禁止输出 Markdown 代码块或任何额外解释）：
 {
   "overall_summary": "1~3 段精炼导读（视视频体量约 60~260 字）：点明视频体裁、核心主题/论点或演出内容、关键结论与整体看点；严禁空洞套话与留空",
   "chapters": [
@@ -88,6 +93,7 @@ type summaryDoc struct {
 	Chapters       []summaryChapter `json:"chapters"`
 	SrcASRKey      string           `json:"src_asr_key"`
 	SrcCCKey       string           `json:"src_cc_key"`
+	SrcSpriteKey   string           `json:"src_sprite_key,omitempty"`
 }
 
 func formatPromptTimecode(sec int, useHours bool) string {
@@ -100,31 +106,60 @@ func formatPromptTimecode(sec int, useHours bool) string {
 	return fmt.Sprintf("%02d:%02d", sec/60, sec%60)
 }
 
+func resolveSummarySpriteConfig(cfg *queue.SummarySpriteSpec) sprite.SummaryConfig {
+	sumCfg := sprite.SummaryConfig{
+		MinIntervalSec: sprite.DefaultSummaryMinIntervalSec,
+		Cols:           sprite.DefaultSummaryCols,
+		Rows:           sprite.DefaultSummaryRows,
+		MaxSheets:      sprite.DefaultSummaryMaxSheets,
+	}
+	if cfg != nil {
+		if cfg.MinIntervalSec > 0 {
+			sumCfg.MinIntervalSec = cfg.MinIntervalSec
+		}
+		if cfg.Cols > 0 {
+			sumCfg.Cols = cfg.Cols
+		}
+		if cfg.Rows > 0 {
+			sumCfg.Rows = cfg.Rows
+		}
+		sumCfg.MaxSheets = cfg.MaxSheets
+	}
+	return sumCfg
+}
+
 func (r *Runner) runSummary(ctx context.Context, wm queue.WorkMessage) (queue.DoneResult, error) {
 	if wm.ModelSpec == nil {
 		return queue.DoneResult{}, errors.New("SUMMARY missing model_spec")
 	}
 	spec := wm.ModelSpec
+	sumCfg := resolveSummarySpriteConfig(wm.SummarySprite)
+	canVisionSprite := spec.Vision && r.blob != nil && wm.SpriteKey != "" && sumCfg.MaxSheets > 0
 
-	r.emitProgress(ctx, wm, 10, "读取双轨字幕对象")
-	if wm.CCKey == "" && wm.ASRKey == "" {
-		r.emitProgress(ctx, wm, 95, "无可用字幕，按空导读收尾")
-		r.emitLog(ctx, wm, "info", "双轨字幕皆为空，跳过 AI 导读生成并按 EMPTY 收尾")
-		return queue.DoneResult{}, nil
+	r.emitProgress(ctx, wm, 10, "读取字幕与画面素材")
+	var subs string
+	if wm.CCKey != "" || wm.ASRKey != "" {
+		var err error
+		subs, err = r.buildSubtitlePrompt(ctx, wm.CCKey, wm.ASRKey, wm.DurationSec)
+		if err != nil {
+			return queue.DoneResult{}, err
+		}
 	}
-	subs, err := r.buildSubtitlePrompt(ctx, wm.CCKey, wm.ASRKey, wm.DurationSec)
-	if err != nil {
-		return queue.DoneResult{}, err
-	}
-	if strings.TrimSpace(subs) == "" {
-		r.emitProgress(ctx, wm, 95, "无可用字幕，按空导读收尾")
-		r.emitLog(ctx, wm, "info", "字幕文本为空，跳过 AI 导读生成并按 EMPTY 收尾")
+	subs = strings.TrimSpace(subs)
+	visionOnly := subs == ""
+	if visionOnly && !canVisionSprite {
+		r.emitProgress(ctx, wm, 95, "无可用字幕与视觉雪碧图，按空导读收尾")
+		r.emitLog(ctx, wm, "info", "双轨字幕皆为空，且当前未启用支持雪碧图的视觉导读模型，跳过 AI 导读生成并按 EMPTY 收尾")
 		return queue.DoneResult{}, nil
 	}
 	if wm.Out.Summary == "" {
 		return queue.DoneResult{}, errors.New("SUMMARY missing pre-allocated out.summary key")
 	}
-	r.emitLog(ctx, wm, "info", fmt.Sprintf("字幕素材 %d 字节，准备以流式协议请求摘要模型 %s", len(subs), spec.Model))
+	if visionOnly {
+		r.emitLog(ctx, wm, "info", fmt.Sprintf("无可用字幕，将基于雪碧图关键帧以纯视觉模式请求摘要模型 %s", spec.Model))
+	} else {
+		r.emitLog(ctx, wm, "info", fmt.Sprintf("字幕素材 %d 字节，准备以流式协议请求摘要模型 %s", len(subs), spec.Model))
+	}
 
 	user := buildSummaryUserPrompt(wm, subs)
 
@@ -154,29 +189,15 @@ func (r *Runner) runSummary(ctx context.Context, wm queue.WorkMessage) (queue.Do
 		}
 	})
 
-	var raw []byte
-	if spec.Vision && r.blob != nil {
-		if vl, ok := llm.(infer.VisionLLM); ok {
-			raw, err = r.tryVisionSummary(ctx, streamCtx, wm, vl, user)
-			if err != nil {
-				return queue.DoneResult{}, err
-			}
-		}
-	}
-	if raw == nil {
-		raw, err = llm.CompleteJSON(streamCtx, summarySystemPrompt, user, summarySchema)
-		if err != nil {
-			return queue.DoneResult{}, err
-		}
-	}
-
-	r.emitProgress(ctx, wm, 82, "校验并解析导读结构")
-	doc, err := parseAndValidateSummary(raw, wm.DurationSec)
+	doc, usedSprite, err := r.executeSummaryWithLLM(ctx, streamCtx, wm, spec, llm, user, sumCfg, visionOnly)
 	if err != nil {
 		return queue.DoneResult{}, err
 	}
 	doc.SrcASRKey = wm.ASRKey
 	doc.SrcCCKey = wm.CCKey
+	if usedSprite {
+		doc.SrcSpriteKey = wm.SpriteKey
+	}
 
 	out, err := json.Marshal(doc)
 	if err != nil {
@@ -191,6 +212,103 @@ func (r *Runner) runSummary(ctx context.Context, wm queue.WorkMessage) (queue.Do
 	return queue.DoneResult{
 		SummaryKey: wm.Out.Summary,
 	}, nil
+}
+
+func (r *Runner) executeSummaryWithLLM(
+	ctx, streamCtx context.Context,
+	wm queue.WorkMessage,
+	spec *queue.ModelSpec,
+	llm infer.LLMClient,
+	user string,
+	sumCfg sprite.SummaryConfig,
+	visionOnly bool,
+) (summaryDoc, bool, error) {
+	initialCall := func() ([]byte, bool, error) {
+		if spec.Vision && r.blob != nil {
+			vl, ok := llm.(infer.VisionLLM)
+			if !ok {
+				if visionOnly {
+					return nil, false, errors.New("vision-only summary requires a VisionLLM driver")
+				}
+			} else {
+				raw, usedSprite, err := r.tryVisionSummary(ctx, streamCtx, wm, vl, user, sumCfg, visionOnly)
+				if err != nil {
+					return nil, usedSprite, err
+				}
+				if raw != nil {
+					return raw, usedSprite, nil
+				}
+			}
+		}
+		if visionOnly {
+			return nil, false, errors.New("vision-only summary requires contact sheets and cannot fall back to text-only")
+		}
+		raw, err := llm.CompleteJSON(streamCtx, summarySystemPrompt, user, summarySchema)
+		return raw, false, err
+	}
+	return r.generateAndValidateSummary(ctx, streamCtx, wm, llm, initialCall)
+}
+
+func (r *Runner) generateAndValidateSummary(
+	ctx, streamCtx context.Context,
+	wm queue.WorkMessage,
+	llm infer.LLMClient,
+	initialCall func() ([]byte, bool, error),
+) (summaryDoc, bool, error) {
+	raw, usedSprite, err := initialCall()
+	var (
+		lastRaw string
+		lastErr error
+	)
+	if err == nil {
+		r.emitProgress(ctx, wm, 82, "校验并解析导读结构")
+		doc, valErr := parseAndValidateSummary(raw, wm.DurationSec)
+		if valErr == nil {
+			return doc, usedSprite, nil
+		}
+		lastRaw = string(raw)
+		lastErr = valErr
+	} else {
+		var extractErr *infer.JSONExtractError
+		if errors.As(err, &extractErr) && strings.TrimSpace(extractErr.Raw) != "" {
+			lastRaw = extractErr.Raw
+			lastErr = err
+		} else {
+			return summaryDoc{}, usedSprite, err
+		}
+	}
+
+	for round := 1; round <= maxSummaryRepairRounds; round++ {
+		if ctx.Err() != nil {
+			return summaryDoc{}, usedSprite, ctx.Err()
+		}
+		slog.Warn("summary validation failed, attempting bounded self-repair",
+			"task_id", wm.TaskID, "round", round, "max_rounds", maxSummaryRepairRounds, "err", lastErr)
+		r.emitProgress(ctx, wm, 85, fmt.Sprintf("导读结构校验未通过，正在进行第 %d 次自动修复", round))
+		r.emitLog(ctx, wm, "warn", fmt.Sprintf("导读结构校验未通过（%v），触发第 %d/%d 次修复请求", lastErr, round, maxSummaryRepairRounds))
+
+		repairPrompt := buildSummaryRepairPrompt(wm, lastRaw, lastErr)
+		repairedRaw, repErr := llm.CompleteJSON(streamCtx, summarySystemPrompt, repairPrompt, summarySchema)
+		if repErr != nil {
+			var extractErr *infer.JSONExtractError
+			if errors.As(repErr, &extractErr) && strings.TrimSpace(extractErr.Raw) != "" {
+				lastRaw = extractErr.Raw
+				lastErr = repErr
+				continue
+			}
+			return summaryDoc{}, usedSprite, fmt.Errorf("summary repair round %d: %w", round, repErr)
+		}
+
+		doc, valErr := parseAndValidateSummary(repairedRaw, wm.DurationSec)
+		if valErr == nil {
+			r.emitLog(ctx, wm, "info", fmt.Sprintf("导读第 %d 次自动修复校验通过（%d 个章节）", round, len(doc.Chapters)))
+			return doc, usedSprite, nil
+		}
+		lastRaw = string(repairedRaw)
+		lastErr = valErr
+	}
+
+	return summaryDoc{}, usedSprite, fmt.Errorf("summary validation failed after %d repair round(s): %w", maxSummaryRepairRounds, lastErr)
 }
 
 func buildSummaryUserPrompt(wm queue.WorkMessage, subs string) string {
@@ -217,8 +335,51 @@ func buildSummaryUserPrompt(wm queue.WorkMessage, subs string) string {
 	if wm.DurationSec > 0 {
 		b.WriteString(fmt.Sprintf("视频总时长：%s\n", formatPromptTimecode(wm.DurationSec, useHours)))
 	}
-	b.WriteString("\n字幕时间轴（前缀格式为 [起始时间-结束时间]）：\n")
-	b.WriteString(subs)
+	if subs != "" {
+		b.WriteString("\n字幕时间轴（前缀格式为 [起始时间-结束时间]）：\n")
+		b.WriteString(subs)
+	} else {
+		b.WriteString("\n说明：本视频没有可用语音或字幕轨（纯画面 / 动画 / 音乐 / 实操演示类视频）。请严格依据下方附送的按时序排列的视频关键帧宫格图与画面内嵌文字理解全片内容并划分章节，时间码直接取用关键帧下方黑条印制的时间码；严禁脱离画面凭标题臆造细节。\n")
+	}
+	return b.String()
+}
+
+func buildSummaryRepairPrompt(wm queue.WorkMessage, prevRaw string, valErr error) string {
+	useHours := wm.DurationSec >= 3600
+	var b strings.Builder
+	b.WriteString("你上一次输出的导读结果未通过格式与时间轴校验，请在不捏造新事实的前提下修正并重新输出一个严格合法的 JSON 对象。\n\n")
+	b.WriteString("视频信息：\n")
+	b.WriteString("- 标题：")
+	b.WriteString(strings.TrimSpace(wm.Title))
+	b.WriteByte('\n')
+	if wm.DurationSec > 0 {
+		b.WriteString(fmt.Sprintf("- 视频总时长：%s（%d 秒）\n", formatPromptTimecode(wm.DurationSec, useHours), wm.DurationSec))
+	}
+	b.WriteString("\n校验失败原因：\n")
+	b.WriteString(valErr.Error())
+	b.WriteString("\n\n修正要求：\n")
+	b.WriteString("1. 只输出一个合法 JSON 对象（禁止 Markdown 代码块或任何额外解释），包含非空 overall_summary 与非空 chapters 数组。\n")
+	b.WriteString("2. 每个章节的 title、summary 均不得为空；start、end 使用合法的 MM:SS 或 HH:MM:SS 时间码，且满足 00:00 <= start < end <= 视频总时长。\n")
+	b.WriteString("3. 所有章节按 start 严格升序排列，不得出现相同起点、区间嵌套吞并或超过 10 秒的重叠。\n")
+	b.WriteString("\n你上一次的原始输出如下（请基于此修正）：\n")
+	b.WriteString(truncateRunes(strings.TrimSpace(prevRaw), maxRepairRawRunes))
+	return b.String()
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	b.WriteString("\n…（已截断）")
 	return b.String()
 }
 
@@ -227,32 +388,34 @@ func (r *Runner) tryVisionSummary(
 	wm queue.WorkMessage,
 	vl infer.VisionLLM,
 	basePrompt string,
-) ([]byte, error) {
-	sumCfg := sprite.SummaryConfig{
-		MinIntervalSec: sprite.DefaultSummaryMinIntervalSec,
-		Cols:           sprite.DefaultSummaryCols,
-		Rows:           sprite.DefaultSummaryRows,
-		MaxSheets:      sprite.DefaultSummaryMaxSheets,
-	}
-	if wm.SummarySprite != nil {
-		if wm.SummarySprite.MinIntervalSec > 0 {
-			sumCfg.MinIntervalSec = wm.SummarySprite.MinIntervalSec
-		}
-		if wm.SummarySprite.Cols > 0 {
-			sumCfg.Cols = wm.SummarySprite.Cols
-		}
-		if wm.SummarySprite.Rows > 0 {
-			sumCfg.Rows = wm.SummarySprite.Rows
-		}
-		sumCfg.MaxSheets = wm.SummarySprite.MaxSheets
-	}
-
+	sumCfg sprite.SummaryConfig,
+	visionOnly bool,
+) ([]byte, bool, error) {
 	if wm.SpriteKey != "" && sumCfg.MaxSheets > 0 {
-		if packBytes, gerr := r.blob.GetBytes(ctx, wm.SpriteKey); gerr == nil && len(packBytes) > 0 {
+		packBytes, gerr := r.blob.GetBytes(ctx, wm.SpriteKey)
+		if gerr != nil || len(packBytes) == 0 {
+			if visionOnly {
+				if gerr != nil {
+					return nil, false, fmt.Errorf("vision-only summary: read sprite pack %s: %w", wm.SpriteKey, gerr)
+				}
+				return nil, false, fmt.Errorf("vision-only summary: sprite pack %s is empty", wm.SpriteKey)
+			}
+			if gerr != nil {
+				slog.Warn("read sprite pack for vision summary failed, falling back to cover", "task_id", wm.TaskID, "err", gerr)
+			}
+		} else {
 			sheets, berr := sprite.BuildContactSheets(packBytes, float64(wm.DurationSec), sumCfg)
-			if berr != nil {
-				slog.Warn("resample contact sheets failed, falling back to cover", "task_id", wm.TaskID, "err", berr)
-			} else if len(sheets) > 0 {
+			if berr != nil || len(sheets) == 0 {
+				if visionOnly {
+					if berr != nil {
+						return nil, false, fmt.Errorf("vision-only summary: build contact sheets: %w", berr)
+					}
+					return nil, false, errors.New("vision-only summary: no contact sheets built from sprite pack")
+				}
+				if berr != nil {
+					slog.Warn("resample contact sheets failed, falling back to cover", "task_id", wm.TaskID, "err", berr)
+				}
+			} else {
 				imgs := make([]string, len(sheets))
 				for i, s := range sheets {
 					imgs[i] = s.DataURI
@@ -261,18 +424,23 @@ func (r *Runner) tryVisionSummary(
 				r.emitLog(ctx, wm, "info", fmt.Sprintf("附送 %d 张 %d×%d 画面雪碧图参与多模态导读", len(sheets), sumCfg.Cols, sumCfg.Rows))
 				raw, cerr := vl.CompleteJSONWithImages(streamCtx, summarySystemPrompt, promptWithGrid, imgs, summarySchema)
 				if cerr == nil {
-					return raw, nil
+					return raw, true, nil
 				}
 				if ctx.Err() == nil && isMultimodalRejected(cerr) {
+					if visionOnly {
+						return nil, false, fmt.Errorf("vision-only summary rejected by model gateway: %w", cerr)
+					}
 					slog.Warn("multi-image contact sheet rejected, falling back to cover", "task_id", wm.TaskID, "sheets", len(sheets), "err", cerr)
 					r.emitLog(ctx, wm, "warn", "网关未接受多图雪碧图输入，自动回退单张封面重试")
 				} else {
-					return nil, cerr
+					return nil, true, cerr
 				}
 			}
-		} else if gerr != nil {
-			slog.Warn("read sprite pack for vision summary failed, falling back to cover", "task_id", wm.TaskID, "err", gerr)
 		}
+	}
+
+	if visionOnly {
+		return nil, false, errors.New("vision-only summary: sprite contact sheets unavailable")
 	}
 
 	if wm.CoverKey != "" {
@@ -280,19 +448,19 @@ func (r *Runner) tryVisionSummary(
 			dataURI := "data:image/webp;base64," + base64.StdEncoding.EncodeToString(coverBytes)
 			raw, verr := vl.CompleteJSONWithImage(streamCtx, summarySystemPrompt, basePrompt, dataURI, summarySchema)
 			if verr == nil {
-				return raw, nil
+				return raw, false, nil
 			}
 			if ctx.Err() == nil && isMultimodalRejected(verr) {
 				slog.Warn("vision cover summary rejected, falling back to text-only", "task_id", wm.TaskID, "err", verr)
 				r.emitLog(ctx, wm, "warn", "模型未接受图像输入，自动回退纯文本流式生成")
-				return nil, nil
+				return nil, false, nil
 			}
-			return nil, verr
+			return nil, false, verr
 		} else if cerr != nil {
 			slog.Warn("read cover object for vision summary failed, falling back to text", "task_id", wm.TaskID, "err", cerr)
 		}
 	}
-	return nil, nil
+	return nil, false, nil
 }
 
 func isMultimodalRejected(err error) bool {
@@ -473,8 +641,29 @@ func parseAndValidateSummary(raw []byte, durationSec int) (summaryDoc, error) {
 		}
 	}
 
-	if len(doc.Chapters) > 1 && doc.Chapters[0].StartSec == doc.Chapters[len(doc.Chapters)-1].StartSec {
-		return summaryDoc{}, errors.New("invalid summary: all chapters collapsed to the same start_sec")
+	for i := 0; i+1 < len(doc.Chapters); i++ {
+		cur := &doc.Chapters[i]
+		next := &doc.Chapters[i+1]
+		if cur.StartSec == next.StartSec {
+			return summaryDoc{}, fmt.Errorf("invalid summary: chapters %d and %d share start_sec %.1f", i+1, i+2, cur.StartSec)
+		}
+		if cur.EndSec >= next.EndSec {
+			return summaryDoc{}, fmt.Errorf(
+				"invalid summary: chapter %d [%.1f, %.1f] overlaps/contains chapter %d [%.1f, %.1f]",
+				i+1, cur.StartSec, cur.EndSec, i+2, next.StartSec, next.EndSec,
+			)
+		}
+		if cur.EndSec > next.StartSec {
+			overlap := cur.EndSec - next.StartSec
+			if overlap <= maxChapterBoundaryOverlapSec {
+				cur.EndSec = next.StartSec
+			} else {
+				return summaryDoc{}, fmt.Errorf(
+					"invalid summary: chapter %d [%.1f, %.1f] overlaps chapter %d [%.1f, %.1f] by %.1fs",
+					i+1, cur.StartSec, cur.EndSec, i+2, next.StartSec, next.EndSec, overlap,
+				)
+			}
+		}
 	}
 
 	return doc, nil

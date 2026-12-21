@@ -144,7 +144,11 @@ public class VideoService {
     }
 
     public record StoredSummaryDoc(
-            String overallSummary, List<SummaryChapter> chapters, String srcAsrKey, String srcCcKey) {}
+            String overallSummary,
+            List<SummaryChapter> chapters,
+            String srcAsrKey,
+            String srcCcKey,
+            String srcSpriteKey) {}
 
     /**
      * Public summary payload: deliberately omits internal S3 keys {@code src_asr_key} and {@code src_cc_key}.
@@ -553,6 +557,7 @@ public class VideoService {
             String mediaStatus = v.mediaStatus();
             String ccStatus = v.ccStatus();
             String asrStatus = v.asrStatus();
+            String spriteStatus = v.spriteStatus();
             String videoKey = v.videoKey();
             String platform = v.platform();
 
@@ -622,7 +627,11 @@ public class VideoService {
                     if (!aiProviders.isLlmConfigured()) {
                         throw new ApiException(409, "llm_not_configured");
                     }
-                    if (!TaskConstants.TRACK_READY.equals(ccStatus) && !TaskConstants.TRACK_READY.equals(asrStatus)) {
+                    boolean hasSubtitles =
+                            TaskConstants.TRACK_READY.equals(ccStatus) || TaskConstants.TRACK_READY.equals(asrStatus);
+                    boolean canVisionSprite = TaskConstants.TRACK_READY.equals(spriteStatus)
+                            && aiProviders.isLlmVisionSpriteEnabled();
+                    if (!hasSubtitles && !canVisionSprite) {
                         throw new ApiException(409, "no_subtitles");
                     }
                     scope = REDO_STATIC_SCOPES.get(target);
@@ -661,8 +670,11 @@ public class VideoService {
         CreatedGroup cg = txTemplate.execute(tx -> {
             taskDag.lockVideoOrThrow(videoId);
             SubtitleStatusRow cur = videoRepo.findSubtitleStatuses(videoId);
-            if (!TaskConstants.TRACK_READY.equals(cur.asrStatus())
-                    && !TaskConstants.TRACK_READY.equals(cur.ccStatus())) {
+            boolean hasSubtitles = TaskConstants.TRACK_READY.equals(cur.asrStatus())
+                    || TaskConstants.TRACK_READY.equals(cur.ccStatus());
+            boolean canVisionSprite = TaskConstants.TRACK_READY.equals(cur.spriteStatus())
+                    && aiProviders.isLlmVisionSpriteEnabled();
+            if (!hasSubtitles && !canVisionSprite) {
                 throw new ApiException(409, "no_subtitles");
             }
             String busy = taskDag.slotConflict(
@@ -725,9 +737,13 @@ public class VideoService {
                         .toList();
         String asrKey = r.asrKey();
         String ccKey = r.ccKey();
+        String spriteKey = r.spriteKey();
         String srcAsr = doc.srcAsrKey() == null ? "" : doc.srcAsrKey();
         String srcCc = doc.srcCcKey() == null ? "" : doc.srcCcKey();
-        boolean stale = !srcAsr.equals(asrKey) || !srcCc.equals(ccKey);
+        String srcSprite = doc.srcSpriteKey() == null ? "" : doc.srcSpriteKey();
+        boolean stale = !srcAsr.equals(asrKey)
+                || !srcCc.equals(ccKey)
+                || (!srcSprite.isEmpty() && !srcSprite.equals(spriteKey));
         return Map.of(
                 "available", true,
                 "summary", new SummaryView(doc.overallSummary() == null ? "" : doc.overallSummary(), chapters),

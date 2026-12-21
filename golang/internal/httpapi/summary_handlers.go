@@ -17,7 +17,8 @@ import (
 )
 
 // createSummary queues a standalone SUMMARY dispatch for the video. It requires
-// an active LLM model, at least one READY subtitle track, and a free SUMMARY slot.
+// an active LLM model, either a READY subtitle track or a READY sprite pack with
+// a vision-enabled LLM (summary.sprite.max_sheets > 0), and a free SUMMARY slot.
 func (s *Server) createSummary(c *gin.Context) {
 	videoID, ok := s.videoIDParam(c)
 	if !ok {
@@ -41,15 +42,18 @@ func (s *Server) createSummary(c *gin.Context) {
 	}
 
 	var (
-		asrStatus string
-		ccStatus  string
+		asrStatus    string
+		ccStatus     string
+		spriteStatus string
 	)
 	if err := tx.QueryRowContext(ctx,
-		"SELECT asr_status, cc_status FROM video_item WHERE id = ?", videoID).Scan(&asrStatus, &ccStatus); err != nil {
+		"SELECT asr_status, cc_status, sprite_status FROM video_item WHERE id = ?", videoID).Scan(&asrStatus, &ccStatus, &spriteStatus); err != nil {
 		fail(c, http.StatusInternalServerError, "db_error")
 		return
 	}
-	if asrStatus != tasks.TrackReady && ccStatus != tasks.TrackReady {
+	hasSubtitles := asrStatus == tasks.TrackReady || ccStatus == tasks.TrackReady
+	canVisionSprite := spriteStatus == tasks.TrackReady && s.cfg != nil && providers.LLMVisionSpriteEnabled(ctx, s.cfg)
+	if !hasSubtitles && !canVisionSprite {
 		fail(c, http.StatusConflict, "no_subtitles")
 		return
 	}
@@ -96,6 +100,7 @@ type storedSummaryDoc struct {
 	Chapters       []summaryChapter `json:"chapters"`
 	SrcASRKey      string           `json:"src_asr_key"`
 	SrcCCKey       string           `json:"src_cc_key"`
+	SrcSpriteKey   string           `json:"src_sprite_key,omitempty"`
 }
 
 type summaryView struct {
@@ -117,13 +122,14 @@ func (s *Server) getSummary(c *gin.Context) {
 		summaryKey    string
 		asrKey        string
 		ccKey         string
+		spriteKey     string
 		platform      string
 		sourceURL     string
 	)
 	if err := s.db.QueryRowContext(ctx,
-		"SELECT v.summary_status, v.summary_key, v.asr_key, v.cc_key, c.platform, v.source_url"+
+		"SELECT v.summary_status, v.summary_key, v.asr_key, v.cc_key, v.sprite_key, c.platform, v.source_url"+
 			db.VideoJoin+" WHERE v.id = ?", videoID).
-		Scan(&summaryStatus, &summaryKey, &asrKey, &ccKey, &platform, &sourceURL); err != nil {
+		Scan(&summaryStatus, &summaryKey, &asrKey, &ccKey, &spriteKey, &platform, &sourceURL); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			fail(c, http.StatusNotFound, "not_found")
 		} else {
@@ -157,7 +163,7 @@ func (s *Server) getSummary(c *gin.Context) {
 	for i := range doc.Chapters {
 		doc.Chapters[i].JumpURL = s.extractors.RenderURL(platform, sourceURL, int(doc.Chapters[i].StartSec))
 	}
-	stale := doc.SrcASRKey != asrKey || doc.SrcCCKey != ccKey
+	stale := doc.SrcASRKey != asrKey || doc.SrcCCKey != ccKey || (doc.SrcSpriteKey != "" && doc.SrcSpriteKey != spriteKey)
 	c.JSON(http.StatusOK, gin.H{
 		"available": true,
 		"summary": summaryView{
