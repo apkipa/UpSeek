@@ -136,11 +136,21 @@
 - **为什么不用 `min_new_tokens` 或强行屏蔽首步 `<|im_end|>`**：上游实测（`#11`、`#63`、HF `#27`）与本地复现证实，纯音乐或微弱底噪一旦被强推跨过首步 EOS 进入 `'['`，极易陷入 `[0.00][S01][0.06][S02]...` 空时间戳无限循环直至耗尽 `max_new_tokens=32768`（独占 GPU 锁约 90s），或泄漏底座 `Qwen-Omni` 拒答复读（`#31`、`#59`）。
 - **结论**：统一在推理锁外做全片静音短路与自适应尾部静音裁剪（保留 `≤100ms` 尾余量，不动片头、零时间戳偏移），在解码循环每 `256` 步做周期复读与空时间戳环早停截断，并将输出解析升级为兼容缺省 `[Sxx]`（默认赋 `S01`，对齐 `#40` / PR `#42`）的 $O(N)$ 字符状态机（消除旧版嵌套正则在连续异常标签串上的 $O(N^2)$ 回溯与伪正文吞并）。
 
-### AI 导读一律走 SSE 流式（`stream: true`）+ 提示词内嵌契约与非空结构校验（废除非流式 `json_schema` 盲解）
+### AI 导读一律走 SSE 流式（`stream: true`）+ 提示词内嵌契约、纯视觉无字幕准入与有界自修复（废除非流式 `json_schema` 盲解）
 - **实测现象与根因**：在 `auto/deepseek-v4.1-flash` 等 OpenAI 兼容推理模型网关上实测暴露两类问题：
   1. **非流式断流**：推理模型在吐出首个正文 Token 前会先生成数十秒 `delta.reasoning_content`；非流式请求在整个思考与长文本生成期间 TCP 响应体完全静默，极易触发网关、NAT 或反向代理的空闲读超时而断流，且客户端固定总超时（如 `5m`）还会误杀仍在正常输出的长视频导读。
   2. **非严格 `json_schema` + 空洞提示词导致空壳导读入库**：OpenAI `json_schema` 协议在未显式声明 `"strict": true` 与 `"additionalProperties": false` 时不保证受限语法解码（实测 `auto/deepseek-v4.1-flash` 在省略 `strict` 时退化为普通 `json_object` 自拟键名，而在传 `strict: true` 但提示词未解释字段语义时又会填出 `overall_summary: ""`、全 `0` 秒空串来满足裸 Schema），同时部分纯 `openai_compat` 端点（如官方 DeepSeek / 部分推理路由）仅支持 `json_object` 不支持 `json_schema`；旧版 `json.Unmarshal` 未做业务非空校验，导致空壳结果直接晋升入 `blobs/`。
-- **结论**：`HTTPLLM` 统一开启 `stream: true`（`Accept: text/event-stream`），取消固定整包 `Client.Timeout`，改为响应头超时 + 单次读块空闲看门狗（`90s`，任意 SSE 注释行、`reasoning_content` 或正文增量均续期）；请求侧改用跨平台通用的 `response_format: {"type": "json_object"}`（遇 `400` 拒绝 `response_format` 的端点自动无该字段重试一次），提示词显式内嵌字段契约并为每条字幕标注 `[Ns | MM:SS]` 精确秒数，落库前强制剥离可选代码块围栏并校验 `overall_summary`、章节 `title / summary` 非空及时间区间有效。
+- **结论**：
+  1. `HTTPLLM` 统一开启 `stream: true`（`Accept: text/event-stream`），取消固定整包 `Client.Timeout`，改为响应头超时 + 单次读块空闲看门狗（`90s`，任意 SSE 注释行、`reasoning_content` 或正文增量均续期）；请求侧改用跨平台通用的 `response_format: {"type": "json_object"}`（遇 `400` 拒绝 `response_format` 的端点自动无该字段重试一次），提示词显式内嵌字段契约；`HTTP 429 / 502 / 503 / 504` 与流空闲超时 `ErrStreamIdle` 统一经 `retry.After` 交由 RocketMQ POP 退避重投。
+  2. **纯视觉无字幕准入与防幻觉边界**：针对纯动画 / 音乐 / 默片（如实测 `BV1ph4y1g75E`《火柴人 VS 数学》，`14:03`，`asr_status=EMPTY`），控制面与 Worker 统一放行「视觉 LLM + `sprite_status=READY` + `summary.sprite.max_sheets > 0`」，但纯视觉模式下若雪碧图读取/重拼失败或网关拒收多图则直接报错、**禁止降级回单封面或纯文本**以防标题幻觉（实测 `vid=21` 附送 `11` 张 `4×4` 宫格图、`29.95s` 一次产出 `23` 个严格升序无重叠章节，准确读出画面算式演进与结尾 `φ / ζ` 彩蛋，并落盘 `src_sprite_key` 参与过期检测）。
+  3. **有界确定性校验 + 1 轮自修复**：落库前剥离可选代码块围栏，校验非空字段、合法时间码、拒绝同起点/嵌套吞并/`>10s` 大段重叠（仅对 `≤10s` 相邻边界微小交叠做钳位对齐）；仅在 JSON 提取或结构/时间轴校验失败时触发**最多 `1` 轮**文本自修复（回传原始响应与具体校验错误，不重传宫格图），不引入高延迟/高成本的多 Agent Planner-Critic 循环。
+
+### 废除独立 `UPSEEK_RETRY_TASK`，改用 RocketMQ 5.x 原生 POP `ChangeInvisibleDuration` 退避重投
+- **实测现象与根因**：在全链路压测中发现空闲环境下单次 `redo("sprite")` 从派发到 Worker 进入 `RUNNING` 出现 **`10s ~ 33.5s`** 的异常拾取抖动。追查 `rocketmq-clients/golang/v5@v5.1.4` 源码（`simple_consumer.go:296-307`）定位到两个叠加问题：
+  1. 单 `SimpleConsumer` 同时订阅业务 Topic `UPSEEK_INGEST_TASK` 与几乎常年为空的 `UPSEEK_RETRY_TASK`，每次长轮询 `Receive(ctx, 1, 10s)` 仅挑一个 Topic；
+  2. SDK 内部按 `topicIndex` 轮询前，把订阅集合存在 Go `map` 里直接 `for k := range sc.subscriptionExpressions` 遍历，Go `map` 迭代顺序每次随机化，导致原本的确定性轮询退化成 `50%` 掷硬币——连掷 2~3 次命中空 `UPSEEK_RETRY_TASK` 即空等 `20~30s`。
+- **为什么不改 `PushConsumer` 或保留双 Topic 拆双消费者**：GPU/LLM 任务执行时间跨度大（秒级至数分钟）且本地推理严格要求每类 `concurrency=1` 顺序背压，`SimpleConsumer` 的显式 `Receive(1)` + `Ack` / `ChangeInvisibleDuration` 天然匹配长耗时算力节点；保留独立空重试 Topic 还会平白翻倍消费者与连接数。
+- **结论**：彻底删除 `UPSEEK_RETRY_TASK` 及其全部生产/消费/建表配置，每个 Worker 消费组只订阅唯一的 `UPSEEK_INGEST_TASK`（按 `task_type` Tag 过滤）；遇到可退避错误（`429 / 502 / 503 / 504 / ErrStreamIdle`）时直接调用 `SimpleConsumer.ChangeInvisibleDuration(mv, delay)` 交由 Broker 延迟重投，并以 `mv.GetDeliveryAttempt()` 驱动精确重试计数与上限收敛。实测修复后空闲拾取延迟从 **`33.5s` 降至 `54 ~ 181ms`**；本地 mock `429 Retry-After: 15` 实测 Broker `%RETRY%CG_GO_SUMMARY` 于 `17.13s` 后精准触发第 2 次投递并 `DONE`（`retry_count=1`）。
 
 ### 高维浮点向量二进制化传输（`UVIS` v1 `visual.bin` 与 `/v1/embeddings` Base64，废除 JSON 十进制浮点文本）
 - **实测现象与根因**：
