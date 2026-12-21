@@ -168,9 +168,14 @@ func (r *Runner) dispatchStage(ctx context.Context, wm queue.WorkMessage) (queue
 	}
 }
 
-// Process executes one WorkMessage end-to-end and publishes either a delayed
-// retry or a terminal TASK_DONE verdict.
+// Process executes one WorkMessage end-to-end and publishes a terminal
+// TASK_DONE verdict. Delayed retries require a transport requeue callback
+// (see RunMQ / RunMemory).
 func (r *Runner) Process(ctx context.Context, wm queue.WorkMessage) error {
+	return r.processWithRequeue(ctx, wm, nil)
+}
+
+func (r *Runner) processWithRequeue(ctx context.Context, wm queue.WorkMessage, requeue func(time.Duration) error) error {
 	if wm.TaskID == 0 {
 		slog.Error("worker discarded message without task_id")
 		return nil
@@ -205,11 +210,9 @@ func (r *Runner) Process(ctx context.Context, wm queue.WorkMessage) error {
 		if r.blob != nil {
 			_ = r.blob.DeletePrefix(ctx, blob.TmpAttemptPrefix(wm.TaskID, wm.DispatchGen, wm.Attempt))
 		}
-		if delay, ok := retry.Delay(werr); ok && wm.Attempt < maxWorkAttempts {
+		if delay, ok := retry.Delay(werr); ok && wm.Attempt < maxWorkAttempts && requeue != nil {
 			next := wm.Attempt + 1
-			nextMsg := wm
-			nextMsg.Attempt = next
-			if perr := r.pub.PublishWorkDelayed(ctx, nextMsg, delay); perr == nil {
+			if perr := requeue(delay); perr == nil {
 				r.emitRetry(ctx, wm, next, delay, werr)
 				slog.Warn("worker task requeued", "task_id", wm.TaskID, "gen", wm.DispatchGen, "type", wm.TaskType, "delay_ms", delay.Milliseconds(), "attempt", next, "dur_ms", durMs, "err", werr, "trace_id", wm.TraceID)
 				return nil
@@ -274,7 +277,11 @@ func (r *Runner) RunMemory(ctx context.Context, mem *queue.MemoryTransport) {
 						if !ok {
 							return
 						}
-						if err := r.Process(ctx, wm); err != nil {
+						if err := r.processWithRequeue(ctx, wm, func(delay time.Duration) error {
+							nextMsg := wm
+							nextMsg.Attempt = wm.Attempt + 1
+							return mem.RequeueWorkAfter(ctx, nextMsg, delay)
+						}); err != nil {
 							slog.Error("in-process worker failed to report", "task_id", wm.TaskID, "type", wm.TaskType, "err", err)
 						}
 					}
@@ -323,8 +330,7 @@ func (r *Runner) consumeStageOnce(ctx context.Context, endpoint, accessKey, secr
 	},
 		rmq.WithSimpleAwaitDuration(10*time.Second),
 		rmq.WithSimpleSubscriptionExpressions(map[string]*rmq.FilterExpression{
-			queue.Topic:      rmq.NewFilterExpression(filter),
-			queue.RetryTopic: rmq.NewFilterExpression(filter),
+			queue.Topic: rmq.NewFilterExpression(filter),
 		}),
 	)
 	if err != nil {
@@ -338,6 +344,11 @@ func (r *Runner) consumeStageOnce(ctx context.Context, endpoint, accessKey, secr
 	defer func() { _ = c.GracefulStop() }()
 	slog.Info("mq worker consumer started", "group", group, "filter", filter)
 
+	// TODO(worker-concurrency): Each stage group currently consumes 1 message at a time.
+	// Single-slot serialization is intentional for GPU-bound ASR/VISUAL stages, whereas
+	// I/O-bound FETCH/SPRITE could use per-stage concurrency > 1 if bulk ingest latency
+	// matters (in practice external platform rate limits and scaling extra worker replicas
+	// usually make per-stage concurrency low priority).
 	for ctx.Err() == nil {
 		mvs, err := c.Receive(ctx, 1, leaseDuration)
 		if err != nil {
@@ -350,9 +361,29 @@ func (r *Runner) consumeStageOnce(ctx context.Context, endpoint, accessKey, secr
 				_ = c.Ack(ctx, mv)
 				continue
 			}
+			// RocketMQ 5.x POP deliveryAttempt is 1-based; align 0-based wm.Attempt
+			// so tmp/{task_id}/{gen}/{attempt}/ isolation and retry logs stay intact
+			// across native ChangeInvisibleDuration backoff redeliveries.
+			if da := int(mv.GetDeliveryAttempt()) - 1; da > wm.Attempt {
+				wm.Attempt = da
+			}
 			stop := r.renewWorkLease(ctx, c, mv, group, wm)
-			perr := r.Process(ctx, wm)
+			requeued := false
+			perr := r.processWithRequeue(ctx, wm, func(delay time.Duration) error {
+				// Stop and join the lease-renewal goroutine before setting backoff
+				// invisible duration so no racing renewal tick can overwrite it.
+				stop()
+				if err := queue.RenewMessageLease(c, mv, delay); err != nil {
+					return err
+				}
+				requeued = true
+				return nil
+			})
 			stop()
+			if requeued {
+				// Leave unacked so Broker POP Revive redelivers via %RETRY% after delay.
+				continue
+			}
 			if perr != nil {
 				slog.Error("mq worker process error, left unacked", "group", group, "task_id", wm.TaskID, "err", perr)
 				continue

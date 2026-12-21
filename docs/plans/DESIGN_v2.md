@@ -48,7 +48,7 @@
 2. **角色权限（RBAC）**：`VIEWER`（浏览、详情、检索） $\subset$ `MEMBER`（新建归档、上传、生成导读、重试/重做） $\subset$ `ADMIN`（删除视频、用户管理、`sys_config` 修改）。
 3. **限流与并发互斥**：
    * **入口限流**：按 `upseek:ratelimit:{scope}:{id}` 固定窗计数（配置源 `sys_config` `ratelimit.{login,search,ingest,summary}`，超限 `429`；`login` 按 IP，其余按 `user_id`，分片续签 `/parts` 与直传 S3 不限频）。
-   * **出口限速**：各平台 `Extractor`、LLM 与 Embedding 客户端持进程内 `x/time/rate` 令牌桶；遇源站 `-352` 或 API `429` 时投递带 `DeliveryTimestamp` 的延迟消息至 `UPSEEK_RETRY_TASK`（上限 `maxWorkAttempts = 5`）。
+   * **出口限速**：各平台 `Extractor`、LLM 与 Embedding 客户端持进程内 `x/time/rate` 令牌桶；遇源站 `-352` 或 API `429` 时停掉后台租约续期并调用 `SimpleConsumer` 原生 `ChangeInvisibleDuration(delay)` 退避重投（不 `Ack`，到期由 Broker POP Revive 转入 `%RETRY%<Group>`，以 `DeliveryAttempt` 计数，上限 `maxWorkAttempts = 5`）。
    * **单资源互斥**：同 `(video_item_id, task_type)` 至多一行非终态工单（冲突返 `409`）；`URL_FETCH` 建档由短期锁 `upseek:lock:ingest:{creator_id}:{source_key}` 加事务内 `creator FOR UPDATE` 串行判重。
 
 ---
@@ -218,7 +218,7 @@
    * `avatars/{creator_id}/avatar_{tok}.webp`：创作者头像；
    * `tmp/{task_id}/{attempt}/visual.bin`：按尝试轮次隔离的 `UVIS` v1 二进制代表帧点集交接（Master 流式读入 Qdrant 后立即删除）；
    * `tmp/cancel/{task_id}`：协作式取消与终态防重墓碑（独立于 `tmp/{task_id}/` 前缀；用户取消或 Master 终态收尾时写入、重试派发前清理，使 MQ 至少一次重投直接快速跳过）。
-2. **RocketMQ 5.x**（`UPSEEK_INGEST_TASK` + 延迟退避 `UPSEEK_RETRY_TASK`）：
+2. **RocketMQ 5.x**（单业务 Topic `UPSEEK_INGEST_TASK` + 原生 POP `ChangeInvisibleDuration` 退避重投）：
    * 消费组：`CG_GO_{FETCH,DEMUX,ASR,SPRITE,VISUAL,SUMMARY}` + Master `CG_GO_ORCH`（订阅 `TASK_DONE || TASK_EVENT`） + `CG_GO_DLQ`（订阅七个 `%DLQ%CG_GO_*` 并将超限死信工单置 `FAILED(dead_letter)`）；
    * `WorkMessage` 携带 `task_id, group_id, video_item_id, creator_id, task_type`、输入对象路径 `*_key`、热词/元数据与模型配置快照；`TASK_EVENT` 上报 `start / retry / progress / log`；`TASK_DONE` 上报 `task_id, error` 与直写完成的输出路径清单（无需上报 `sha256`）。
 

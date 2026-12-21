@@ -44,7 +44,7 @@ retry_mqadmin() {
 # Go process starts.
 #
 # 每次 `sh mqadmin` 都是一次完整 JVM 启动（tools.sh 里 -Xms1g，冷页缓存实测 3.6s）；
-# 逐条建 2 个业务 topic + 6 个死信 topic + 7 个订阅组 = 15 次 JVM ≈ 55s 启动尾部。
+# 逐条建 1 个业务 topic + 7 个死信 topic + 8 个订阅组 ≈ 16 次 JVM ≈ 58s 启动尾部。
 # updateTopicList / updateSubGroupList 读 JSON 数组、一次 RPC 提交整批（加上下方绕过上游
 # 早退缺陷的 topicList 预筛，全流程只需 2~3 次 JVM 启动）。
 #
@@ -53,11 +53,7 @@ retry_mqadmin() {
 # （BrokerController 定时注册任务硬编码 10s 初始延迟）是 5.5 的既有行为，这里选择接受它，
 # 由 compose 的 broker 健康检查（:10911 TCP + broker.log 本轮注册日志）保证「注册已完成」后才跑本脚本。
 #
-# topics.json 里 UPSEEK_RETRY_TASK 的属性写成 "+message.type"：AttributeUtil 在建/改两条路径
-# 都把 attributes 当补丁指令解析（仅接受 "+"/"-" 前缀，裸键分别报 "only add attribute is
-# supported while creating topic" / "wrong format key"），入库时自动剥去 "+"。
-#
-# topics.json 另含六个 %DLQ% 死信 topic：CG_GO_DLQ 启动时一次订阅全部，
+# topics.json 另含七个 %DLQ% 死信 topic：CG_GO_DLQ 启动时一次订阅全部，
 # 缺任一路由消费者就整体接不进来，所以首个死信出现前也必须存在。
 #
 # RocketMQ 5.3.0~5.5.1 上游 Bug（AdminBrokerProcessor#updateAndCreateTopicList，已提

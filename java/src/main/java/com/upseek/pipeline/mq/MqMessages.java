@@ -17,7 +17,6 @@ public final class MqMessages {
     private MqMessages() {}
 
     public static final String TOPIC = "UPSEEK_INGEST_TASK";
-    public static final String RETRY_TOPIC = "UPSEEK_RETRY_TASK";
 
     public static final String TAG_FETCH = "FETCH_MEDIA";
     public static final String TAG_DEMUX = "DEMUX_MEDIA";

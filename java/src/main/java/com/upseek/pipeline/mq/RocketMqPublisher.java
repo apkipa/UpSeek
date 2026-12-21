@@ -19,7 +19,7 @@ import org.springframework.stereotype.Service;
 
 /**
  * RocketMQ 5.2 gRPC producer sending work assignments to Go Workers on
- * {@code UPSEEK_INGEST_TASK} / {@code UPSEEK_RETRY_TASK}.
+ * {@code UPSEEK_INGEST_TASK}.
  */
 @Service
 public class RocketMqPublisher implements MqPublisher {
@@ -42,29 +42,20 @@ public class RocketMqPublisher implements MqPublisher {
         if (tag.isEmpty()) {
             throw new IllegalArgumentException("unknown task_type " + msg.taskType());
         }
-        send(MqMessages.TOPIC, tag, msg, msg.videoItemId() + ":" + tag, null);
-    }
-
-    @Override
-    public void publishWorkDelayed(WorkMessage msg, Duration delay) {
-        String tag = MqMessages.tagForType(msg.taskType());
-        if (tag.isEmpty()) {
-            throw new IllegalArgumentException("unknown task_type " + msg.taskType());
-        }
-        send(MqMessages.RETRY_TOPIC, tag, msg, msg.videoItemId() + ":" + tag, delay);
+        send(MqMessages.TOPIC, tag, msg, msg.videoItemId() + ":" + tag);
     }
 
     @Override
     public void publishEvent(EventMessage msg) {
-        send(MqMessages.TOPIC, MqMessages.TAG_EVENT, msg, msg.videoItemId() + ":" + msg.taskType(), null);
+        send(MqMessages.TOPIC, MqMessages.TAG_EVENT, msg, msg.videoItemId() + ":" + msg.taskType());
     }
 
     @Override
     public void publishDone(DoneMessage msg) {
-        send(MqMessages.TOPIC, MqMessages.TAG_DONE, msg, msg.videoItemId() + ":" + msg.taskType(), null);
+        send(MqMessages.TOPIC, MqMessages.TAG_DONE, msg, msg.videoItemId() + ":" + msg.taskType());
     }
 
-    private void send(String topic, String tag, Object payload, String key, Duration delay) {
+    private void send(String topic, String tag, Object payload, String key) {
         try {
             byte[] body = mapper.writeValueAsBytes(payload);
             MessageBuilder mb = provider.newMessageBuilder()
@@ -73,9 +64,6 @@ public class RocketMqPublisher implements MqPublisher {
                     .setBody(body);
             if (key != null && !key.isEmpty()) {
                 mb.setKeys(key);
-            }
-            if (delay != null && !delay.isZero() && !delay.isNegative()) {
-                mb.setDeliveryTimestamp(System.currentTimeMillis() + delay.toMillis());
             }
             ensureProducer().send(mb.build());
         } catch (RuntimeException e) {
@@ -98,7 +86,7 @@ public class RocketMqPublisher implements MqPublisher {
                 ClientConfiguration cfg = buildClientConfig(props.getMq());
                 this.producer = provider.newProducerBuilder()
                         .setClientConfiguration(cfg)
-                        .setTopics(MqMessages.TOPIC, MqMessages.RETRY_TOPIC)
+                        .setTopics(MqMessages.TOPIC)
                         .build();
                 log.info("rocketmq producer connected endpoint={}", props.getMq().getEndpoint());
                 return this.producer;

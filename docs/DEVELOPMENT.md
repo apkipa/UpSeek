@@ -183,9 +183,9 @@ docker exec upseek-rmqbroker-1 sh -lc 'cd /home/rocketmq/rocketmq-5.5.0/bin && \
   sh mqadmin topicRoute -n rmqnamesrv:9876 -t UPSEEK_INGEST_TASK && \
   sh mqadmin getConsumerConfig -n rmqnamesrv:9876 -g CG_GO_FETCH'
 
-# 手工单条更新已有 Topic（如调整队列数或属性；延迟 Topic 必须带 +message.type=DELAY）
+# 手工单条更新已有 Topic（如调整读写队列数）
 docker exec upseek-rmqbroker-1 sh -lc 'cd /home/rocketmq/rocketmq-5.5.0/bin && \
-  sh mqadmin updateTopic -n rmqnamesrv:9876 -c DefaultCluster -t UPSEEK_RETRY_TASK -a +message.type=DELAY'
+  sh mqadmin updateTopic -n rmqnamesrv:9876 -c DefaultCluster -t UPSEEK_INGEST_TASK -r 8 -w 8'
 ```
 
 ### 7.2 重置数据与清理缓存

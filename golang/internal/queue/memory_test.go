@@ -27,8 +27,8 @@ func TestMemoryTransportWorkEventDone(t *testing.T) {
 		t.Fatalf("got event %+v", gotEvt)
 	}
 
-	if err := mt.PublishWorkDelayed(ctx, WorkMessage{TaskID: 12, TaskType: "VISUAL"}, 15*time.Millisecond); err != nil {
-		t.Fatalf("PublishWorkDelayed: %v", err)
+	if err := mt.RequeueWorkAfter(ctx, WorkMessage{TaskID: 12, TaskType: "VISUAL"}, 15*time.Millisecond); err != nil {
+		t.Fatalf("RequeueWorkAfter: %v", err)
 	}
 	select {
 	case w := <-mt.WorkChan("VISUAL"):

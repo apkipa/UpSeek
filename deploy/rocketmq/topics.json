@@ -10,18 +10,6 @@
     "attributes": {}
   },
   {
-    "topicName": "UPSEEK_RETRY_TASK",
-    "readQueueNums": 8,
-    "writeQueueNums": 8,
-    "perm": 6,
-    "topicFilterType": "SINGLE_TAG",
-    "topicSysFlag": 0,
-    "order": false,
-    "attributes": {
-      "+message.type": "DELAY"
-    }
-  },
-  {
     "topicName": "%DLQ%CG_GO_FETCH",
     "readQueueNums": 8,
     "writeQueueNums": 8,

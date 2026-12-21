@@ -63,7 +63,10 @@ func (m *MemoryTransport) PublishWork(ctx context.Context, msg WorkMessage) erro
 	}
 }
 
-func (m *MemoryTransport) PublishWorkDelayed(ctx context.Context, msg WorkMessage, delay time.Duration) error {
+// RequeueWorkAfter schedules msg back onto its in-process stage channel after
+// delay, mirroring RocketMQ POP ChangeInvisibleDuration backoff for local
+// in-process mode (dispatch.in_process=true).
+func (m *MemoryTransport) RequeueWorkAfter(ctx context.Context, msg WorkMessage, delay time.Duration) error {
 	if delay <= 0 {
 		return m.PublishWork(ctx, msg)
 	}

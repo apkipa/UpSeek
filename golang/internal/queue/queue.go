@@ -14,10 +14,6 @@ import (
 
 const Topic = "UPSEEK_INGEST_TASK"
 
-// RetryTopic is a DELAY-type topic: only this topic accepts messages carrying
-// a DeliveryTimestamp, so rate-limited work is requeued here (DESIGN_v2 §1.3).
-const RetryTopic = "UPSEEK_RETRY_TASK"
-
 // Stage names double as RocketMQ tags (DESIGN_v2 §3.4, §6.3).
 const (
 	TagFetch   = "FETCH_MEDIA"
@@ -291,17 +287,13 @@ type DoneMessage struct {
 // Publisher is the transport seam shared by Master and stateless Workers.
 type Publisher interface {
 	PublishWork(ctx context.Context, msg WorkMessage) error
-	PublishWorkDelayed(ctx context.Context, msg WorkMessage, delay time.Duration) error
 	PublishEvent(ctx context.Context, msg EventMessage) error
 	PublishDone(ctx context.Context, msg DoneMessage) error
 }
 
 type NoopPublisher struct{}
 
-func (NoopPublisher) PublishWork(context.Context, WorkMessage) error { return nil }
-func (NoopPublisher) PublishWorkDelayed(context.Context, WorkMessage, time.Duration) error {
-	return nil
-}
+func (NoopPublisher) PublishWork(context.Context, WorkMessage) error   { return nil }
 func (NoopPublisher) PublishEvent(context.Context, EventMessage) error { return nil }
 func (NoopPublisher) PublishDone(context.Context, DoneMessage) error   { return nil }
 
@@ -315,7 +307,7 @@ func NewRocketPublisher(endpoint, accessKey, secretKey string) (*RocketPublisher
 	p, err := rmq.NewProducer(&rmq.Config{
 		Endpoint:    endpoint,
 		Credentials: &credentials.SessionCredentials{AccessKey: accessKey, AccessSecret: secretKey},
-	}, rmq.WithTopics(Topic, RetryTopic))
+	}, rmq.WithTopics(Topic))
 	if err != nil {
 		return nil, err
 	}
@@ -330,26 +322,18 @@ func (p *RocketPublisher) PublishWork(ctx context.Context, msg WorkMessage) erro
 	if tag == "" {
 		return fmt.Errorf("unknown task_type %q", msg.TaskType)
 	}
-	return p.send(ctx, Topic, tag, msg, fmt.Sprintf("%d:%s", msg.VideoItemID, tag), 0)
-}
-
-func (p *RocketPublisher) PublishWorkDelayed(ctx context.Context, msg WorkMessage, delay time.Duration) error {
-	tag := TagForType(msg.TaskType)
-	if tag == "" {
-		return fmt.Errorf("unknown task_type %q", msg.TaskType)
-	}
-	return p.send(ctx, RetryTopic, tag, msg, fmt.Sprintf("%d:%s", msg.VideoItemID, tag), delay)
+	return p.send(ctx, Topic, tag, msg, fmt.Sprintf("%d:%s", msg.VideoItemID, tag))
 }
 
 func (p *RocketPublisher) PublishEvent(ctx context.Context, msg EventMessage) error {
-	return p.send(ctx, Topic, TagEvent, msg, fmt.Sprintf("%d:%s", msg.VideoItemID, msg.TaskType), 0)
+	return p.send(ctx, Topic, TagEvent, msg, fmt.Sprintf("%d:%s", msg.VideoItemID, msg.TaskType))
 }
 
 func (p *RocketPublisher) PublishDone(ctx context.Context, msg DoneMessage) error {
-	return p.send(ctx, Topic, TagDone, msg, fmt.Sprintf("%d:%s", msg.VideoItemID, msg.TaskType), 0)
+	return p.send(ctx, Topic, TagDone, msg, fmt.Sprintf("%d:%s", msg.VideoItemID, msg.TaskType))
 }
 
-func (p *RocketPublisher) send(ctx context.Context, topic, tag string, body any, key string, delay time.Duration) error {
+func (p *RocketPublisher) send(ctx context.Context, topic, tag string, body any, key string) error {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return fmt.Errorf("send: %w", err)
@@ -357,9 +341,6 @@ func (p *RocketPublisher) send(ctx context.Context, topic, tag string, body any,
 	m := &rmq.Message{Topic: topic, Body: raw, Tag: &tag}
 	if key != "" {
 		m.SetKeys(key)
-	}
-	if delay > 0 {
-		m.SetDelayTimestamp(time.Now().Add(delay))
 	}
 	if _, err := p.producer.Send(ctx, m); err != nil {
 		return fmt.Errorf("rocketmq send %s: %w", tag, err)
