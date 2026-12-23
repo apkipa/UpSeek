@@ -2,6 +2,8 @@
 
 视频归档、双路索引与多模态检索：Java 无状态控制面（Spring Boot 3.5 + JDK 21）负责认证、建档、任务编排、Elasticsearch 字幕检索、Qdrant 画面检索与对象在线回收，Go 无状态 Worker 负责六类媒体算力管线（FETCH/DEMUX/ASR/SPRITE/VISUAL/SUMMARY）与外链解析，Python 提供无状态视觉/ASR 推理，Vue 3 提供归档工作台。
 
+![UpSeek 归档库首页](docs/screenshots/home.png)
+
 - 设计事实源：[docs/plans/DESIGN_v2.md](docs/plans/DESIGN_v2.md)
 - 部署与开发手册：[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
 - 架构决策与工程经验：[docs/DECISIONS.md](docs/DECISIONS.md)
