@@ -28,10 +28,11 @@ func isFinite32(v float32) bool {
 
 // WriteVisualPoints encodes clustered visual points in the compact UVIS v1
 // little-endian binary stream (DESIGN_v2 §4.1):
-//   Header (16B): "UVIS" + uint16(ver=1) + uint16(flags=0) + uint32(count) + uint32(dim)
-//   Record (count×): rep_sec(f64) + frame_count(u32) + interval_count(u32) +
-//                    intervals[interval_count × (start_sec f64, end_sec f64)] +
-//                    vector[dim × f32]
+//
+//	Header (16B): "UVIS" + uint16(ver=1) + uint16(flags=0) + uint32(count) + uint32(dim)
+//	Record (count×): rep_sec(f64) + frame_count(u32) + interval_count(u32) +
+//	                 intervals[interval_count × (start_sec f64, end_sec f64)] +
+//	                 vector[dim × f32]
 func WriteVisualPoints(w io.Writer, points []VisualClusterPoint, dim int) error {
 	if len(points) > 0 && dim <= 0 {
 		dim = len(points[0].Vector)

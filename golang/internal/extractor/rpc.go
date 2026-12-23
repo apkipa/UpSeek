@@ -21,10 +21,10 @@ var biliSpaceUIDRe = regexp.MustCompile(`space\.bilibili\.com/(\d+)`)
 type RPCServer struct {
 	ytdlp string
 
-	mu          sync.Mutex
-	cachedSess  string
-	cachedBili  *Bilibili
-	youtube     *YouTube
+	mu         sync.Mutex
+	cachedSess string
+	cachedBili *Bilibili
+	youtube    *YouTube
 }
 
 func NewRPCServer(ytdlpBin string) *RPCServer {

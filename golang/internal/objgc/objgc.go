@@ -3,18 +3,18 @@
 //
 // Because every persisted asset uses an unshared immutable key with a random
 // version token, objgc has zero knowledge of video_item, creator, or video_task:
-//   1. Stage pre-enqueues newly allocated keys with a +48h safety deadline before
-//      any bytes are written to S3, preventing leaked orphans on crash/cancel.
-//   2. ExtendStaged extends an already-staged deadline via UPDATE-only SQL so a
-//      slow resume/sign-parts request can never resurrect a disarmed live key.
-//   3. Disarm / DisarmStaged removes the staged entry inside the same MySQL
-//      transaction that commits the new *_key pointer, interlocking cleanly with
-//      SweepOnce's row lock (DisarmStaged enforces RowsAffected > 0 so a commit
-//      never succeeds after SweepOnce already reaped the object).
-//   4. RetireReplaced schedules superseded old_key values with a +5m reader grace.
-//   5. Expedite / ExpediteAfter pull only still-staged rows forward without ever
-//      re-inserting a live disarmed key.
-//   6. EnqueuePrefix schedules S3 directory prefixes (e.g. videos/{id}/) for deletion.
+//  1. Stage pre-enqueues newly allocated keys with a +48h safety deadline before
+//     any bytes are written to S3, preventing leaked orphans on crash/cancel.
+//  2. ExtendStaged extends an already-staged deadline via UPDATE-only SQL so a
+//     slow resume/sign-parts request can never resurrect a disarmed live key.
+//  3. Disarm / DisarmStaged removes the staged entry inside the same MySQL
+//     transaction that commits the new *_key pointer, interlocking cleanly with
+//     SweepOnce's row lock (DisarmStaged enforces RowsAffected > 0 so a commit
+//     never succeeds after SweepOnce already reaped the object).
+//  4. RetireReplaced schedules superseded old_key values with a +5m reader grace.
+//  5. Expedite / ExpediteAfter pull only still-staged rows forward without ever
+//     re-inserting a live disarmed key.
+//  6. EnqueuePrefix schedules S3 directory prefixes (e.g. videos/{id}/) for deletion.
 package objgc
 
 import (

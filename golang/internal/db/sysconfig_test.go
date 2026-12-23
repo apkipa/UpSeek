@@ -191,9 +191,11 @@ type stubSysConfigConn struct {
 	queryFn func(ctx context.Context, key string) ([]byte, bool, error)
 }
 
-func (c *stubSysConfigConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unsupported") }
-func (c *stubSysConfigConn) Close() error                        { return nil }
-func (c *stubSysConfigConn) Begin() (driver.Tx, error)           { return nil, errors.New("unsupported") }
+func (c *stubSysConfigConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unsupported")
+}
+func (c *stubSysConfigConn) Close() error              { return nil }
+func (c *stubSysConfigConn) Begin() (driver.Tx, error) { return nil, errors.New("unsupported") }
 
 func (c *stubSysConfigConn) QueryContext(ctx context.Context, _ string, args []driver.NamedValue) (driver.Rows, error) {
 	var key string

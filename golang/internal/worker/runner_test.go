@@ -17,9 +17,9 @@ type fakeRetryExtractor struct {
 	err error
 }
 
-func (f fakeRetryExtractor) Platform() string                { return "fake" }
-func (f fakeRetryExtractor) Match(rawURL string) bool        { return strings.Contains(rawURL, "fake.test") }
-func (f fakeRetryExtractor) SearchTokens(string) []string    { return nil }
+func (f fakeRetryExtractor) Platform() string                 { return "fake" }
+func (f fakeRetryExtractor) Match(rawURL string) bool         { return strings.Contains(rawURL, "fake.test") }
+func (f fakeRetryExtractor) SearchTokens(string) []string     { return nil }
 func (f fakeRetryExtractor) RenderURL(s string, _ int) string { return s }
 func (f fakeRetryExtractor) Analyze(rawURL string) (extractor.IDs, error) {
 	return extractor.IDs{Platform: "fake", ExternalID: "1", CanonicalURL: rawURL, RawURL: rawURL}, nil
