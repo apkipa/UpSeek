@@ -404,16 +404,23 @@ func (s *VisualService) attachMeta(ctx context.Context, groups []visualGroup) ([
 		})
 }
 
+const singleflightEmbedTimeout = 2 * time.Minute
+
 // cachedEmbedding keeps the query vector for 24h and collapses concurrent
 // identical queries; the key carries the normalized prompts' version hash, so
-// a prompt change ages the old vectors out on its own.
+// a prompt change ages the old vectors out on its own. Shared in-flight work
+// is decoupled from the leader's request cancellation so one aborted client
+// cannot fail coalesced waiters or abort cache population.
 func (s *VisualService) cachedEmbedding(ctx context.Context, key string, embedder infer.Embedder, prompts VisualPrompts, image, text string) ([]float32, error) {
 	dim := embedder.Dimension()
 	if vec, ok := s.readEmbedding(ctx, key, dim); ok {
 		return vec, nil
 	}
-	v, err, _ := s.inflight.Do(key, func() (any, error) {
-		if vec, ok := s.readEmbedding(ctx, key, dim); ok {
+	ch := s.inflight.DoChan(key, func() (any, error) {
+		opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightEmbedTimeout)
+		defer cancel()
+
+		if vec, ok := s.readEmbedding(opCtx, key, dim); ok {
 			return vec, nil
 		}
 		var (
@@ -422,24 +429,29 @@ func (s *VisualService) cachedEmbedding(ctx context.Context, key string, embedde
 		)
 		switch {
 		case image != "" && text != "":
-			vec, err = embedder.EmbedImage(ctx, image, formatTextPrompt(prompts.ImageText, text))
+			vec, err = embedder.EmbedImage(opCtx, image, formatTextPrompt(prompts.ImageText, text))
 		case image != "":
-			vec, err = embedder.EmbedImage(ctx, image, strings.TrimSpace(prompts.Image))
+			vec, err = embedder.EmbedImage(opCtx, image, strings.TrimSpace(prompts.Image))
 		default:
-			vec, err = embedder.EmbedText(ctx, formatTextPrompt(prompts.Text, text))
+			vec, err = embedder.EmbedText(opCtx, formatTextPrompt(prompts.Text, text))
 		}
 		if err != nil {
 			return nil, err
 		}
 		if s.cache != nil {
-			_ = s.cache.Set(ctx, key, encodeEmbedding(vec), 24*time.Hour).Err()
+			_ = s.cache.Set(opCtx, key, encodeEmbedding(vec), 24*time.Hour).Err()
 		}
 		return vec, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.([]float32), nil
 	}
-	return v.([]float32), nil
 }
 
 func (s *VisualService) readEmbedding(ctx context.Context, key string, dim int) ([]float32, bool) {

@@ -5,11 +5,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"upseek/internal/infer"
 )
@@ -188,5 +191,90 @@ func TestPageBounds(t *testing.T) {
 func TestDefaultVisualKMatchesDesign(t *testing.T) {
 	if DefaultVisualK != 1000 {
 		t.Fatalf("DefaultVisualK = %d, want 1000", DefaultVisualK)
+	}
+}
+
+type blockingEmbedder struct {
+	calls   atomic.Int32
+	started chan struct{}
+	release chan struct{}
+	want    []float32
+}
+
+func (b *blockingEmbedder) Dimension() int { return len(b.want) }
+func (b *blockingEmbedder) EmbedImages(context.Context, []string) ([][]float32, error) {
+	return nil, nil
+}
+func (b *blockingEmbedder) EmbedImage(ctx context.Context, _, _ string) ([]float32, error) {
+	return b.EmbedText(ctx, "")
+}
+func (b *blockingEmbedder) EmbedText(ctx context.Context, _ string) ([]float32, error) {
+	if b.calls.Add(1) == 1 {
+		close(b.started)
+	}
+	select {
+	case <-b.release:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return b.want, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestCachedEmbeddingLeaderCancelDoesNotAbortWaiter(t *testing.T) {
+	emb := &blockingEmbedder{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		want:    []float32{0.6, 0.8},
+	}
+	svc := NewVisualService(nil, nil, nil, nil, nil, 10)
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, err := svc.cachedEmbedding(leaderCtx, "same-key", emb, DefaultVisualPrompts, "", "cat")
+		leaderErrCh <- err
+	}()
+	<-emb.started
+
+	waiterResCh := make(chan []float32, 1)
+	waiterErrCh := make(chan error, 1)
+	go func() {
+		vec, err := svc.cachedEmbedding(context.Background(), "same-key", emb, DefaultVisualPrompts, "", "cat")
+		waiterErrCh <- err
+		waiterResCh <- vec
+	}()
+
+	// Give the waiter a moment to coalesce onto the in-flight key, then cancel the leader.
+	time.Sleep(25 * time.Millisecond)
+	cancelLeader()
+
+	select {
+	case err := <-leaderErrCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("leader err = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("leader did not return promptly after cancellation")
+	}
+
+	close(emb.release)
+
+	select {
+	case err := <-waiterErrCh:
+		if err != nil {
+			t.Fatalf("waiter unexpectedly failed after leader cancel: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waiter did not receive result")
+	}
+	vec := <-waiterResCh
+	if len(vec) != 2 || vec[0] != 0.6 || vec[1] != 0.8 {
+		t.Fatalf("waiter vec = %v, want [0.6 0.8]", vec)
+	}
+	if got := emb.calls.Load(); got != 1 {
+		t.Fatalf("embedder calls = %d, want 1", got)
 	}
 }
