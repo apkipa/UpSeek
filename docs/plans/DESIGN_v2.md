@@ -117,6 +117,7 @@
      * `FILE_UPLOAD`：**`DEMUX → {ASR, SPRITE, VISUAL}`**（内网极速解复用组 `CG_GO_DEMUX`）；
      * `summary.auto = true` 时追加末位汇合边 `{ASR, SPRITE} → SUMMARY`（图文导读无需阻塞等待 GPU 视觉向量编码）。
    * **Master `CG_GO_ORCH` Fencing 收尾**：收到 `TASK_DONE` / `TASK_EVENT` / `%DLQ%` 时在 `video_item FOR UPDATE` 下核对 `(video_task.id, dispatch_gen)` 与当前活跃代次完全一致且工单仍处 `PENDING / RUNNING`，原子完成 `*_key` 指针切换（更新创作者头像时按 `video_item → creator` 严格锁序加 `creator FOR UPDATE`）、旧路径入队回收、内联 Elasticsearch / Qdrant 更新与下游节点提拔（若验牌失败，仅对迟到 Worker 上报的废路径执行 `UPDATE`-only `Expedite` 清理）。
+   * **DAG 拓扑演进与版本化边界（TODO）**：当前 6 阶段拓扑静态固化于 `TaskDag` / `tasks.model` 常量表，新增字段默认向后兼容；若未来需要变更拓扑结构或对同名节点做破坏性语义重构，不在 `task_type` 逻辑名上直接拼接版本后缀，亦不落入 `video_item` 业务主表，而是演进为在执行层（`video_task` / 独立 `video_task_group`）引入正交的 **`workflow_version`** 并将其拼入 MQ Tag / 消费组（如 `GENERATE_SUMMARY_V2` / `CG_GO_SUMMARY_V2`、`CG_GO_ORCH_V2`）与兜底扫描索引 `(workflow_version, status, updated_at)`，使新旧版本工作流物理隔离并让在途旧组自然排空下线。
 
 ### 3.3 双通道入库契约（`URL_FETCH` 与 `FILE_UPLOAD`）
 
