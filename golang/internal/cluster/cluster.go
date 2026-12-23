@@ -157,6 +157,10 @@ func ClusterMedoidBall(vecs [][]float32, tau float64) []Cluster {
 }
 
 // flattenVectors copies vecs into a contiguous n*d row-major float32 buffer.
+//
+// TODO: defensively L2-normalize non-unit rows (e.g. |norm^2 - 1| > 1e-4) here
+// if an openai_compat embedding provider returns unnormalized vectors, since
+// both the dot-product matrix V*V^T and the 2*tau^2-1 pruning bound assume unit norm.
 func flattenVectors(vecs [][]float32) ([]float32, int) {
 	n := len(vecs)
 	d := len(vecs[0])
