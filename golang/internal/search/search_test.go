@@ -145,11 +145,25 @@ func TestSnippetWindowCJKAndLatinJoining(t *testing.T) {
 		{StartMs: 3000, EndMs: 4000, Text: "后面总结"},
 	})
 	snip, hlStart, hlEnd := snippetWindow(cjkDoc, 1, 2)
-	if snip != "前面铺垫今天聊聊深度学习后面总结" {
-		t.Fatalf("CJK snippet inserted spurious spaces: %q", snip)
+	if snip != "前面铺垫 今天聊聊 深度学习 后面总结" {
+		t.Fatalf("unpunctuated CJK snippet = %q", snip)
 	}
-	if got := string([]rune(snip)[hlStart:hlEnd]); got != "今天聊聊深度学习" {
-		t.Fatalf("CJK highlight = %q, want %q", got, "今天聊聊深度学习")
+	if got := string([]rune(snip)[hlStart:hlEnd]); got != "今天聊聊 深度学习" {
+		t.Fatalf("CJK highlight = %q, want %q", got, "今天聊聊 深度学习")
+	}
+
+	punctDoc := BuildDoc(3, "cc", []subtitle.Segment{
+		{StartMs: 0, EndMs: 1000, Text: "前面铺垫。"},
+		{StartMs: 1000, EndMs: 2000, Text: "今天聊聊，"},
+		{StartMs: 2000, EndMs: 3000, Text: "深度学习！"},
+		{StartMs: 3000, EndMs: 4000, Text: "后面总结。"},
+	})
+	pSnip, pStart, pEnd := snippetWindow(punctDoc, 1, 2)
+	if pSnip != "前面铺垫。今天聊聊，深度学习！后面总结。" {
+		t.Fatalf("punctuated CJK snippet = %q", pSnip)
+	}
+	if got := string([]rune(pSnip)[pStart:pEnd]); got != "今天聊聊，深度学习！" {
+		t.Fatalf("punctuated CJK highlight = %q", got)
 	}
 
 	enDoc := BuildDoc(2, "cc", []subtitle.Segment{
@@ -164,6 +178,23 @@ func TestSnippetWindowCJKAndLatinJoining(t *testing.T) {
 	}
 	if got := string([]rune(enSnip)[enStart:enEnd]); got != "deep learning" {
 		t.Fatalf("Latin highlight = %q, want %q", got, "deep learning")
+	}
+
+	longSegs := make([]subtitle.Segment, 0, 21)
+	for i := int64(0); i < 10; i++ {
+		longSegs = append(longSegs, subtitle.Segment{StartMs: i * 1000, EndMs: (i + 1) * 1000, Text: "前文一段完整台词内容"})
+	}
+	longSegs = append(longSegs, subtitle.Segment{StartMs: 10000, EndMs: 11000, Text: "命中核心台词"})
+	for i := int64(0); i < 10; i++ {
+		longSegs = append(longSegs, subtitle.Segment{StartMs: (11 + i) * 1000, EndMs: (12 + i) * 1000, Text: "后文一段完整台词内容"})
+	}
+	longDoc := BuildDoc(4, "asr", longSegs)
+	lSnip, lStart, lEnd := snippetWindow(longDoc, 10, 10)
+	if !strings.HasPrefix(lSnip, "…前文一段完整台词内容") || !strings.HasSuffix(lSnip, "后文一段完整台词内容…") {
+		t.Fatalf("long context should truncate on cue boundaries with ellipsis: %q", lSnip)
+	}
+	if got := string([]rune(lSnip)[lStart:lEnd]); got != "命中核心台词" {
+		t.Fatalf("long context highlight = %q, want %q", got, "命中核心台词")
 	}
 }
 

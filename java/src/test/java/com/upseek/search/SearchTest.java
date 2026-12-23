@@ -65,8 +65,68 @@ class SearchTest {
         assertThat(view).isNotNull();
         assertThat(view.startSec()).isCloseTo(2.1, within(1e-6));
         assertThat(view.endSec()).isCloseTo(4.5, within(1e-6));
-        assertThat(view.snippet()).contains("量子计算机的核心原理");
-        assertThat(view.hlEnd()).isGreaterThan(view.hlStart());
+        assertThat(view.snippet()).isEqualTo("今天我们来讲解一下 量子计算机的核心原理 另一段无关的闲聊");
+        assertThat(view.snippet().substring(
+                        view.snippet().offsetByCodePoints(0, view.hlStart()),
+                        view.snippet().offsetByCodePoints(0, view.hlEnd())))
+                .isEqualTo("量子计算机的核心原理");
+    }
+
+    @Test
+    void snippetWindowSeparatesUnpunctuatedCuesAndTruncatesOnCueBoundaries() {
+        // Unpunctuated CJK cues get single-space boundaries; highlight stays exact.
+        SubtitleDoc cjkDoc = SubtitleNorm.buildDoc(1L, "asr", List.of(
+                new SubtitleSegment(0, 1000, "", "前面铺垫"),
+                new SubtitleSegment(1000, 2000, "", "今天聊聊"),
+                new SubtitleSegment(2000, 3000, "", "深度学习"),
+                new SubtitleSegment(3000, 4000, "", "后面总结")));
+        SubtitleReranker.SnippetResult r1 = SubtitleReranker.snippetWindow(cjkDoc, 1, 2);
+        assertThat(r1.text()).isEqualTo("前面铺垫 今天聊聊 深度学习 后面总结");
+        assertThat(r1.text().substring(
+                        r1.text().offsetByCodePoints(0, r1.hlStart()),
+                        r1.text().offsetByCodePoints(0, r1.hlEnd())))
+                .isEqualTo("今天聊聊 深度学习");
+
+        // Punctuated CJK cues keep natural spacing without extra spaces after fullwidth punctuation.
+        SubtitleDoc punctDoc = SubtitleNorm.buildDoc(2L, "cc", List.of(
+                new SubtitleSegment(0, 1000, "", "前面铺垫。"),
+                new SubtitleSegment(1000, 2000, "", "今天聊聊，"),
+                new SubtitleSegment(2000, 3000, "", "深度学习！"),
+                new SubtitleSegment(3000, 4000, "", "后面总结。")));
+        SubtitleReranker.SnippetResult r2 = SubtitleReranker.snippetWindow(punctDoc, 1, 2);
+        assertThat(r2.text()).isEqualTo("前面铺垫。今天聊聊，深度学习！后面总结。");
+        assertThat(r2.text().substring(
+                        r2.text().offsetByCodePoints(0, r2.hlStart()),
+                        r2.text().offsetByCodePoints(0, r2.hlEnd())))
+                .isEqualTo("今天聊聊，深度学习！");
+
+        // Long context stops on whole-cue boundaries with ellipsis instead of slicing words mid-cue.
+        List<SubtitleSegment> longSegs = new java.util.ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            longSegs.add(new SubtitleSegment(i * 1000L, (i + 1) * 1000L, "", "前文第" + i + "句完整台词内容"));
+        }
+        longSegs.add(new SubtitleSegment(10000L, 11000L, "", "命中核心台词"));
+        for (int i = 0; i < 10; i++) {
+            longSegs.add(new SubtitleSegment((11 + i) * 1000L, (12 + i) * 1000L, "", "后文第" + i + "句完整台词内容"));
+        }
+        SubtitleDoc longDoc = SubtitleNorm.buildDoc(3L, "asr", longSegs);
+        SubtitleReranker.SnippetResult r3 = SubtitleReranker.snippetWindow(longDoc, 10, 10);
+        assertThat(r3.text()).startsWith("…前文第");
+        assertThat(r3.text()).endsWith("完整台词内容…");
+        assertThat(r3.text().substring(
+                        r3.text().offsetByCodePoints(0, r3.hlStart()),
+                        r3.text().offsetByCodePoints(0, r3.hlEnd())))
+                .isEqualTo("命中核心台词");
+
+        // Single overlong neighbor cue falls back to SNIPPET_RUNES slice with ellipsis.
+        String giant = "一".repeat(120);
+        SubtitleDoc giantDoc = SubtitleNorm.buildDoc(4L, "asr", List.of(
+                new SubtitleSegment(0, 1000, "", giant),
+                new SubtitleSegment(1000, 2000, "", "命中"),
+                new SubtitleSegment(2000, 3000, "", giant)));
+        SubtitleReranker.SnippetResult r4 = SubtitleReranker.snippetWindow(giantDoc, 1, 1);
+        assertThat(r4.text()).startsWith("…" + "一".repeat(SubtitleReranker.SNIPPET_RUNES) + " 命中 ");
+        assertThat(r4.text()).endsWith("一".repeat(SubtitleReranker.SNIPPET_RUNES) + "…");
     }
 
     @Test

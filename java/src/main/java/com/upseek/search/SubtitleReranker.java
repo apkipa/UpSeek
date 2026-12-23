@@ -538,68 +538,99 @@ public final class SubtitleReranker {
         int clampedTo = Math.min(toSeg, doc.segments().size() - 1);
 
         String before = "";
+        boolean beforeTruncated = false;
         for (int i = fromSeg - 1; i >= 0; i--) {
-            before = joinCueText(doc.segments().get(i).text(), before);
-            int[] cp = before.codePoints().toArray();
-            if (cp.length > SNIPPET_RUNES) {
-                before = new String(cp, cp.length - SNIPPET_RUNES, SNIPPET_RUNES);
-                break;
+            String seg = doc.segments().get(i).text();
+            String trimmed = seg == null ? "" : seg.strip();
+            if (trimmed.isEmpty()) {
+                continue;
             }
+            String candidate = joinCueText(trimmed, before);
+            int[] cp = candidate.codePoints().toArray();
+            if (cp.length <= SNIPPET_RUNES) {
+                before = candidate;
+                continue;
+            }
+            beforeTruncated = true;
+            if (before.isEmpty()) {
+                before = new String(cp, cp.length - SNIPPET_RUNES, SNIPPET_RUNES).strip();
+            }
+            break;
         }
+        if (beforeTruncated && !before.isEmpty() && !before.startsWith("…")) {
+            before = "…" + before;
+        }
+
         String hit = "";
         for (int i = fromSeg; i <= clampedTo; i++) {
             hit = joinCueText(hit, doc.segments().get(i).text());
         }
+
         String after = "";
+        boolean afterTruncated = false;
         for (int i = clampedTo + 1; i < doc.segments().size(); i++) {
-            after = joinCueText(after, doc.segments().get(i).text());
-            int[] cp = after.codePoints().toArray();
-            if (cp.length >= SNIPPET_RUNES) {
-                after = new String(cp, 0, SNIPPET_RUNES);
-                break;
+            String seg = doc.segments().get(i).text();
+            String trimmed = seg == null ? "" : seg.strip();
+            if (trimmed.isEmpty()) {
+                continue;
             }
+            String candidate = joinCueText(after, trimmed);
+            int[] cp = candidate.codePoints().toArray();
+            if (cp.length <= SNIPPET_RUNES) {
+                after = candidate;
+                continue;
+            }
+            afterTruncated = true;
+            if (after.isEmpty()) {
+                after = new String(cp, 0, SNIPPET_RUNES).strip();
+            }
+            break;
+        }
+        if (afterTruncated && !after.isEmpty() && !after.endsWith("…")) {
+            after = after + "…";
         }
 
         String prefix = before;
-        if (!prefix.isEmpty() && !hit.isEmpty()) {
-            int last = prefix.codePointBefore(prefix.length());
-            int first = hit.codePointAt(0);
-            if (!SubtitleNorm.isCjk(last) && !SubtitleNorm.isCjk(first)) {
-                prefix = prefix + " ";
-            }
+        if (needCueSpace(prefix, hit)) {
+            prefix = prefix + " ";
         }
         int hlStart = prefix.codePointCount(0, prefix.length());
         String out = prefix + hit;
         int hlEnd = hlStart + hit.codePointCount(0, hit.length());
         if (!after.isEmpty()) {
-            if (out.isEmpty()) {
-                out = after;
-            } else {
-                int last = out.codePointBefore(out.length());
-                int first = after.codePointAt(0);
-                out = (!SubtitleNorm.isCjk(last) && !SubtitleNorm.isCjk(first))
-                        ? out + " " + after
-                        : out + after;
-            }
+            out = out.isEmpty() ? after : (needCueSpace(out, after) ? out + " " + after : out + after);
         }
         return new SnippetResult(out, hlStart, hlEnd);
     }
 
+    private static boolean isFullwidthPunct(int cp) {
+        return switch (cp) {
+            case '，', '。', '！', '？', '；', '：', '、', '…', '—',
+                    '「', '」', '『', '』', '“', '”', '‘', '’',
+                    '（', '）', '《', '》', '【', '】', '〈', '〉' -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean needCueSpace(String left, String right) {
+        if (left.isEmpty() || right.isEmpty()) {
+            return false;
+        }
+        int last = left.codePointBefore(left.length());
+        int first = right.codePointAt(0);
+        return !isFullwidthPunct(last) && !isFullwidthPunct(first);
+    }
+
     private static String joinCueText(String left, String right) {
-        String l = left == null ? "" : left.trim();
-        String r = right == null ? "" : right.trim();
+        String l = left == null ? "" : left.strip();
+        String r = right == null ? "" : right.strip();
         if (l.isEmpty()) {
             return r;
         }
         if (r.isEmpty()) {
             return l;
         }
-        int last = l.codePointBefore(l.length());
-        int first = r.codePointAt(0);
-        if (SubtitleNorm.isCjk(last) || SubtitleNorm.isCjk(first)) {
-            return l + r;
-        }
-        return l + " " + r;
+        return needCueSpace(l, r) ? l + " " + r : l + r;
     }
 
     private static Anchor anchorAt(List<Anchor> anchors, int pos) {

@@ -791,6 +791,25 @@ func (s *Service) toView(doc Doc, h Hit) (HitView, bool) {
 	}, true
 }
 
+func isFullwidthPunct(r rune) bool {
+	switch r {
+	case '，', '。', '！', '？', '；', '：', '、', '…', '—',
+		'「', '」', '『', '』', '“', '”', '‘', '’',
+		'（', '）', '《', '》', '【', '】', '〈', '〉':
+		return true
+	}
+	return false
+}
+
+func needCueSpace(left, right string) bool {
+	if left == "" || right == "" {
+		return false
+	}
+	last, _ := utf8.DecodeLastRuneInString(left)
+	first, _ := utf8.DecodeRuneInString(right)
+	return !isFullwidthPunct(last) && !isFullwidthPunct(first)
+}
+
 func joinCueText(left, right string) string {
 	left = strings.TrimSpace(left)
 	right = strings.TrimSpace(right)
@@ -800,17 +819,15 @@ func joinCueText(left, right string) string {
 	if right == "" {
 		return left
 	}
-	last, _ := utf8.DecodeLastRuneInString(left)
-	first, _ := utf8.DecodeRuneInString(right)
-	if isCJK(last) || isCJK(first) {
-		return left + right
+	if needCueSpace(left, right) {
+		return left + " " + right
 	}
-	return left + " " + right
+	return left + right
 }
 
 // snippetWindow returns up to 80 runes of context on each side of the hit and
-// the highlight offsets inside the result (§5.1). Adjacent CJK cues join without
-// inserting spurious ASCII spaces.
+// the highlight offsets inside the result (§5.1). Adjacent cues without fullwidth
+// punctuation are separated by a single space and truncated on cue boundaries.
 func snippetWindow(doc Doc, fromSeg, toSeg int) (string, int, int) {
 	if fromSeg < 0 || fromSeg >= len(doc.Segments) {
 		return "", 0, 0
@@ -820,34 +837,59 @@ func snippetWindow(doc Doc, fromSeg, toSeg int) (string, int, int) {
 	}
 
 	before := ""
+	beforeTruncated := false
 	for i := fromSeg - 1; i >= 0; i-- {
-		before = joinCueText(doc.Segments[i].Text, before)
-		if r := []rune(before); len(r) > snippetRunes {
-			before = string(r[len(r)-snippetRunes:])
+		trimmed := strings.TrimSpace(doc.Segments[i].Text)
+		if trimmed == "" {
+			continue
+		}
+		candidate := joinCueText(trimmed, before)
+		if r := []rune(candidate); len(r) <= snippetRunes {
+			before = candidate
+			continue
+		} else {
+			beforeTruncated = true
+			if before == "" {
+				before = strings.TrimSpace(string(r[len(r)-snippetRunes:]))
+			}
 			break
 		}
 	}
+	if beforeTruncated && before != "" && !strings.HasPrefix(before, "…") {
+		before = "…" + before
+	}
+
 	hit := ""
 	for i := fromSeg; i <= toSeg; i++ {
 		hit = joinCueText(hit, doc.Segments[i].Text)
 	}
 
 	after := ""
+	afterTruncated := false
 	for i := toSeg + 1; i < len(doc.Segments); i++ {
-		after = joinCueText(after, doc.Segments[i].Text)
-		if r := []rune(after); len(r) >= snippetRunes {
-			after = string(r[:snippetRunes])
+		trimmed := strings.TrimSpace(doc.Segments[i].Text)
+		if trimmed == "" {
+			continue
+		}
+		candidate := joinCueText(after, trimmed)
+		if r := []rune(candidate); len(r) <= snippetRunes {
+			after = candidate
+			continue
+		} else {
+			afterTruncated = true
+			if after == "" {
+				after = strings.TrimSpace(string(r[:snippetRunes]))
+			}
 			break
 		}
 	}
+	if afterTruncated && after != "" && !strings.HasSuffix(after, "…") {
+		after += "…"
+	}
 
 	prefix := before
-	if prefix != "" && hit != "" {
-		last, _ := utf8.DecodeLastRuneInString(prefix)
-		first, _ := utf8.DecodeRuneInString(hit)
-		if !isCJK(last) && !isCJK(first) {
-			prefix += " "
-		}
+	if needCueSpace(prefix, hit) {
+		prefix += " "
 	}
 	hlStart := utf8.RuneCountInString(prefix)
 	out := prefix + hit
@@ -855,14 +897,10 @@ func snippetWindow(doc Doc, fromSeg, toSeg int) (string, int, int) {
 	if after != "" {
 		if out == "" {
 			out = after
+		} else if needCueSpace(out, after) {
+			out += " " + after
 		} else {
-			last, _ := utf8.DecodeLastRuneInString(out)
-			first, _ := utf8.DecodeRuneInString(after)
-			if !isCJK(last) && !isCJK(first) {
-				out += " " + after
-			} else {
-				out += after
-			}
+			out += after
 		}
 	}
 	return out, hlStart, hlEnd
