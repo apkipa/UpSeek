@@ -2,7 +2,30 @@
 
 视频归档、双路索引与多模态检索：Java 无状态控制面（Spring Boot 3.5 + JDK 21）负责认证、建档、任务编排、Elasticsearch 字幕检索、Qdrant 画面检索与对象在线回收，Go 无状态 Worker 负责六类媒体算力管线（FETCH/DEMUX/ASR/SPRITE/VISUAL/SUMMARY）与外链解析，Python 提供无状态视觉/ASR 推理，Vue 3 提供归档工作台。
 
-![UpSeek 归档库首页](docs/screenshots/home.png)
+<a href="docs/screenshots/home.png"><img src="docs/screenshots/home.png" width="100%" alt="UpSeek 归档库首页"></a>
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/screenshots/visual-search.png"><img src="docs/screenshots/visual-search.png" width="100%" alt="画面语义检索与时间轴相似度热力条，悬停预览命中关键帧"></a><br>
+      <b>画面语义检索与时间轴热力预览</b>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/screenshots/subtitle-search.png"><img src="docs/screenshots/subtitle-search.png" width="100%" alt="台词精准检索，展示说话人分段、高亮片段与秒级跳转"></a><br>
+      <b>台词精准高亮检索与秒级定位</b>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/screenshots/video-detail.png"><img src="docs/screenshots/video-detail.png" width="100%" alt="视频详情页，带雪碧图分段进度条悬停预览与多模态 AI 章节导读"></a><br>
+      <b>雪碧图分段预览与 AI 章节导读</b>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/screenshots/tasks-pipeline.png"><img src="docs/screenshots/tasks-pipeline.png" width="100%" alt="异步任务中心，展示多阶段 DAG 状态与 SSE 实时运行日志"></a><br>
+      <b>异步 DAG 任务编排与实时日志</b>
+    </td>
+  </tr>
+</table>
 
 - 设计事实源：[docs/plans/DESIGN_v2.md](docs/plans/DESIGN_v2.md)
 - 部署与开发手册：[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
